@@ -93,7 +93,23 @@ class PictureSettingsDialogTest {
         press(KeyEvent.KEYCODE_DPAD_DOWN)
         scenario.onActivity { assertTrue(view("picture-library").hasFocus()) }
         press(KeyEvent.KEYCODE_DPAD_DOWN)
+        scenario.onActivity { assertTrue(view("picture-dark-noise").hasFocus()) }
+        press(KeyEvent.KEYCODE_DPAD_DOWN)
         scenario.onActivity { assertTrue(view("picture-reset").hasFocus()) }
+    }
+
+    @Test fun darkNoiseSelectionPreservesTheExistingShaderAndCanBeTurnedOff() {
+        current = PictureSettings(libraryShaderId = "plezy/nvscaler")
+        show()
+        click("picture-dark-noise")
+        click("picture-dark-noise-1")
+        scenario.onActivity {
+            assertEquals("plezy/nvscaler", current.libraryShaderId)
+            assertEquals(1, store.readCurrent().darkNoise)
+        }
+        click("picture-dark-noise")
+        click("picture-dark-noise-0")
+        scenario.onActivity { assertEquals(PictureSettings(libraryShaderId = "plezy/nvscaler"), current) }
     }
 
     @Test fun browsingTheLibraryAppliesOnlyTheConfirmedSelection() {

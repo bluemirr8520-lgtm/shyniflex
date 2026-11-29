@@ -99,6 +99,36 @@ class ExoPictureEffectsTest {
         assertFalse(isExoPictureProcessingError(PlaybackException.ERROR_CODE_DRM_LICENSE_ACQUISITION_FAILED))
     }
 
+    @Test fun failedEffectsMayBeBypassedOncePerContentWithoutChangingOtherVideos() {
+        val first = "library:part-a"
+        val second = "library:part-b"
+        assertTrue(mayRetryExoWithoutPictureEffects(true, first, null))
+        assertFalse(mayRetryExoWithoutPictureEffects(true, first, first))
+        assertFalse(mayRetryExoWithoutPictureEffects(false, first, null))
+        assertTrue(mayRetryExoWithoutPictureEffects(true, second, first))
+        assertFalse(mayRetryExoWithoutPictureEffects(true, second, second))
+    }
+
+    @Test fun bypassPreventsPictureRoutingForTheSameContentButNotTheNextVideo() {
+        val first = "library:part-a"
+        val second = "library:part-b"
+        val color = PictureSettings(brightness = 8, darkNoise = 1)
+        val shader = PictureSettings(libraryShaderId = "plezy/nvscaler", darkNoise = 1)
+        val noiseOnly = PictureSettings(darkNoise = 1)
+        for (reason in listOf(null, ExoPictureUnsupportedReason.HDR, ExoPictureUnsupportedReason.DOLBY_VISION,
+                ExoPictureUnsupportedReason.DRM)) {
+            assertFalse(shouldCheckExoPictureRoute(color, reason, first, first))
+            assertFalse(shouldCheckExoPictureRoute(shader, reason, first, first))
+            assertTrue(shouldCheckExoPictureRoute(color, reason, second, first))
+            assertTrue(shouldCheckExoPictureRoute(shader, reason, second, first))
+        }
+        assertFalse(shouldCheckExoPictureRoute(noiseOnly, ExoPictureUnsupportedReason.DRM, first, first))
+        assertTrue(shouldCheckExoPictureRoute(noiseOnly, ExoPictureUnsupportedReason.DRM, second, first))
+        assertFalse(shouldCheckExoPictureRoute(noiseOnly, ExoPictureUnsupportedReason.HDR, second, first))
+        assertTrue(exoPictureEffectsBypassed(first, first))
+        assertFalse(exoPictureEffectsBypassed(second, first))
+    }
+
     @Test fun displayAspectUsesPixelRatioAndQuarterTurnRotation() {
         val landscape = Format.Builder().setWidth(1920).setHeight(1080).build()
         assertEquals(16f / 9f, exoPictureAspectRatio(landscape)!!, .00001f)

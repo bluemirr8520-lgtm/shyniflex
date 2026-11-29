@@ -58,6 +58,31 @@ import kotlin.math.sqrt
 class PicturePlaybackRegressionTest {
     private val instrumentation get() = InstrumentationRegistry.getInstrumentation()
 
+    @Test fun darkNoiseStartsInExoAndCanBeDisabledWithoutReplacingThePlayer() =
+        withFixture(PictureSettings(darkNoise = 1)) { fixture, settings ->
+            launch(fixture).use { scenario ->
+                awaitVisibleAndPause(scenario, useExo = true)
+                assertRenderedColor(scenario)
+                lateinit var original: Player
+                scenario.onActivity { activity ->
+                    original = field(activity, "player")
+                    assertNotNull(field<ExoDarkNoiseEffect?>(activity, "exoNoiseEffect"))
+                    assertEquals(1, PicturePresetStore(settings).readCurrent().darkNoise)
+                    NativePlayerActivity::class.java.getDeclaredMethod("showPictureSettings")
+                        .apply { isAccessible = true }.invoke(activity)
+                    val dialog = field<PictureSettingsDialog>(activity, "pictureDialog").dialog
+                    assertTrue(dialog.window!!.decorView.findViewWithTag<View>("picture-dark-noise").performClick())
+                    assertTrue(dialog.window!!.decorView.findViewWithTag<View>("picture-dark-noise-0").performClick())
+                    assertTrue(dialog.window!!.decorView.findViewWithTag<View>("picture-close").performClick())
+                    assertSame(original, field<Player>(activity, "player"))
+                    assertFalse(original.playWhenReady)
+                    assertNull(original.playerError)
+                    assertEquals(0, PicturePresetStore(settings).readCurrent().darkNoise)
+                }
+                assertRenderedColor(scenario)
+            }
+        }
+
     @Test fun firstBrightPresetEnablesVisibleExoEffectsAndPreservesPausedPlayback() = withFixture { fixture, settings ->
         launch(fixture).use { scenario ->
             awaitVisibleAndPause(scenario, useExo = true)

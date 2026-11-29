@@ -111,3 +111,17 @@ internal fun exoPictureUnsupportedReason(format: Format): ExoPictureUnsupportedR
 internal fun isExoPictureProcessingError(code: Int): Boolean =
     code == PlaybackException.ERROR_CODE_VIDEO_FRAME_PROCESSOR_INIT_FAILED ||
         code == PlaybackException.ERROR_CODE_VIDEO_FRAME_PROCESSING_FAILED
+
+/** A bypass applies to the currently playing content, not to later videos. */
+internal fun exoPictureEffectsBypassed(contentKey: String, bypassedKey: String?): Boolean =
+    contentKey == bypassedKey
+
+/** A no-effects retry must not be routed back to MPV for the same picture settings. */
+internal fun shouldCheckExoPictureRoute(settings: PictureSettings, reason: ExoPictureUnsupportedReason?,
+    contentKey: String, bypassedKey: String?): Boolean =
+    !exoPictureEffectsBypassed(contentKey, bypassedKey) &&
+        (settings.requiresExoPictureHandling || (settings.darkNoise != 0 && reason == ExoPictureUnsupportedReason.DRM))
+
+/** A failing effect may be bypassed once per content identity, never in a loop. */
+internal fun mayRetryExoWithoutPictureEffects(effectsAttached: Boolean, contentKey: String, bypassedKey: String?): Boolean =
+    effectsAttached && contentKey != bypassedKey

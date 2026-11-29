@@ -8,7 +8,8 @@ internal class PicturePresetStore(private val preferences: SharedPreferences) {
     fun readCurrent(): PictureSettings {
         val stored = preferences.all[CURRENT_KEY]
         return if (stored == null) defaultAndroidPicture
-        else decodePictureSettings(stored as? String, upgradeOldDefault = !preferences.contains(SELECTED_KEY))
+        else decodePictureSettings(stored as? String, upgradeOldDefault = !preferences.contains(SELECTED_KEY),
+            enableNoiseWhenMissing = true)
     }
 
     fun writeCurrent(value: PictureSettings) = synchronized(lock) {

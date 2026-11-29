@@ -150,17 +150,30 @@ internal class PictureSettingsDialog(
         adjustment("붉은색", "picture-red-tone", RED_TONE_RANGE, { it.redTone }) { next, amount -> next.copy(redTone = amount) }
         val selected = value.libraryShaderId?.let { shaderCatalog.find(it) }
         action(selected?.let { shaderLabel(it, "셰이더 · ${it.label}") } ?: "셰이더 · 끔", "picture-library") { showShaderLibrary() }
+        action("어두운 화면 노이즈 · ${listOf("끔", "약하게", "강하게")[value.darkNoise]}", "picture-dark-noise") { showDarkNoise() }
         action("원본으로 되돌리기", "picture-reset") {
             apply(PictureSettings(), "builtin_original"); showControls("picture-reset")
         }
         action("기본 보정 적용", "picture-default") {
-            apply(defaultAndroidPicture.copy(libraryShaderId = value.libraryShaderId))
+            apply(defaultAndroidPicture.copy(libraryShaderId = value.libraryShaderId, darkNoise = value.darkNoise))
             showControls("picture-default")
         }
         action("프리셋 불러오기·관리", "picture-presets") { showPresets() }
         action("현재 설정 저장", "picture-save-current") { showNameEditor(null, value) }
         action("닫기", "picture-close") { dismiss() }
         finishPage(focusTag)
+    }
+
+    private fun showDarkNoise() {
+        beginPage("어두운 화면 노이즈", "어두운 부분의 노이즈를 줄입니다. 세부 묘사가 흐려지거나 재생이 느려지면 끄세요. 보호된 영상에는 적용할 수 없습니다.")
+        libraryBack = { showControls("picture-dark-noise") }
+        listOf("끔", "약하게", "강하게").forEachIndexed { level, label ->
+            action((if (value.darkNoise == level) "✓ " else "") + label, "picture-dark-noise-$level") {
+                apply(value.copy(darkNoise = level), store.currentPreset(value)?.id)
+                showControls("picture-dark-noise")
+            }
+        }
+        finishPage("picture-dark-noise-${value.darkNoise}")
     }
 
     private fun showShaderLibrary() {
@@ -336,7 +349,7 @@ internal class PictureSettingsDialog(
     }
 
     private fun applyColorPreset(preset: PicturePreset) {
-        apply(preset.settings.copy(libraryShaderId = value.libraryShaderId), preset.id)
+        apply(preset.settings.copy(libraryShaderId = value.libraryShaderId, darkNoise = value.darkNoise), preset.id)
         showControls("picture-presets")
     }
 
