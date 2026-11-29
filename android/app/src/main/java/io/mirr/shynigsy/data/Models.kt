@@ -132,9 +132,28 @@ data class MediaItem(
 
 data class MediaPage(val items: List<MediaItem>, val total: Int,
     val genres: List<String> = emptyList(), val years: List<Int> = emptyList())
+
+/** In-memory authorization evidence; never serialized or included in MediaDetails.toString(). */
+class CompletionShowScope internal constructor(
+    private val owner: Any,
+    private val libraryId: Int,
+    private val requestedShowId: Int,
+    private val representativeShowId: Int,
+    private val privateCatalog: Boolean,
+    private val validate: () -> Unit,
+) {
+    internal fun representativeFor(clientOwner: Any, library: Int, requested: Int, spoiler: Boolean): Int? {
+        validate()
+        return representativeShowId.takeIf { clientOwner === owner && library == libraryId &&
+            requested == requestedShowId && spoiler == privateCatalog }
+    }
+}
+
 data class MediaDetails(val item: MediaItem, val children: List<MediaItem> = emptyList(),
     val seasons: List<MediaItem> = emptyList(), val selectedSeasonId: Int? = null,
-    val castMembers: List<CastMember> = emptyList())
+    val castMembers: List<CastMember> = emptyList()) {
+    internal var completionShowScope: CompletionShowScope? = null
+}
 data class MediaVersion(
     val partId: Int,
     val label: String,

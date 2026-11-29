@@ -59,6 +59,7 @@ class ShyniClient(
     httpClient: OkHttpClient = OkHttpClient(),
     val deviceId: String = UUID.randomUUID().toString(),
 ) : TvPairingApi {
+    private val completionScopeOwner = Any()
     private val origin = server.trim().trimEnd('/').toHttpUrl().also {
         require(it.username.isEmpty() && it.password.isEmpty()) { "서버 주소에 계정 정보를 넣을 수 없습니다." }
         require(it.encodedPath == "/" && it.query == null && it.fragment == null) {
@@ -376,12 +377,14 @@ class ShyniClient(
     }
 
     private suspend fun mediaInfo(key: String, path: String, privateCatalog: Boolean,
-        lane: ShyniRequestLane? = null, fresh: Boolean = false, validate: () -> Unit = {}): JSONObject {
+        lane: ShyniRequestLane? = null, fresh: Boolean = false, validate: () -> Unit = {},
+        expectedToken: String? = null, spoilerToken: String? = null): JSONObject {
         validate()
         if (privateCatalog && !spoilerUnlocked) throw ApiException("스포일러 표시가 잠겼습니다. PIN으로 다시 열어 주세요.", 403)
         val scoped = "$key:$privateCatalog:${if (privateCatalog) SpoilerAccessRegistry.changes.value else 0}"
         if (!fresh) mediaInfoCache[scoped]?.takeIf { System.currentTimeMillis() - it.at < 120_000 }?.let { return it.data }
-        val data = request(path, responseLimit = 2L * 1024 * 1024, spoiler = privateCatalog, lane = lane).objectValue()
+        val data = request(path, responseLimit = 2L * 1024 * 1024, spoiler = privateCatalog, lane = lane,
+            expectedToken = expectedToken, spoilerToken = spoilerToken).objectValue()
         currentCoroutineContext().ensureActive(); validate()
         if (privateCatalog && !spoilerUnlocked) throw ApiException("스포일러 표시가 잠겼습니다. PIN으로 다시 열어 주세요.", 403)
         if (mediaInfoCache.size >= 64) mediaInfoCache.clear()
@@ -390,11 +393,12 @@ class ShyniClient(
     }
 
     private suspend fun partMediaInfo(spec: PlaybackSpec, lane: ShyniRequestLane? = null, fresh: Boolean = false,
-        validate: () -> Unit = {}): JSONObject {
+        validate: () -> Unit = {}, expectedToken: String? = null, spoilerToken: String? = null): JSONObject {
         val context = contextQuery(spec.progressToken, spec.libraryId,
             spec.viewItemId ?: spec.sourceItem?.takeIf { it.libraryId == spec.libraryId }?.viewItemId)
         return mediaInfo("${spec.libraryId}:part:${spec.partId}",
-            "/libraries/${spec.libraryId}/media_info/${spec.partId}?$context", spec.sourceItem?.isSpoiler == true, lane, fresh, validate)
+            "/libraries/${spec.libraryId}/media_info/${spec.partId}?$context", spec.sourceItem?.isSpoiler == true,
+            lane, fresh, validate, expectedToken, spoilerToken)
     }
 
     /** Optional background-only metadata. Never call from playback's ticket/startup path. */
@@ -528,6 +532,7 @@ class ShyniClient(
 
     private suspend fun playbackNeighbors(spec: PlaybackSpec, episodeOnly: Boolean): PlaybackNeighbors {
         val authorization = playbackTransportAuthorization(spec)
+        val account = token
         return withContext(Dispatchers.Default) {
         currentCoroutineContext().ensureActive(); authorization()
         val current = spec.sourceItem?.takeIf { it.playable && it.libraryId == spec.libraryId }
@@ -544,8 +549,11 @@ class ShyniClient(
         if (episodeOnly && current.type != "episode") return@withContext PlaybackNeighbors()
         val libraryId = spec.libraryId
         val privateCatalog = current.isSpoiler
-        val currentInfo = partMediaInfo(spec)
-        val boundShowId = currentInfo.optJSONObject("item")?.let { row ->
+        val capturedPrivateGrant = if (privateCatalog) spoilerGrant() else null
+        authorization()
+        val currentInfo = partMediaInfo(spec, validate = authorization,
+            expectedToken = account, spoilerToken = capturedPrivateGrant?.token)
+        val originalBoundShowId = currentInfo.optJSONObject("item")?.let { row ->
             val id = row.exactPositiveInt("id") ?: row.exactPositiveInt("metadata_item_id")
             row.exactPositiveInt("show_id")?.takeIf {
                 id == current.id && (row.isNull("id") || row.exactPositiveInt("id") == current.id) &&
@@ -556,10 +564,106 @@ class ShyniClient(
             }
         }
         val parts = physicalParts(currentInfo)
-        val active = parts.singleOrNull { it.partId == spec.partId } ?: return@withContext PlaybackNeighbors()
+        val exactActive = parts.singleOrNull { it.partId == spec.partId }
+        var variantSeasonHint = current.seasonNumber
+        var variantEpisodeHint = current.episodeNumber
+        var variantShowHint = current.showId
+        // A View can merge different physical metadata items for one episode.
+        // Only trust a differing physical ID after the server's authenticated
+        // versions response binds this exact selected part to the current View.
+        suspend fun verifiedVariantPart(): PhysicalPart? {
+            if (current.type != "episode" || current.id != spec.itemId || current.id <= 0 ||
+                current.libraryId != spec.libraryId || current.viewItemId?.let { it > 0 } != true ||
+                current.viewItemId != spec.viewItemId || spec.partId <= 0 ||
+                (current.seasonNumber != null && current.seasonNumber < 0) ||
+                (current.episodeNumber != null && current.episodeNumber < 0)) return null
+            val selected = rows(currentInfo, "parts").filter { row ->
+                row.exactPositiveInt("id") == spec.partId || row.exactPositiveInt("part_id") == spec.partId
+            }.singleOrNull() ?: return null
+            if ((!selected.isNull("id") && selected.exactPositiveInt("id") != spec.partId) ||
+                (!selected.isNull("part_id") && selected.exactPositiveInt("part_id") != spec.partId)) return null
+            val physicalId = selected.exactPositiveInt("metadata_item_id")?.takeIf { it != current.id } ?: return null
+            val infoItem = currentInfo.optJSONObject("item") ?: return null
+            val infoId = infoItem.exactPositiveInt("id") ?: infoItem.exactPositiveInt("metadata_item_id") ?: return null
+            if (infoId != current.id && infoId != physicalId) return null
+            fun validInfoScope(row: JSONObject, episodeItem: Boolean = false): Boolean {
+                if ((!row.isNull("library_view_id") && row.exactPositiveInt("library_view_id") != libraryId) ||
+                    (!row.isNull("view_item_id") && row.exactPositiveInt("view_item_id") != current.viewItemId) ||
+                    (!row.isNull("spoiler_enabled") && row.booleanOrNull("spoiler_enabled") != privateCatalog)) return false
+                if (!row.isNull("show_id")) {
+                    val show = row.exactPositiveInt("show_id") ?: return false
+                    if (variantShowHint != null && variantShowHint != show) return false
+                    variantShowHint = show
+                }
+                val orderKeys = if (episodeItem) listOf("season_number", "episode_number", "index_")
+                    else listOf("season_number", "episode_number")
+                for (key in orderKeys) {
+                    if (row.isNull(key)) continue
+                    val number = runCatching {
+                        val raw = row.opt(key)
+                        if (raw !is Number && raw !is String) return@runCatching null
+                        java.math.BigDecimal(raw.toString()).intValueExact().takeIf { it >= 0 }
+                    }.getOrNull() ?: return false
+                    if (key == "season_number") {
+                        if (variantSeasonHint != null && variantSeasonHint != number) return false
+                        variantSeasonHint = number
+                    } else {
+                        if (variantEpisodeHint != null && variantEpisodeHint != number) return false
+                        variantEpisodeHint = number
+                    }
+                }
+                return true
+            }
+            if ((!infoItem.isNull("id") && infoItem.exactPositiveInt("id") !in setOf(current.id, physicalId)) ||
+                (!infoItem.isNull("metadata_item_id") && infoItem.exactPositiveInt("metadata_item_id") !in setOf(current.id, physicalId)) ||
+                !validInfoScope(infoItem, episodeItem = true) || !validInfoScope(selected)) return null
+            authorization()
+            val response = try {
+                request("/playback/versions", decisionBody(current), spoiler = privateCatalog,
+                    responseLimit = 2L * 1024 * 1024, singleAttempt = true, expectedToken = account,
+                    spoilerToken = capturedPrivateGrant?.token, failFastAuthorization = true).objectValue()
+            } catch (cancelled: CancellationException) { throw cancelled }
+            catch (error: ApiException) {
+                if (error.status == 401 || error.status == 403) throw error
+                return null
+            }
+            currentCoroutineContext().ensureActive(); authorization()
+            if ((!response.isNull("library_view_id") && response.exactPositiveInt("library_view_id") != libraryId) ||
+                (!response.isNull("view_item_id") && response.exactPositiveInt("view_item_id") != current.viewItemId) ||
+                (!response.isNull("options") && response.optJSONArray("options") == null) ||
+                (!response.isNull("source_info") && response.optJSONObject("source_info") == null)) return null
+            val versionRows = rows(response, "options") + listOfNotNull(response.optJSONObject("source_info"))
+            val selectedVersions = versionRows.filter { it.exactPositiveInt("part_id") == spec.partId }
+            if (selectedVersions.isEmpty() || selectedVersions.any { row ->
+                    row.exactPositiveInt("metadata_item_id") != physicalId ||
+                        !validInfoScope(row)
+                }) return null
+            // Parse only the verified row; do not globally relax physicalParts for
+            // subtitles, watch state, or unrelated file navigation.
+            val rebound = JSONObject(currentInfo.toString())
+            val reboundItem = rebound.optJSONObject("item") ?: return null
+            reboundItem.put("id", physicalId)
+            authorization()
+            return physicalParts(rebound).singleOrNull { it.partId == spec.partId && it.metadataId == physicalId }
+        }
+        val variant = if (exactActive?.metadataId != current.id) verifiedVariantPart() else null
+        val active = exactActive ?: variant ?: return@withContext PlaybackNeighbors()
+        val boundShowId = originalBoundShowId ?: variant?.let { physical ->
+            currentInfo.optJSONObject("item")?.let { row ->
+                val id = row.exactPositiveInt("id") ?: row.exactPositiveInt("metadata_item_id")
+                row.exactPositiveInt("show_id")?.takeIf {
+                    id in setOf(current.id, physical.metadataId) &&
+                        (row.isNull("id") || row.exactPositiveInt("id") in setOf(current.id, physical.metadataId)) &&
+                        (row.isNull("metadata_item_id") || row.exactPositiveInt("metadata_item_id") in setOf(current.id, physical.metadataId)) &&
+                        row.exactPositiveInt("library_view_id") == libraryId &&
+                        row.exactPositiveInt("view_item_id") == current.viewItemId &&
+                        (privateCatalog || !row.optBoolean("spoiler_enabled"))
+                }
+            }
+        }
         val folder = active.folderKey
         val canFindNextEpisode = current.type == "episode" && current.id == spec.itemId &&
-            active.metadataId == current.id && current.viewItemId != null && current.viewItemId == spec.viewItemId
+            (active.metadataId == current.id || variant != null) && current.viewItemId != null && current.viewItemId == spec.viewItemId
         if ((episodeOnly || folder == null) && !canFindNextEpisode) return@withContext PlaybackNeighbors()
         fun navigationItem(item: MediaItem, file: PhysicalPart): MediaItem = item.copy(id = file.metadataId,
             folderKey = file.folderKey, navigationPartId = file.partId, playbackPartId = file.partId, markers = emptyList())
@@ -579,7 +683,8 @@ class ShyniClient(
                 val query = spec.navigationQuery.trim()
                 val path = if (query.isEmpty()) "/libraries/$libraryId/movies?sort=title" else
                     "/libraries/$libraryId/search?q=${encode(query)}&limit=200&metadata_type=1"
-                rows(request(path, responseLimit = 16L * 1024 * 1024, spoiler = privateCatalog), "items", "results")
+                rows(request(path, responseLimit = 16L * 1024 * 1024, spoiler = privateCatalog,
+                    expectedToken = account, spoilerToken = capturedPrivateGrant?.token), "items", "results")
                     .asSequence().filter { !it.optBoolean("remote") && it.stringOrNull("federated_id") == null }
                     .take(10_000).map { row ->
                         parseMedia(row, libraryId, "movie").let { parsed ->
@@ -596,7 +701,8 @@ class ShyniClient(
                     val showId = (current.showId?.takeIf { it > 0 } ?: boundShowId)?.also { episodeShowBindingClear = true }
                         ?: current.viewItemId?.let { viewItemId ->
                             val matches = rows(request("/libraries/$libraryId/shows?sort=title",
-                                responseLimit = 16L * 1024 * 1024, spoiler = privateCatalog))
+                                responseLimit = 16L * 1024 * 1024, spoiler = privateCatalog,
+                                expectedToken = account, spoilerToken = capturedPrivateGrant?.token))
                                 .take(10_000).filter { !it.optBoolean("remote") && it.stringOrNull("federated_id") == null &&
                                     it.exactPositiveInt("view_item_id") == viewItemId &&
                                     (it.isNull("library_view_id") || it.exactPositiveInt("library_view_id") == libraryId) &&
@@ -610,7 +716,8 @@ class ShyniClient(
                             ids.singleOrNull()
                         } ?: return@withContext PlaybackNeighbors(previousPart, nextPart)
                     val parsed = rows(request("/libraries/$libraryId/shows/$showId/episodes",
-                        responseLimit = 16L * 1024 * 1024, spoiler = privateCatalog), "items", "episodes")
+                        responseLimit = 16L * 1024 * 1024, spoiler = privateCatalog,
+                        expectedToken = account, spoilerToken = capturedPrivateGrant?.token), "items", "episodes")
                         .asSequence().filter { !it.optBoolean("remote") && it.stringOrNull("federated_id") == null }
                         .take(10_000).map { row ->
                             parseMedia(row, libraryId, "episode").let { episode ->
@@ -626,7 +733,8 @@ class ShyniClient(
                                     (episode.showId == null || episode.showId == showId) &&
                                     (episode.id != current.id || episode.viewItemId == null || episode.viewItemId == current.viewItemId) &&
                                     (episode.isSpoiler || privateCatalog) == current.isSpoiler
-                                if (episode.id == current.id && !sameShow) invalidCurrentEpisode = true
+                                if ((episode.id == current.id || (variant != null && episode.id == variant.metadataId)) && !sameShow)
+                                    invalidCurrentEpisode = true
                                 row to episode.copy(showTitle = episode.showTitle ?: current.showTitle.takeIf { sameShow })
                                     .let { if (sameShow) it.inheritMediaOrigin(current) else it }
                             }
@@ -670,7 +778,8 @@ class ShyniClient(
             for (candidate in candidates.take(8)) {
                 val info = try {
                     mediaInfo("$libraryId:item:${candidate.id}:view:${candidate.viewItemId}",
-                        "/libraries/$libraryId/media_info/item/${candidate.id}?library_view_id=$libraryId&view_item_id=${candidate.viewItemId}", privateCatalog)
+                        "/libraries/$libraryId/media_info/item/${candidate.id}?library_view_id=$libraryId&view_item_id=${candidate.viewItemId}", privateCatalog,
+                        validate = authorization, expectedToken = account, spoilerToken = capturedPrivateGrant?.token)
                 } catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
                 catch (_: Exception) { continue }
                 if (current.type == "episode") {
@@ -690,11 +799,28 @@ class ShyniClient(
             if (!canFindNextEpisode || !episodeShowBindingClear || invalidCurrentEpisode || invalidEpisodeCatalog) return null
             // The current View's exact episode may fill in numbers omitted by a
             // continue-watching card; never replace a conflicting number or guess.
-            val anchor = episodeEntries.filter { it.id == current.id }.singleOrNull() ?: return null
+            val anchors = episodeEntries.filter {
+                it.id == current.id || (variant != null && it.id == variant.metadataId)
+            }
+            if (anchors.isEmpty() || anchors.groupingBy { it.id }.eachCount().any { it.value != 1 }) return null
+            // The authenticated versions response above proves only this selected
+            // physical ID belongs to the representative. A physical-only anchor
+            // must also match the exact View, show, library, privacy and ordering;
+            // if both records appear, all of those fields must agree.
+            if (anchors.any {
+                    it.libraryId != current.libraryId || it.viewItemId != current.viewItemId ||
+                        it.isSpoiler != current.isSpoiler || it.showId != anchors.first().showId ||
+                        it.seasonNumber != anchors.first().seasonNumber || it.episodeNumber != anchors.first().episodeNumber
+                }) return null
+            val anchor = (anchors.firstOrNull { it.id == current.id } ?: anchors.singleOrNull())
+                ?.copy(id = current.id) ?: return null
             val season = anchor.seasonNumber?.takeIf { it >= 0 } ?: return null
             val episode = anchor.episodeNumber?.takeIf { it >= 0 } ?: return null
             if ((current.seasonNumber != null && current.seasonNumber != season) ||
                 (current.episodeNumber != null && current.episodeNumber != episode)) return null
+            if (variant != null && ((variantSeasonHint != null && variantSeasonHint != season) ||
+                    (variantEpisodeHint != null && variantEpisodeHint != episode) ||
+                    (variantShowHint != null && variantShowHint != anchor.showId))) return null
             val ordered = episodeEntries.filter {
                 it.id != current.id && it.id != active.metadataId &&
                     it.seasonNumber?.let { value -> value >= 0 } == true &&
@@ -710,7 +836,7 @@ class ShyniClient(
             suspend fun infoFor(candidate: MediaItem, view: Int): JSONObject = mediaInfo(
                 "$libraryId:item:${candidate.id}:view:$view",
                 "/libraries/$libraryId/media_info/item/${candidate.id}?library_view_id=$libraryId&view_item_id=$view",
-                privateCatalog, validate = authorization)
+                privateCatalog, validate = authorization, expectedToken = account, spoilerToken = capturedPrivateGrant?.token)
 
             // Some show catalogues omit individual View IDs. Look up the
             // candidate in its one known season, without guessing its View.
@@ -719,7 +845,8 @@ class ShyniClient(
                 val seasonNumber = candidate.seasonNumber ?: return null
                 authorization()
                 val seasons = rows(request("/libraries/$libraryId/shows/$showId/seasons?platform=mobile",
-                    spoiler = privateCatalog), "items", "results").map { row ->
+                    spoiler = privateCatalog, expectedToken = account,
+                    spoilerToken = capturedPrivateGrant?.token), "items", "results").map { row ->
                     row to parseMedia(row, libraryId, "season")
                 }.filter { (row, season) -> season.id > 0 && season.seasonNumber == seasonNumber &&
                     (row.isNull("library_view_id") || row.exactPositiveInt("library_view_id") == libraryId) &&
@@ -731,7 +858,8 @@ class ShyniClient(
                 while (offset < 300) {
                     authorization()
                     val batch = rows(request("/libraries/$libraryId/shows/$showId/seasons/${season.id}/episodes?limit=100&offset=$offset",
-                        spoiler = privateCatalog), "items", "episodes")
+                        spoiler = privateCatalog, expectedToken = account,
+                        spoilerToken = capturedPrivateGrant?.token), "items", "episodes")
                     val sameId = batch.map { row -> row to parseMedia(row, libraryId, "episode") }
                         .filter { (_, item) -> item.id == candidate.id && item.type == "episode" }
                     if (sameId.any { (row, item) ->
@@ -1397,7 +1525,8 @@ class ShyniClient(
         return withContext(Dispatchers.Default) {
             requireCurrent()
             val value = request("/libraries/${episode.libraryId}/shows?sort=title",
-                responseLimit = 16L * 1024 * 1024, spoiler = episode.isSpoiler)
+                responseLimit = 16L * 1024 * 1024, spoiler = episode.isSpoiler,
+                expectedToken = accountToken, spoilerToken = grant?.token)
             requireCurrent()
             val catalogue = rows(value, "items", "results").take(10_000)
             val candidates = catalogue.asSequence()
@@ -1420,7 +1549,8 @@ class ShyniClient(
             // library and View before its show_id can be used for recovery.
             val info = try {
                 request("/libraries/${episode.libraryId}/media_info/item/${episode.id}?library_view_id=${episode.libraryId}&view_item_id=${episode.viewItemId}",
-                    responseLimit = 2L * 1024 * 1024, spoiler = episode.isSpoiler).objectValue()
+                    responseLimit = 2L * 1024 * 1024, spoiler = episode.isSpoiler,
+                    expectedToken = accountToken, spoilerToken = grant?.token).objectValue()
             } catch (cancelled: CancellationException) { throw cancelled }
             catch (error: ApiException) { if (error.status == 401 || error.status == 403) throw error else return@withContext null }
             requireCurrent()
@@ -1450,14 +1580,36 @@ class ShyniClient(
      * Older servers may reject the optional fields parameter; retry only those
      * validation errors with the previous request while retaining the same View
      * and spoiler authorization. Never retry authentication/permission errors. */
-    private suspend fun detailWithCredits(path: String, spoiler: Boolean, responseLimit: Long? = null): JSONObject = try {
-        request("$path?fields=full", responseLimit = responseLimit, spoiler = spoiler).objectValue()
+    private suspend fun detailWithCredits(path: String, spoiler: Boolean, responseLimit: Long? = null,
+        expectedToken: String? = null, spoilerToken: String? = null): JSONObject = try {
+        request("$path?fields=full", responseLimit = responseLimit, spoiler = spoiler,
+            expectedToken = expectedToken, spoilerToken = spoilerToken).objectValue()
     } catch (error: ApiException) {
         if (error.isEpisodeIdentityFailure() || (error.status != 400 && error.status != 422)) throw error
-        request(path, responseLimit = responseLimit, spoiler = spoiler).objectValue()
+        request(path, responseLimit = responseLimit, spoiler = spoiler,
+            expectedToken = expectedToken, spoilerToken = spoilerToken).objectValue()
     }
 
-    suspend fun details(item: MediaItem): MediaDetails = withContext(Dispatchers.Default) { when (item.type) {
+    /** Do not overwrite explicit child scope conflicts with the requested parent. */
+    private fun detailChildInScope(row: JSONObject, libraryId: Int, showId: Int, privateCatalog: Boolean,
+        verifiedRepresentative: Int? = null): Boolean {
+        // A group may legitimately expose distinct id and metadata_item_id values.
+        // Check each supplied value without treating the pair as alias proof.
+        val id = row.exactPositiveInt("id")
+        val metadataId = row.exactPositiveInt("metadata_item_id")
+        if (id == null && metadataId == null) return false
+        if ((!row.isNull("id") && id == null) ||
+            (!row.isNull("metadata_item_id") && metadataId == null) ||
+            (!row.isNull("view_item_id") && row.exactPositiveInt("view_item_id") == null)) return false
+        return !row.optBoolean("remote") && row.stringOrNull("federated_id") == null &&
+            (row.isNull("library_view_id") || row.exactPositiveInt("library_view_id") == libraryId) &&
+            (row.isNull("show_id") || row.exactPositiveInt("show_id") == showId ||
+                (verifiedRepresentative != null && row.exactPositiveInt("show_id") == verifiedRepresentative)) &&
+            (row.isNull("spoiler_enabled") || row.booleanOrNull("spoiler_enabled")?.let { !it || privateCatalog } == true)
+    }
+
+    suspend fun details(item: MediaItem, preserveVerifiedShowIdentity: Boolean = false,
+        completionShowScope: CompletionShowScope? = null): MediaDetails = withContext(Dispatchers.Default) { when (item.type) {
         "movie" -> {
             val response = detailWithCredits("/libraries/${item.libraryId}/movies/${item.id}", spoiler = item.isSpoiler)
             MediaDetails(withProgress(parseMedia(response, item.libraryId, "movie", item)),
@@ -1473,27 +1625,134 @@ class ShyniClient(
             // An unidentifiable episode must not prevent opening the separately
             // authorized season list. Keep the original card's numeric identity.
             var cast = emptyList<CastMember>()
+            val completionAccount = token
+            val completionPrivateIdentity = if (preserveVerifiedShowIdentity && item.isSpoiler) spoilerKey() else null
+            val completionGrant = if (completionPrivateIdentity != null) spoilerGrant() else null
+            fun requireCompletionScope() {
+                if (!preserveVerifiedShowIdentity) return
+                if (completionAccount.isNullOrBlank() || token != completionAccount)
+                    throw ApiException("로그인 정보가 변경되었습니다. 다시 여세요.", 401)
+                if (item.isSpoiler && (completionPrivateIdentity == null || completionPrivateIdentity != spoilerKey() || completionGrant == null ||
+                        !SpoilerAccessRegistry.isCurrent(completionPrivateIdentity, completionGrant)))
+                    throw ApiException("스포일러 표시가 잠겼습니다. PIN으로 다시 열어 주세요.", 403)
+            }
+            suspend fun verifiedShowAlias(response: JSONObject, returned: MediaItem): Boolean {
+                if (!preserveVerifiedShowIdentity || item.id <= 0 || returned.id <= 0 || returned.id == item.id ||
+                    returned.type !in setOf("show", "tv") || returned.libraryId != item.libraryId ||
+                    response.exactPositiveInt("library_view_id") != item.libraryId ||
+                    response.optBoolean("remote") || response.stringOrNull("federated_id") != null ||
+                    (!response.isNull("spoiler_enabled") && response.booleanOrNull("spoiler_enabled")?.let { it && !item.isSpoiler } != false)) return false
+                val view = response.exactPositiveInt("view_item_id") ?: return false
+                val returnedId = response.exactPositiveInt("id") ?: response.exactPositiveInt("metadata_item_id") ?: return false
+                if (returnedId != returned.id || (!response.isNull("id") && response.exactPositiveInt("id") != returnedId) ||
+                    (!response.isNull("metadata_item_id") && response.exactPositiveInt("metadata_item_id") != returnedId)) return false
+                val members = response.optJSONArray("show_ids")?.takeIf { it.length() in 2..256 } ?: return false
+                val ids = (0 until members.length()).map { index ->
+                    JSONObject().put("id", members.opt(index)).exactPositiveInt("id") ?: return false
+                }
+                if (ids.toSet().size != ids.size || item.id !in ids || returned.id !in ids) return false
+                requireCompletionScope()
+                val catalogue = try {
+                    rows(request("/libraries/${item.libraryId}/shows?sort=title", responseLimit = 16L * 1024 * 1024,
+                        spoiler = item.isSpoiler, expectedToken = completionAccount, singleAttempt = true,
+                        spoilerToken = completionGrant?.token, failFastAuthorization = true), "items", "shows", "results")
+                } catch (cancelled: CancellationException) { throw cancelled }
+                catch (error: ApiException) {
+                    if (error.status == 401 || error.status == 403) throw error
+                    return false
+                }
+                currentCoroutineContext().ensureActive(); requireCompletionScope()
+                val matching = catalogue.filter { row ->
+                    row.exactPositiveInt("id") == returned.id || row.exactPositiveInt("metadata_item_id") == returned.id
+                }.singleOrNull() ?: return false
+                return !matching.optBoolean("remote") && matching.stringOrNull("federated_id") == null &&
+                    (matching.isNull("id") || matching.exactPositiveInt("id") == returned.id) &&
+                    (matching.isNull("metadata_item_id") || matching.exactPositiveInt("metadata_item_id") == returned.id) &&
+                    matching.exactPositiveInt("library_view_id") == item.libraryId &&
+                    matching.exactPositiveInt("view_item_id") == view &&
+                    (matching.isNull("spoiler_enabled") || matching.booleanOrNull("spoiler_enabled")?.let { !it || item.isSpoiler } == true) &&
+                    parseMedia(matching, item.libraryId, "show").type in setOf("show", "tv")
+            }
+            var verifiedCompletionScope: CompletionShowScope? = null
             val fresh = try {
-                val response = detailWithCredits("/libraries/${item.libraryId}/shows/${item.id}", spoiler = item.isSpoiler)
+                requireCompletionScope()
+                val response = detailWithCredits("/libraries/${item.libraryId}/shows/${item.id}", spoiler = item.isSpoiler,
+                    expectedToken = completionAccount.takeIf { preserveVerifiedShowIdentity },
+                    spoilerToken = completionGrant?.token)
+                currentCoroutineContext().ensureActive(); requireCompletionScope()
                 cast = parseCastMembers(response)
-                parseMedia(response, item.libraryId, "show", item)
+                val parsed = parseMedia(response, item.libraryId, "show", item)
+                if (preserveVerifiedShowIdentity && parsed.id == item.id &&
+                    ((!response.isNull("id") && response.exactPositiveInt("id") != item.id) ||
+                        (!response.isNull("metadata_item_id") && response.exactPositiveInt("metadata_item_id") != item.id) ||
+                        (!response.isNull("library_view_id") && response.exactPositiveInt("library_view_id") != item.libraryId) ||
+                        response.optBoolean("remote") || response.stringOrNull("federated_id") != null ||
+                        (!response.isNull("spoiler_enabled") && response.booleanOrNull("spoiler_enabled")?.let { !it || item.isSpoiler } != true) ||
+                        parsed.type !in setOf("show", "tv")))
+                    throw ApiException("시리즈 정보가 라이브러리 범위와 일치하지 않습니다.")
+                if (verifiedShowAlias(response, parsed)) {
+                    verifiedCompletionScope = CompletionShowScope(completionScopeOwner, item.libraryId, item.id,
+                        parsed.id, item.isSpoiler, ::requireCompletionScope)
+                    parsed.copy(id = item.id)
+                } else parsed
             } catch (error: ApiException) {
                 if (!error.isEpisodeIdentityFailure()) throw error
                 item
             }
-            val children = rows(request("/libraries/${item.libraryId}/shows/${item.id}/seasons?platform=mobile", spoiler = item.isSpoiler))
+            requireCompletionScope()
+            // Even when no alias is involved, retain the exact account/grant
+            // snapshot across the later season request. The same-ID scope does
+            // not authorize any additional show identity.
+            if (preserveVerifiedShowIdentity && verifiedCompletionScope == null &&
+                item.libraryId > 0 && item.id > 0 && fresh.id == item.id) {
+                verifiedCompletionScope = CompletionShowScope(completionScopeOwner, item.libraryId, item.id,
+                    item.id, item.isSpoiler, ::requireCompletionScope)
+            }
+            val seasonResponse = request("/libraries/${item.libraryId}/shows/${item.id}/seasons?platform=mobile", spoiler = item.isSpoiler,
+                expectedToken = completionAccount.takeIf { preserveVerifiedShowIdentity }, spoilerToken = completionGrant?.token)
+            currentCoroutineContext().ensureActive(); requireCompletionScope()
+            val representative = verifiedCompletionScope?.representativeFor(completionScopeOwner, item.libraryId, item.id, item.isSpoiler)
+            val children = rows(seasonResponse)
+                .filter { !preserveVerifiedShowIdentity || detailChildInScope(it, item.libraryId, item.id, item.isSpoiler, representative) }
                 .map { parseMedia(it, item.libraryId, "season").let { season ->
                     season.copy(showId = item.id, showTitle = season.showTitle ?: fresh.title, isSpoiler = item.isSpoiler)
                         .inheritMediaOrigin(fresh)
                 } }
-            MediaDetails(fresh, children, castMembers = cast)
+            MediaDetails(fresh, children, castMembers = cast).also { it.completionShowScope = verifiedCompletionScope }
         }
         "season" -> {
             val showId = item.showId ?: throw ApiException("시리즈 정보를 찾을 수 없습니다.")
+            val completionAccount = token
+            val completionPrivateIdentity = if (preserveVerifiedShowIdentity && item.isSpoiler) spoilerKey() else null
+            val completionGrant = if (completionPrivateIdentity != null) spoilerGrant() else null
+            var verifiedRepresentative: Int? = null
+            fun requireSeasonScope() {
+                if (!preserveVerifiedShowIdentity) return
+                if (completionAccount.isNullOrBlank() || token != completionAccount)
+                    throw ApiException("로그인 정보가 변경되었습니다. 다시 여세요.", 401)
+                if (item.isSpoiler && (completionPrivateIdentity == null || completionPrivateIdentity != spoilerKey() || completionGrant == null ||
+                        !SpoilerAccessRegistry.isCurrent(completionPrivateIdentity, completionGrant)))
+                    throw ApiException("스포일러 표시가 잠겼습니다. PIN으로 다시 열어 주세요.", 403)
+                if (completionShowScope != null)
+                    verifiedRepresentative = completionShowScope.representativeFor(completionScopeOwner, item.libraryId, showId, item.isSpoiler)
+                        ?: throw ApiException("시리즈 정보가 라이브러리 범위와 일치하지 않습니다.", 403)
+            }
             val episodes = linkedMapOf<Pair<Int, Int?>, MediaItem>()
+            val seenCompletionPages = mutableSetOf<String>()
             var offset = 0
+            var more: Boolean
             do {
-                val batch = rows(request("/libraries/${item.libraryId}/shows/$showId/seasons/${item.id}/episodes?limit=100&offset=$offset", spoiler = item.isSpoiler))
+                requireSeasonScope()
+                val rawBatch = rows(request("/libraries/${item.libraryId}/shows/$showId/seasons/${item.id}/episodes?limit=100&offset=$offset", spoiler = item.isSpoiler,
+                    expectedToken = completionAccount.takeIf { preserveVerifiedShowIdentity }, spoilerToken = completionGrant?.token))
+                currentCoroutineContext().ensureActive(); requireSeasonScope()
+                if (preserveVerifiedShowIdentity && rawBatch.isNotEmpty()) {
+                    val page = JSONArray(rawBatch).toString().toByteArray(Charsets.UTF_8)
+                    val digest = java.security.MessageDigest.getInstance("SHA-256").digest(page)
+                        .joinToString("") { "%02x".format(it) }
+                    if (!seenCompletionPages.add(digest)) break
+                }
+                val batch = rawBatch.filter { !preserveVerifiedShowIdentity || detailChildInScope(it, item.libraryId, showId, item.isSpoiler, verifiedRepresentative) }
                     .map { parseMedia(it, item.libraryId, "episode").let { episode ->
                         episode.copy(showId = showId, showTitle = episode.showTitle ?: item.showTitle,
                             seasonNumber = episode.seasonNumber ?: item.seasonNumber, isSpoiler = item.isSpoiler)
@@ -1501,10 +1760,16 @@ class ShyniClient(
                     } }
                 val before = episodes.size
                 for (episode in batch) episodes[episode.id to episode.viewItemId] = episode
-                if (episodes.size == before) break
-                offset += batch.size
-            } while (batch.size == 100)
-            MediaDetails(item, withProgress(episodes.values.toList()))
+                if (!preserveVerifiedShowIdentity && episodes.size == before) break
+                offset += rawBatch.size
+                more = rawBatch.size == 100 && (!preserveVerifiedShowIdentity || offset < 10_000)
+            } while (more)
+            requireSeasonScope()
+            val children = withProgress(episodes.values.toList(),
+                expectedToken = completionAccount.takeIf { preserveVerifiedShowIdentity },
+                spoilerToken = completionGrant?.token, validate = ::requireSeasonScope)
+            currentCoroutineContext().ensureActive(); requireSeasonScope()
+            MediaDetails(item, children)
         }
         else -> MediaDetails(item)
     } }
@@ -2222,21 +2487,26 @@ class ShyniClient(
     }
 
     /** Browse rows have no watch-history join; refresh only the visible playable items. */
-    private suspend fun withProgress(items: List<MediaItem>): List<MediaItem> {
+    private suspend fun withProgress(items: List<MediaItem>, expectedToken: String? = null,
+        spoilerToken: String? = null, validate: () -> Unit = {}): List<MediaItem> {
         val updates = mutableMapOf<Triple<Int, Boolean, Int>, JSONObject>()
         val unavailable = mutableSetOf<Triple<Int, Boolean, Int>>()
         items.filter { it.playable }.groupBy { it.libraryId to it.isSpoiler }.forEach { (context, group) ->
             val (viewId, privateCatalog) = context
             group.map { it.id }.distinct().chunked(100).forEach batch@{ ids ->
+                currentCoroutineContext().ensureActive(); validate()
                 val value = try {
-                    request("/playback/progress?item_ids=${ids.joinToString(",")}&library_view_id=$viewId", spoiler = privateCatalog)
+                    request("/playback/progress?item_ids=${ids.joinToString(",")}&library_view_id=$viewId", spoiler = privateCatalog,
+                        expectedToken = expectedToken, spoilerToken = spoilerToken)
                 } catch (error: ApiException) {
+                    currentCoroutineContext().ensureActive(); validate()
                     if (!error.isEpisodeIdentityFailure()) throw error
                     // A failed optional batch is unknown, not an authoritative
                     // empty watch history. Other successful batches still apply.
                     ids.forEach { unavailable += Triple(viewId, privateCatalog, it) }
                     return@batch
                 }
+                currentCoroutineContext().ensureActive(); validate()
                 if (value !is JSONObject && value !is JSONArray) throw ApiException("시청 기록 응답 형식이 올바르지 않습니다.")
                 ids.forEach { id -> progressFor(value, id)?.let { updates[Triple(viewId, privateCatalog, id)] = it } }
             }
@@ -2696,7 +2966,8 @@ class ShyniClient(
                 .mapNotNull { subtitleTrack(it, ticket, context) }
                 .map { progressiveSubtitle(it, converted) }
             currentCoroutineContext().ensureActive(); authorize()
-            PlaybackSubtitleInspection(subtitles, !converted && areRawSubtitlesSafeForExo(raw, subtitles))
+            PlaybackSubtitleInspection(subtitles, !converted && areRawSubtitlesSafeForExo(raw, subtitles),
+                if (converted) emptySet() else verifiedRawEmbeddedSubtitleIds(raw, subtitles))
         }
     }
 

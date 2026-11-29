@@ -1954,11 +1954,28 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     MediaItem(showId, episode.libraryId, episode.showTitle?.takeIf { it.isNotBlank() } ?: "시리즈",
                         "show", viewItemId = episode.viewItemId, isSpoiler = episode.isSpoiler)
                 } ?: active.episodeSeries(episode) ?: throw ApiException("완료한 회차의 시리즈 정보를 확인할 수 없습니다.")
-                val detail = active.details(series)
-                findCompletedEpisodeSeries(detail, episode.copy(showId = series.id)) { season ->
-                    active.details(season).children
-                } ?: throw ApiException("완료한 회차의 시리즈 목록을 확인할 수 없습니다.")
-            } ?: throw ApiException("회차 목록을 불러오는 시간이 초과됐습니다. 다시 열어 주세요.")
+                val detail = active.details(series, preserveVerifiedShowIdentity = true)
+                val completed = episode.copy(showId = series.id)
+                val cachedSeasons = mutableMapOf<Int, List<MediaItem>>()
+                suspend fun loadSeason(season: MediaItem): List<MediaItem> =
+                    cachedSeasons[season.id] ?: active.details(season, preserveVerifiedShowIdentity = true,
+                        completionShowScope = detail.completionShowScope).children
+                        .also { cachedSeasons[season.id] = it }
+                val exact = findCompletedEpisodeSeries(detail, completed, searchOtherSeasons = false, loadSeason = ::loadSeason)
+                val fallback = if (exact == null) fallbackCompletedEpisodeSeries(detail, completed, ::loadSeason) else null
+                val outcome = when {
+                    exact != null -> "exact"
+                    fallback != null -> "season_list"
+                    else -> "unavailable"
+                }
+                // Diagnostics deliberately contain no IDs, titles, account data or URLs.
+                if (!episode.isSpoiler) android.util.Log.i("ShyniCompletion", "stage=list_restore result=$outcome " +
+                    "season_count=${detail.children.count { it.type == "season" }} season_hint=${completed.seasonNumber != null}")
+                exact ?: fallback ?: throw ApiException("완료한 회차의 시리즈 목록을 확인할 수 없습니다.")
+            } ?: run {
+                if (!episode.isSpoiler) android.util.Log.i("ShyniCompletion", "stage=list_restore result=timeout")
+                throw ApiException("회차 목록을 불러오는 시간이 초과됐습니다. 다시 열어 주세요.")
+            }
             currentCoroutineContext().ensureActive()
             if (active !== client || active.token != accountToken || navigationRevision != revision || !mutableState.value.loggedIn ||
                 (episode.isSpoiler && (!active.spoilerUnlocked || grant != SpoilerAccessRegistry.changes.value))) {

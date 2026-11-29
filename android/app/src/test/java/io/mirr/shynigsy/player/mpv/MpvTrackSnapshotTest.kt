@@ -4,6 +4,18 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class MpvTrackSnapshotTest {
+    @Test fun manualEvidenceMayIgnoreOnlyUnneededTextAndStillChecksAudio() {
+        val video = """{"id":1,"type":"video","codec":"h264","selected":true}"""
+        val audio = """{"id":2,"type":"audio","codec":"aac","ff-index":1,"selected":true}"""
+        val pgs = """{"id":3,"type":"sub","codec":"hdmv_pgs_subtitle","ff-index":4}"""
+        val ass = """{"id":4,"type":"sub","codec":"ass","ff-index":5}"""
+        val rows = "[$video,$audio,$pgs,$ass]"
+        assertNull(MpvTrackSnapshot.manualExoEvidence(rows, emptyList(), 1, 0))
+        assertEquals(MpvManualExoEvidence(true), MpvTrackSnapshot.manualExoEvidence(rows, emptyList(), 1, 0, ignoreText = true))
+        assertNull(MpvTrackSnapshot.manualExoEvidence(rows, listOf(4), 1, 0, ignoreText = true))
+        assertNull(MpvTrackSnapshot.manualExoEvidence(rows, emptyList(), 2, 0, ignoreText = true))
+        assertNull(MpvTrackSnapshot.manualExoEvidence("[$audio,$pgs]", emptyList(), 1, 0, ignoreText = true))
+    }
     @Test fun onlyFiniteSeekableHeaderIndexedContainersCanHandoffBeforeDecoding() {
         for (format in listOf("mov,mp4,m4a,3gp,3g2,mj2", "mp4", "Matroska,WebM", "mkv"))
             assertTrue(MpvTrackSnapshot.fixedHeadersReady(format, true, 120.0))

@@ -5,6 +5,52 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class PicturePresetStoreTest {
+    @Test fun version113DefaultsMigrateOnceAndPreserveShaderNoiseAndSavedPresets() {
+        val preferences = MemoryPreferences()
+        val store = PicturePresetStore(preferences)
+        val original = PictureSettings(-12, 3, -22, libraryShaderId = "plezy/nvscaler",
+            redTone = 9, darkNoise = 2, hdrStyle = false)
+        val saved = store.save("사용자 설정", original)
+        store.writeCurrent(original)
+        assertTrue(store.selectAppliedPreset(saved.id, original))
+        preferences.edit().putString("unrelated", "kept").apply()
+
+        store.apply113ColorDefaultsOnce()
+        assertEquals(defaultAndroidPicture.copy(libraryShaderId = "plezy/nvscaler", darkNoise = 2,
+            hdrStyle = true), store.readCurrent())
+        assertFalse(preferences.contains("picture_selected_preset_v1"))
+        assertEquals(listOf(saved), store.list())
+        assertEquals("kept", preferences.getString("unrelated", null))
+
+        val adjusted = store.readCurrent().copy(brightness = 12, saturation = 6, hdrStyle = false)
+        store.writeCurrent(adjusted)
+        PicturePresetStore(preferences).apply113ColorDefaultsOnce()
+        assertEquals(adjusted, PicturePresetStore(preferences).readCurrent())
+    }
+
+    @Test fun version113DefaultsMigrationOnFreshInstallAllowsLaterManualChanges() {
+        val preferences = MemoryPreferences()
+        val store = PicturePresetStore(preferences)
+        store.apply113ColorDefaultsOnce()
+        assertEquals(defaultAndroidPicture.copy(hdrStyle = true), store.readCurrent())
+        val manual = PictureSettings(brightness = -3, darkNoise = 0)
+        store.writeCurrent(manual)
+        store.apply113ColorDefaultsOnce()
+        assertEquals(manual, PicturePresetStore(preferences).readCurrent())
+    }
+
+    @Test fun version113MigrationKeepsPresetIdentityWhenColorsAlreadyMatch() {
+        val preferences = MemoryPreferences()
+        val store = PicturePresetStore(preferences)
+        val original = defaultAndroidPicture.copy(darkNoise = 2, hdrStyle = false)
+        val saved = store.save("기존 기본 색상", original)
+        store.writeCurrent(original)
+        assertTrue(store.selectAppliedPreset(saved.id, original))
+        store.apply113ColorDefaultsOnce()
+        assertEquals(saved, store.currentPreset())
+        assertEquals(original.copy(hdrStyle = true), store.readCurrent())
+    }
+
     @Test fun freshAndroidPlaybackUsesBrighterDefaultsWithLessRedUntilTheUserSavesAnAdjustment() {
         val preferences = MemoryPreferences()
         val store = PicturePresetStore(preferences)

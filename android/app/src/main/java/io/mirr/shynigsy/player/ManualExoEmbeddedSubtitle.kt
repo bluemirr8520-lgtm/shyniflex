@@ -1,0 +1,83 @@
+package io.mirr.shynigsy.player
+
+import io.mirr.shynigsy.data.SubtitleTrack
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import org.json.JSONArray
+import org.json.JSONObject
+import java.util.Locale
+
+/** Text codecs whose selected MPV stream can be rendered from server VTT. */
+private fun manualEmbeddedTextKind(codec: String?): String? = when (codec?.trim()?.lowercase(Locale.ROOT)) {
+    "srt", "subrip" -> "srt"
+    "ass", "ssa" -> "ass"
+    "vtt", "webvtt", "webvtt-webm" -> "vtt"
+    "smi", "sami" -> "sami"
+    "ttml", "dfxp" -> "ttml"
+    "mov_text", "tx3g" -> "mov_text"
+    else -> null
+}
+
+/** Only an exact server-issued text conversion endpoint can become a local overlay.
+ * Do not emit the URL: it contains the short-lived playback ticket. */
+internal fun manualEmbeddedSubtitleCandidate(selectedId: Int?, subtitles: List<SubtitleTrack>,
+    serverOrigin: String): SubtitleTrack? {
+    if (selectedId == null || selectedId <= 0) return null
+    val track = subtitles.filter { it.id == selectedId }.singleOrNull() ?: return null
+    if (track.source !in setOf("embedded", "internal") ||
+        track.streamIndex?.let { it >= 0 } != true || manualEmbeddedTextKind(track.format) == null ||
+        track.fallbackUrl != null) return null
+    if (track.headers.any { (key, value) ->
+            key.lowercase(Locale.ROOT) in setOf("host", "authorization", "cookie", "proxy-authorization") ||
+                key.any { it == '\r' || it == '\n' } || value.any { it == '\r' || it == '\n' }
+        }) return null
+    val server = serverOrigin.trim().toHttpUrlOrNull() ?: return null
+    val url = track.url.toHttpUrlOrNull() ?: return null
+    if (server.username.isNotEmpty() || server.password.isNotEmpty() || url.username.isNotEmpty() ||
+        url.password.isNotEmpty() || url.fragment != null || server.scheme != url.scheme ||
+        server.host != url.host || server.port != url.port ||
+        url.encodedPath != "/subtitles/track/$selectedId.vtt") return null
+    val tickets = url.queryParameterValues("ticket")
+    if (tickets.size != 1 || tickets.single().isNullOrBlank()) return null
+    return track
+}
+
+private fun JSONObject.manualExactNativeInt(key: String): Int? {
+    val raw = opt(key) as? Number ?: return null
+    val value = raw.toDouble()
+    return value.takeIf { it.isFinite() && it >= Int.MIN_VALUE && it <= Int.MAX_VALUE && it % 1.0 == 0.0 }?.toInt()
+}
+
+/** Confirm the one active native subtitle is the server track's exact ff-index and text codec. */
+internal fun mpvSelectedEmbeddedTextMatches(trackListJson: String?, candidate: SubtitleTrack): Boolean {
+    val expectedIndex = candidate.streamIndex?.takeIf { it >= 0 } ?: return false
+    val expectedKind = manualEmbeddedTextKind(candidate.format) ?: return false
+    if (trackListJson == null || trackListJson.length > 1_048_576) return false
+    return try {
+        val rows = JSONArray(trackListJson)
+        if (rows.length() !in 1..256) return false
+        var selected: JSONObject? = null
+        var indexMatches = 0
+        val nativeIds = mutableSetOf<Int>()
+        for (index in 0 until rows.length()) {
+            val row = rows.optJSONObject(index) ?: return false
+            val type = row.opt("type") as? String ?: return false
+            if (type !in setOf("video", "audio", "sub")) return false
+            if (type != "sub") continue
+            val id = row.manualExactNativeInt("id")?.takeIf { it > 0 } ?: return false
+            if (!nativeIds.add(id)) return false
+            val external = if (row.has("external")) row.opt("external") as? Boolean ?: return false else false
+            val isSelected = if (row.has("selected")) row.opt("selected") as? Boolean ?: return false else false
+            if (isSelected) {
+                if (selected != null || external) return false
+                selected = row
+            }
+            if (!external) {
+                val stream = row.manualExactNativeInt("ff-index")?.takeIf { it >= 0 } ?: return false
+                if (stream == expectedIndex) indexMatches++
+            }
+        }
+        val active = selected ?: return false
+        indexMatches == 1 && active.manualExactNativeInt("ff-index") == expectedIndex &&
+            manualEmbeddedTextKind(active.opt("codec") as? String) == expectedKind
+    } catch (_: Exception) { false }
+}

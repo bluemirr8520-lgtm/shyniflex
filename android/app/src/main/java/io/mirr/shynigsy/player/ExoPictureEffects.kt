@@ -61,6 +61,9 @@ internal fun exoPictureColorMatrix(settings: PictureSettings, useHdr: Boolean = 
 
 internal enum class ExoPictureUnsupportedReason { HDR, DOLBY_VISION, DRM }
 
+internal fun manualExoMayBypassHdrColor(manual: Boolean, reason: ExoPictureUnsupportedReason?, libraryShader: Boolean): Boolean =
+    manual && reason == ExoPictureUnsupportedReason.HDR && !libraryShader
+
 /** The effect sink in Media3 1.10.1 suppresses video-size events; keep its workaround intact. */
 internal fun exoPictureAspectRatio(tracks: Tracks): Float? = tracks.groups.firstNotNullOfOrNull { group ->
     if (group.type != C.TRACK_TYPE_VIDEO) null else (0 until group.length).firstNotNullOfOrNull { index ->

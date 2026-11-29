@@ -155,4 +155,12 @@ class ExoPictureEffectsTest {
             assertNull(exoPictureAspectRatio(valid.buildUpon().setPixelWidthHeightRatio(pixelRatio).build()))
         }
     }
+    @Test fun manualHdrBypassKeepsOnlyUnprotectedHdrWithoutLibraryShader() {
+        assertTrue(manualExoMayBypassHdrColor(true, ExoPictureUnsupportedReason.HDR, false))
+        assertFalse(manualExoMayBypassHdrColor(false, ExoPictureUnsupportedReason.HDR, false))
+        assertFalse(manualExoMayBypassHdrColor(true, ExoPictureUnsupportedReason.HDR, true))
+        assertFalse(manualExoMayBypassHdrColor(true, ExoPictureUnsupportedReason.DRM, false))
+        assertFalse(manualExoMayBypassHdrColor(true, ExoPictureUnsupportedReason.DOLBY_VISION, false))
+        assertFalse(manualExoMayBypassHdrColor(true, null, false))
+    }
 }

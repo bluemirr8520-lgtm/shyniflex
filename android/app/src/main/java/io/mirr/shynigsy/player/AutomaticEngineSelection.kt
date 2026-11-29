@@ -37,6 +37,10 @@ internal fun exoEmbeddedSubtitle(subtitle: SubtitleTrack): Boolean = subtitle.is
 internal fun requiresMpvForEmbeddedTextResume(subtitles: List<SubtitleTrack>, positionMs: Long): Boolean =
     positionMs > 0 && subtitles.any { exoEmbeddedSubtitle(it) && exoNativeSubtitleKind(it.format) in setOf("srt", "vtt") }
 
+/** Ignore in-band text only when explicitly disabled or replaced by a verified overlay. */
+internal fun manualExoMayIgnoreInBandText(subtitlesEnabled: Boolean, manuallySelected: Boolean,
+    verifiedOverlay: Boolean): Boolean = if (subtitlesEnabled) verifiedOverlay else manuallySelected
+
 /** A candidate still requires an independent native track probe before Exo can start. */
 internal fun isPotentialExoCandidate(spec: PlaybackSpec, info: PlaybackCodecInfo?, subtitles: List<SubtitleTrack>?,
     defaultLayout: Boolean): Boolean {
@@ -234,7 +238,8 @@ internal fun exoHeaderTracksSafe(tracks: Tracks, embeddedExpected: Boolean = fal
 /** Manual Exo may support codecs beyond the conservative automatic selection.
  * Still reject missing/unsupported native text tracks instead of silently hiding subtitles. */
 internal fun manuallyExtractedTracksSafe(tracks: List<ExtractedTrack>, embeddedExpected: Boolean,
-    sourceHasAudio: Boolean, embeddedFormat: String? = if (embeddedExpected) "mov_text" else null): Boolean {
+    sourceHasAudio: Boolean, embeddedFormat: String? = if (embeddedExpected) "mov_text" else null,
+    ignoreText: Boolean = false): Boolean {
     if (tracks.any { it.type == C.TRACK_TYPE_UNKNOWN }) return false
     val video = tracks.filter { it.type == C.TRACK_TYPE_VIDEO }
     val audio = tracks.filter { it.type == C.TRACK_TYPE_AUDIO }
@@ -242,19 +247,20 @@ internal fun manuallyExtractedTracksSafe(tracks: List<ExtractedTrack>, embeddedE
     if (video.none { it.selected && it.supported } || (sourceHasAudio && audio.isEmpty()) ||
         (audio.isNotEmpty() && audio.none { it.selected && it.supported })) return false
     if (tracks.any { it.selected && !it.supported && it.type in setOf(C.TRACK_TYPE_VIDEO, C.TRACK_TYPE_AUDIO) }) return false
+    if (ignoreText) return !embeddedExpected && text.none { it.selected }
     return text.size == (if (embeddedExpected) 1 else 0) &&
         text.all { it.supported && exoSubtitleMimeMatches(embeddedFormat, it.mime, it.codecs) }
 }
 
 internal fun manualExoTracksSafe(tracks: Tracks, embeddedExpected: Boolean, sourceHasAudio: Boolean,
-    embeddedFormat: String? = if (embeddedExpected) "mov_text" else null): Boolean =
+    embeddedFormat: String? = if (embeddedExpected) "mov_text" else null, ignoreText: Boolean = false): Boolean =
     manuallyExtractedTracksSafe(tracks.groups.flatMap { group ->
         (0 until group.length).map { index ->
             val format = group.getTrackFormat(index)
             ExtractedTrack(group.type, format.sampleMimeType, group.isTrackSupported(index),
                 group.isTrackSelected(index), format.codecs, format.channelCount.takeIf { it > 0 })
         }
-    }, embeddedExpected, sourceHasAudio, embeddedFormat)
+    }, embeddedExpected, sourceHasAudio, embeddedFormat, ignoreText)
 
 /** Network, permission and TLS errors are never treated as codec failures. */
 internal fun shouldFallbackFromExo(errorCode: Int): Boolean = errorCode in setOf(

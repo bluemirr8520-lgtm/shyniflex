@@ -1,10 +1,10 @@
 # 네이티브 대응 소스
 
-shyniflex 1.0.114는 1.0.74부터 사용한 공식 mpv-android **2026-09-17**의 ARM64·ARMv7·x86_64 네이티브 라이브러리를 수정하지 않고 사용합니다. 전체 대응 소스는 APK와 함께 제공하는 `shyniflex-corresponding-source.zip`이며, 그 안의 `app-source.zip`이 해당 빌드의 앱 소스입니다.
+shyniflex 1.0.115는 1.0.74부터 사용한 공식 mpv-android **2026-09-17**의 ARM64·ARMv7·x86_64 네이티브 라이브러리를 수정하지 않고 사용합니다. 전체 대응 소스는 APK와 함께 제공하는 `shyniflex-corresponding-source.zip`이며, 그 안의 `app-source.zip`이 해당 빌드의 앱 소스입니다.
 
-- [통합 APK](https://github.com/bluemirr8520-lgtm/shyniflex/releases/tag/v1.0.114-renewed)
-- [전체 대응 소스 ZIP](https://github.com/bluemirr8520-lgtm/shyniflex/releases/download/v1.0.114-renewed/shyniflex-corresponding-source.zip)
-- [앱 소스 태그 v1.0.114-renewed](https://github.com/bluemirr8520-lgtm/shyniflex/tree/v1.0.114-renewed)
+- [통합 APK](https://github.com/bluemirr8520-lgtm/shyniflex/releases/tag/v1.0.115-renewed)
+- [전체 대응 소스 ZIP](https://github.com/bluemirr8520-lgtm/shyniflex/releases/download/v1.0.115-renewed/shyniflex-corresponding-source.zip)
+- [앱 소스 태그 v1.0.115-renewed](https://github.com/bluemirr8520-lgtm/shyniflex/tree/v1.0.115-renewed)
 
 이 배포의 통합 APK와 대응 소스 ZIP은 세 CPU의 네이티브 런타임과 전체 네이티브 소스를 함께 제공합니다.
 

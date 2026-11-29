@@ -46,15 +46,39 @@ internal fun verifiedEpisodeInSeries(detail: MediaDetails, episode: MediaItem): 
         child.isSpoiler == episode.isSpoiler && (child.showId == null || child.showId == episode.showId)
 }
 
+private fun completionSeriesMatches(detail: MediaDetails, episode: MediaItem): Boolean {
+    val show = detail.item
+    return episode.type == "episode" && episode.id > 0 && episode.libraryId > 0 &&
+        episode.viewItemId?.let { it > 0 } == true && episode.showId?.let { it > 0 } == true &&
+        show.type in setOf("show", "tv") && show.id == episode.showId &&
+        show.libraryId == episode.libraryId && show.isSpoiler == episode.isSpoiler
+}
+
+private fun completionSeasons(detail: MediaDetails): List<MediaItem> {
+    val show = detail.item
+    val candidates = detail.children.filter { season ->
+        season.type == "season" && season.id > 0 && season.libraryId == show.libraryId &&
+            season.isSpoiler == show.isSpoiler && (season.showId == null || season.showId == show.id)
+    }
+    val duplicateIds = candidates.groupingBy { it.id }.eachCount().filterValues { it > 1 }.keys
+    return candidates.filterNot { it.id in duplicateIds }
+}
+
 /** Find the exact completed episode even when a home card lacks its season number. */
 internal suspend fun findCompletedEpisodeSeries(
     detail: MediaDetails,
     episode: MediaItem,
+    searchOtherSeasons: Boolean = true,
     loadSeason: suspend (MediaItem) -> List<MediaItem>,
 ): MediaDetails? {
-    val seasons = detail.children.filter { it.type == "season" }
-    val preferred = episode.seasonNumber?.let { number -> seasons.firstOrNull { it.seasonNumber == number } }
-    val ordered = if (preferred == null) seasons else listOf(preferred) + seasons.filterNot { it.id == preferred.id }
+    if (!completionSeriesMatches(detail, episode)) return null
+    val seasons = completionSeasons(detail)
+    val preferred = episode.seasonNumber?.let { number ->
+        val matches = seasons.filter { it.seasonNumber == number }
+        if (searchOtherSeasons) matches.firstOrNull() else matches.singleOrNull()
+    }
+    val ordered = if (!searchOtherSeasons) listOfNotNull(preferred)
+        else if (preferred == null) seasons else listOf(preferred) + seasons.filterNot { it.id == preferred.id }
     for (season in ordered) {
         val children = loadSeason(season)
         // Some authorized season responses omit the episode View ID. Recover it
@@ -72,4 +96,32 @@ internal suspend fun findCompletedEpisodeSeries(
         if (verifiedEpisodeInSeries(result, episode)) return result
     }
     return null
+}
+
+/** Restore browsing without claiming that any returned row is the completed file.
+ * A server may group several physical versions under a different episode View.
+ * This fallback uses only the authenticated series and season scopes; it never
+ * infers an episode identity or creates a next-episode target. */
+internal suspend fun fallbackCompletedEpisodeSeries(
+    detail: MediaDetails,
+    episode: MediaItem,
+    loadSeason: suspend (MediaItem) -> List<MediaItem>,
+): MediaDetails? {
+    val show = detail.item
+    if (!completionSeriesMatches(detail, episode)) return null
+    val seasons = completionSeasons(detail)
+    if (seasons.isEmpty()) return null
+    val matching = episode.seasonNumber?.takeIf { it >= 0 }?.let { number ->
+        seasons.filter { it.seasonNumber == number }.singleOrNull()
+    }
+    // An unknown or ambiguous hint does not establish an episode identity.
+    // Open the first authorized season for browsing so both TV and mobile have
+    // a populated, correctly selected season, without guessing the played item.
+    val selected = matching ?: seasons.first()
+
+    val rows = loadSeason(selected).filter { child ->
+        child.type == "episode" && child.id > 0 && child.libraryId == show.libraryId &&
+            child.isSpoiler == show.isSpoiler && (child.showId == null || child.showId == show.id)
+    }
+    return detail.copy(children = rows, seasons = seasons, selectedSeasonId = selected.id)
 }

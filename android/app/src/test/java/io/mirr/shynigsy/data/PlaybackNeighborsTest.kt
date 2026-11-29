@@ -17,12 +17,16 @@ class PlaybackNeighborsTest {
     private lateinit var server: MockWebServer
     private lateinit var client: ShyniClient
     private val responses = mutableMapOf<String, String>()
+    private val statuses = mutableMapOf<String, Int>()
     @Before fun setup() {
         SpoilerAccessRegistry.clearAll()
         server = MockWebServer().apply {
             dispatcher = object : Dispatcher() {
-                override fun dispatch(request: RecordedRequest): MockResponse = responses[request.requestUrl!!.encodedPath]
-                    ?.let { MockResponse().setBody(it) } ?: MockResponse().setResponseCode(404).setBody("{}")
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    val path = request.requestUrl!!.encodedPath
+                    return responses[path]?.let { MockResponse().setResponseCode(statuses[path] ?: 200).setBody(it) }
+                        ?: MockResponse().setResponseCode(404).setBody("{}")
+                }
             }
             start()
         }
@@ -39,6 +43,183 @@ class PlaybackNeighborsTest {
         {"id":89,"metadata_item_id":23,"part_index":1,"file_path":"/fixture/series/episode-a.mp4"},
         {"id":90,"metadata_item_id":23,"part_index":2,"file_path":"/fixture/series/episode-b.mp4"},
         {"id":91,"metadata_item_id":23,"part_index":3,"file_path":"/fixture/series/episode-c.mp4"}]}"""
+
+    @Test fun authenticatedAlternatePhysicalVersionCanFindTheNextEpisode() = runBlocking {
+        // The card identifies representative 23, but the selected source belongs to 47.
+        responses["/libraries/9/media_info/90"] = """{"item":{"id":23,"library_view_id":9,"view_item_id":601},
+            "parts":[{"id":90,"metadata_item_id":47,"file_path":"/fixture/current.mp4"}]}"""
+        responses["/playback/versions"] = """{"options":[{"part_id":90,"metadata_item_id":47}],
+            "source_info":{"part_id":90,"metadata_item_id":47}}"""
+        responses["/libraries/9/shows/5/episodes"] = """[
+            {"id":23,"view_item_id":601,"season_number":1,"episode_number":1},
+            {"id":24,"view_item_id":602,"season_number":1,"episode_number":2}]"""
+        responses["/libraries/9/media_info/item/24"] = """{"item":{"id":24,"view_item_id":602},
+            "parts":[{"id":91,"metadata_item_id":24}]}"""
+        val current = spec(episode())
+        val target = continuousPlaybackTarget(true, current, client.continuousPlaybackNeighbors(current))
+        assertEquals(24, target?.id)
+        assertEquals(602, target?.viewItemId)
+        server.takeRequest() // media-info for the selected physical part
+        val versionRequest = server.takeRequest()
+        assertEquals("/playback/versions", versionRequest.path)
+        val body = org.json.JSONObject(versionRequest.body.readUtf8())
+        assertEquals(23, body.getInt("metadata_item_id"))
+        assertEquals(9, body.getInt("library_view_id"))
+        assertEquals(601, body.getInt("view_item_id"))
+    }
+
+    @Test fun privateAlternateVersionUsesTheCapturedGrantForEveryLookup() = runBlocking {
+        responses["/spoiler/client/unlock"] = """{"token":"spc_fixture-grant","expires_in":1800}"""
+        client.unlockSpoiler("1234")
+        responses["/libraries/9/media_info/90"] = """{"item":{"id":23,"library_view_id":9,"view_item_id":601},
+            "parts":[{"id":90,"metadata_item_id":47}]}"""
+        responses["/playback/versions"] = """{"options":[{"part_id":90,"metadata_item_id":47}]}"""
+        responses["/libraries/9/shows/5/episodes"] = """[
+            {"id":23,"view_item_id":601,"season_number":1,"episode_number":1},
+            {"id":24,"view_item_id":602,"season_number":1,"episode_number":2}]"""
+        responses["/libraries/9/media_info/item/24"] = """{"item":{"id":24,"view_item_id":602},
+            "parts":[{"id":91,"metadata_item_id":24}]}"""
+        val target = client.continuousPlaybackNeighbors(spec(episode(privateItem = true))).nextEpisode
+        assertEquals(24, target?.id)
+        server.takeRequest() // unlock
+        repeat(4) { assertEquals("spc_fixture-grant", server.takeRequest().getHeader("X-Shyni-Spoiler")) }
+    }
+
+    @Test fun alternateVersionUsesTheUniqueCatalogAnchorWhenCardOmitsNumbers() = runBlocking {
+        responses["/libraries/9/media_info/90"] = """{"item":{"id":47,"library_view_id":9,"view_item_id":601,
+            "show_id":5,"season_number":1,"episode_number":1},"parts":[{"id":90,"metadata_item_id":47}]}"""
+        responses["/playback/versions"] = """{"options":[{"part_id":90,"metadata_item_id":47,
+            "season_number":1,"episode_number":1}]}"""
+        responses["/libraries/9/shows/5/episodes"] = """[
+            {"id":23,"view_item_id":601,"season_number":1,"episode_number":1},
+            {"id":24,"view_item_id":602,"season_number":1,"episode_number":2}]"""
+        responses["/libraries/9/media_info/item/24"] = """{"item":{"id":24,"view_item_id":602},
+            "parts":[{"id":91,"metadata_item_id":24}]}"""
+        val current = spec(episode(season = null, number = null, privateItem = false))
+        assertEquals(24, continuousPlaybackTarget(true, current, client.continuousPlaybackNeighbors(current))?.id)
+
+        // An explicit variant number must still agree with the unique catalog anchor.
+        client = ShyniClient(server.url("/").toString(), "account", deviceId = "device")
+        responses["/playback/versions"] = """{"options":[{"part_id":90,"metadata_item_id":47,
+            "season_number":1,"episode_number":2}]}"""
+        assertNull(client.continuousPlaybackNeighbors(current).nextEpisode)
+    }
+
+    @Test fun verifiedAlternatePhysicalIdCanAnchorItsRepresentativeEpisode() = runBlocking {
+        responses["/libraries/9/media_info/90"] = """{"item":{"id":47,"library_view_id":9,"view_item_id":601},
+            "parts":[{"id":90,"metadata_item_id":47}]}"""
+        responses["/playback/versions"] = """{"options":[{"part_id":90,"metadata_item_id":47}]}"""
+        responses["/libraries/9/media_info/item/24"] = """{"item":{"id":24,"view_item_id":602},
+            "parts":[{"id":91,"metadata_item_id":24}]}"""
+        val physical = """{"id":47,"view_item_id":601,"season_number":1,"episode_number":1}"""
+        val representative = """{"id":23,"view_item_id":601,"season_number":1,"episode_number":1}"""
+        val next = """{"id":24,"view_item_id":602,"season_number":1,"episode_number":2}"""
+        val current = spec(episode())
+        for (catalog in listOf("[$physical,$next]", "[$representative,$physical,$next]")) {
+            client = ShyniClient(server.url("/").toString(), "account", deviceId = "device")
+            responses["/libraries/9/shows/5/episodes"] = catalog
+            val neighbors = client.continuousPlaybackNeighbors(current)
+            assertEquals(23, neighbors.currentEpisode?.id)
+            assertEquals(24, continuousPlaybackTarget(true, current, neighbors)?.id)
+        }
+        val conflicting = listOf(
+            """{"id":47,"view_item_id":999,"season_number":1,"episode_number":1}""",
+            """{"id":47,"view_item_id":601,"season_number":1,"episode_number":3}""",
+            """{"id":47,"view_item_id":601,"season_number":1,"episode_number":1,"show_id":6}"""
+        )
+        for (row in conflicting) {
+            client = ShyniClient(server.url("/").toString(), "account", deviceId = "device")
+            responses["/libraries/9/shows/5/episodes"] = "[$representative,$row,$next]"
+            assertNull(client.continuousPlaybackNeighbors(current).nextEpisode)
+        }
+        client = ShyniClient(server.url("/").toString(), "account", deviceId = "device")
+        responses["/libraries/9/shows/5/episodes"] = "[$representative,$physical,$physical,$next]"
+        assertNull(client.continuousPlaybackNeighbors(current).nextEpisode)
+    }
+
+    @Test fun alternateVersionFailsClosedForUnverifiedOrConflictingMappings() = runBlocking {
+        responses["/libraries/9/media_info/90"] = """{"item":{"id":23,"library_view_id":9,"view_item_id":601},
+            "parts":[{"id":90,"metadata_item_id":47}]}"""
+        val invalid = listOf(
+            """{"options":[]}""",
+            """{"options":[{"part_id":90}]}""",
+            """{"options":[{"part_id":90,"metadata_item_id":47},{"part_id":90,"metadata_item_id":48}]}""",
+            """{"library_view_id":10,"view_item_id":601,"options":[{"part_id":90,"metadata_item_id":47}]}""",
+            """{"library_view_id":9,"view_item_id":999,"options":[{"part_id":90,"metadata_item_id":47}]}""",
+            """{"options":[{"part_id":90,"metadata_item_id":47,"season_number":2}]}""",
+            """{"options":[{"part_id":90,"metadata_item_id":47,"spoiler_enabled":true}]}""",
+            """{"options":[{"part_id":90,"metadata_item_id":47.5}]}"""
+        )
+        for (response in invalid) {
+            client = ShyniClient(server.url("/").toString(), "account", deviceId = "device")
+            responses["/playback/versions"] = response
+            assertNull(client.continuousPlaybackNeighbors(spec(episode())).nextEpisode)
+        }
+    }
+
+    @Test fun alternateVersionNeverFallsBackAfterAuthorizationDenial() = runBlocking {
+        responses["/libraries/9/media_info/90"] = """{"item":{"id":23},"parts":[{"id":90,"metadata_item_id":47}]}"""
+        responses["/playback/versions"] = "{}"
+        for (status in listOf(401, 403)) {
+            client = ShyniClient(server.url("/").toString(), "account", deviceId = "device")
+            statuses["/playback/versions"] = status
+            val failure = runCatching { client.continuousPlaybackNeighbors(spec(episode())) }.exceptionOrNull()
+            assertTrue(failure is ApiException)
+            assertEquals(status, (failure as ApiException).status)
+        }
+    }
+
+    @Test fun alternateVersionCannotPublishAfterAccountChangesDuringVerification() = runBlocking {
+        val entered = java.util.concurrent.CountDownLatch(1)
+        val release = java.util.concurrent.CountDownLatch(1)
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when (request.requestUrl!!.encodedPath) {
+                "/libraries/9/media_info/90" -> MockResponse().setBody("""{"item":{"id":23},"parts":[{"id":90,"metadata_item_id":47}]}""")
+                "/playback/versions" -> {
+                    entered.countDown(); check(release.await(10, java.util.concurrent.TimeUnit.SECONDS))
+                    MockResponse().setBody("""{"options":[{"part_id":90,"metadata_item_id":47}]}""")
+                }
+                else -> MockResponse().setResponseCode(404).setBody("{}")
+            }
+        }
+        val pending = async(Dispatchers.Default) { runCatching { client.continuousPlaybackNeighbors(spec(episode())) }.exceptionOrNull() }
+        try {
+            assertTrue(entered.await(10, java.util.concurrent.TimeUnit.SECONDS))
+            client.token = "other-account"
+            release.countDown()
+            val failure = pending.await()
+            assertTrue(failure is ApiException)
+            assertEquals(401, (failure as ApiException).status)
+            assertEquals(2, server.requestCount)
+        } finally { release.countDown() }
+    }
+
+    @Test fun alternateVersionCannotPublishAfterPrivateGrantIsRevoked() = runBlocking {
+        val entered = java.util.concurrent.CountDownLatch(1)
+        val release = java.util.concurrent.CountDownLatch(1)
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when (request.requestUrl!!.encodedPath) {
+                "/spoiler/client/unlock" -> MockResponse().setBody("""{"token":"spc_fixture-grant","expires_in":1800}""")
+                "/libraries/9/media_info/90" -> MockResponse().setBody("""{"item":{"id":23},"parts":[{"id":90,"metadata_item_id":47}]}""")
+                "/playback/versions" -> {
+                    entered.countDown(); check(release.await(10, java.util.concurrent.TimeUnit.SECONDS))
+                    MockResponse().setBody("""{"options":[{"part_id":90,"metadata_item_id":47}]}""")
+                }
+                else -> MockResponse().setResponseCode(404).setBody("{}")
+            }
+        }
+        client.unlockSpoiler("1234")
+        val pending = async(Dispatchers.Default) { runCatching { client.continuousPlaybackNeighbors(spec(episode(privateItem = true))) }.exceptionOrNull() }
+        try {
+            assertTrue(entered.await(10, java.util.concurrent.TimeUnit.SECONDS))
+            SpoilerAccessRegistry.clearAll()
+            release.countDown()
+            val failure = pending.await()
+            assertTrue(failure is ApiException)
+            assertEquals(403, (failure as ApiException).status)
+            assertEquals(3, server.requestCount)
+        } finally { release.countDown(); SpoilerAccessRegistry.clearAll() }
+    }
 
     @Test fun onlyVerifiedSameFolderFilesBecomePinnedNeighbors() = runBlocking {
         responses["/libraries/8/media_info/90"] = info(23, 90, "/media/pack/02.mp4")

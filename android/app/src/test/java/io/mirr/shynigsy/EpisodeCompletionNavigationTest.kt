@@ -106,4 +106,80 @@ class EpisodeCompletionNavigationTest {
         }
         assertNull(wrongShow)
     }
+
+    @Test fun sameSeasonCanBeBrowsedWhenVersionUsesDifferentEpisodeAndViewIds() = runBlocking {
+        val first = MediaItem(1, 8, "Season 1", "season", showId = 19, seasonNumber = 1)
+        val second = first.copy(id = 2, title = "Season 2", seasonNumber = 2)
+        val representative = episode.copy(id = 43, viewItemId = 52)
+        val seen = mutableListOf<Int>()
+        val restored = fallbackCompletedEpisodeSeries(MediaDetails(show, listOf(first, second)), episode) {
+            seen += it.id
+            listOf(representative)
+        }
+        assertEquals(listOf(2), seen)
+        assertEquals(2, restored?.selectedSeasonId)
+        // Do not manufacture an alias for the completed episode or grant it playback.
+        assertEquals(listOf(representative), restored?.children)
+        assertFalse(verifiedEpisodeInSeries(restored!!, episode))
+    }
+
+    @Test fun fallbackOpensFirstSeasonForBrowsingWhenHintIsUnknownOrAmbiguous() = runBlocking {
+        val first = MediaItem(1, 8, "Season 2", "season", showId = 19, seasonNumber = 2)
+        val second = first.copy(id = 2)
+        for (value in listOf(episode.copy(seasonNumber = null), episode)) {
+            val visits = mutableListOf<Int>()
+            val restored = fallbackCompletedEpisodeSeries(MediaDetails(show, listOf(first, second)), value) {
+                visits += it.id
+                listOf(episode.copy(id = 43, viewItemId = 52))
+            }
+            assertEquals(listOf(1), visits)
+            assertEquals(listOf(first, second), restored?.seasons)
+            assertEquals(1, restored?.selectedSeasonId)
+            assertEquals(43, restored?.children?.single()?.id)
+            assertFalse(verifiedEpisodeInSeries(restored!!, value))
+        }
+    }
+
+    @Test fun boundedRestoreChecksOnlyUniqueHintAndDoesNotScanAllSeasons() = runBlocking {
+        val first = MediaItem(1, 8, "Season 1", "season", showId = 19, seasonNumber = 1)
+        val second = first.copy(id = 2, title = "Season 2", seasonNumber = 2)
+        val visits = mutableListOf<Int>()
+        val result = findCompletedEpisodeSeries(MediaDetails(show, listOf(first, second)), episode,
+            searchOtherSeasons = false) {
+            visits += it.id
+            listOf(episode.copy(id = 43, viewItemId = 52))
+        }
+        assertNull(result)
+        assertEquals(listOf(2), visits)
+        val unknown = findCompletedEpisodeSeries(MediaDetails(show, listOf(first, second)),
+            episode.copy(seasonNumber = null), searchOtherSeasons = false) {
+            fail("unknown hint must not scan seasons")
+            emptyList()
+        }
+        assertNull(unknown)
+    }
+
+    @Test fun fallbackRejectsWrongScopeAndNeverLoadsAnotherShow() = runBlocking {
+        val season = MediaItem(2, 8, "Season 2", "season", showId = 19, seasonNumber = 2)
+        val valid = MediaDetails(show, listOf(season))
+        val rejected = listOf(valid.copy(item = show.copy(id = 20)), valid.copy(item = show.copy(libraryId = 9)),
+            valid.copy(item = show.copy(isSpoiler = true)), valid.copy(children = listOf(season.copy(showId = 20))))
+        rejected.forEach { details ->
+            assertNull(fallbackCompletedEpisodeSeries(details, episode) {
+                fail("unverified series must not load episodes")
+                emptyList()
+            })
+        }
+        assertNull(fallbackCompletedEpisodeSeries(valid, episode.copy(viewItemId = null)) { emptyList() })
+    }
+
+    @Test fun fallbackDropsRowsOutsideTheVerifiedSeriesScope() = runBlocking {
+        val season = MediaItem(2, 8, "Season 2", "season", showId = 19, seasonNumber = 2)
+        val good = episode.copy(id = 43, viewItemId = 52)
+        val result = fallbackCompletedEpisodeSeries(MediaDetails(show, listOf(season)), episode) {
+            listOf(good, good.copy(id = 44, showId = 20), good.copy(id = 45, libraryId = 9),
+                good.copy(id = 46, isSpoiler = true), good.copy(id = 47, type = "movie"))
+        }
+        assertEquals(listOf(good), result?.children)
+    }
 }

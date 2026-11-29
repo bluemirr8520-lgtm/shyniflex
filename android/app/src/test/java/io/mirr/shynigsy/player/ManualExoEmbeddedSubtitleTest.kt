@@ -1,0 +1,73 @@
+package io.mirr.shynigsy.player
+
+import io.mirr.shynigsy.data.SubtitleTrack
+import org.junit.Assert.*
+import org.junit.Test
+
+class ManualExoEmbeddedSubtitleTest {
+    private val server = "https://media.example.test:8443"
+    private val subtitle = SubtitleTrack(12, "dialogue",
+        "$server/subtitles/track/12.vtt?ticket=fixture&library_view_id=2", "text/vtt",
+        source = "embedded", streamIndex = 4, format = "srt")
+
+    @Test fun acceptsOnlyOneSelectedSupportedServerTextConversion() {
+        for (format in listOf("srt", "subrip", "ass", "ssa", "vtt", "webvtt", "smi", "sami", "ttml", "dfxp", "mov_text", "tx3g")) {
+            val track = subtitle.copy(format = format, source = "internal")
+            assertEquals(track, manualEmbeddedSubtitleCandidate(12, listOf(track), server))
+        }
+        assertNull(manualEmbeddedSubtitleCandidate(null, listOf(subtitle), server))
+        assertNull(manualEmbeddedSubtitleCandidate(0, listOf(subtitle), server))
+        assertNull(manualEmbeddedSubtitleCandidate(12, listOf(subtitle, subtitle.copy(format = "ass")), server))
+        assertNull(manualEmbeddedSubtitleCandidate(12, listOf(subtitle.copy(source = "external")), server))
+        // Keep classification identical to the player's isEmbedded routing.
+        assertNull(manualEmbeddedSubtitleCandidate(12, listOf(subtitle.copy(source = "EMBEDDED")), server))
+        assertNull(manualEmbeddedSubtitleCandidate(12, listOf(subtitle.copy(streamIndex = -1)), server))
+        assertNull(manualEmbeddedSubtitleCandidate(12, listOf(subtitle.copy(streamIndex = null)), server))
+        for (format in listOf("pgs", "hdmv_pgs_subtitle", "dvd_subtitle", "dvb_subtitle", "vobsub", "unknown"))
+            assertNull(manualEmbeddedSubtitleCandidate(12, listOf(subtitle.copy(format = format)), server))
+    }
+
+    @Test fun rejectsUntrustedLocationsTicketsAndFallbacks() {
+        val bad = listOf(
+            subtitle.copy(url = "https://other.example.test:8443/subtitles/track/12.vtt?ticket=x"),
+            subtitle.copy(url = "http://media.example.test:8443/subtitles/track/12.vtt?ticket=x"),
+            subtitle.copy(url = "https://media.example.test/subtitles/track/12.vtt?ticket=x"),
+            subtitle.copy(url = "$server/subtitles/track/13.vtt?ticket=x"),
+            subtitle.copy(url = "$server/subtitles/raw/12?ticket=x"),
+            subtitle.copy(url = "$server/subtitles/track/12.vtt"),
+            subtitle.copy(url = "$server/subtitles/track/12.vtt?ticket="),
+            subtitle.copy(url = "$server/subtitles/track/12.vtt?ticket=a&ticket=b"),
+            subtitle.copy(url = "$server/subtitles/track/12.vtt?ticket=a#fragment"),
+            subtitle.copy(url = "https://user:pass@media.example.test:8443/subtitles/track/12.vtt?ticket=x"),
+            subtitle.copy(fallbackUrl = "https://other.example.test/fallback"),
+            subtitle.copy(headers = mapOf("Host" to "other.example.test")),
+            subtitle.copy(headers = mapOf("X-Test" to "valid\r\nInjected: yes")),
+        )
+        bad.forEach { assertNull(manualEmbeddedSubtitleCandidate(12, listOf(it), server)) }
+        assertNull(manualEmbeddedSubtitleCandidate(12, listOf(subtitle), "not a server"))
+    }
+
+    @Test fun selectedNativeStreamMustUniquelyMatchCodecAndFfIndex() {
+        val video = """{"id":1,"type":"video","codec":"hevc","selected":true}"""
+        val audio = """{"id":2,"type":"audio","codec":"aac","ff-index":1,"selected":true}"""
+        val selected = """{"id":3,"type":"sub","codec":"subrip","ff-index":4,"selected":true}"""
+        val otherBitmap = """{"id":4,"type":"sub","codec":"hdmv_pgs_subtitle","ff-index":5,"selected":false}"""
+        assertTrue(mpvSelectedEmbeddedTextMatches("[$video,$audio,$selected,$otherBitmap]", subtitle))
+        val pairs = listOf("ass" to "ssa", "webvtt" to "webvtt-webm", "smi" to "sami",
+            "dfxp" to "ttml", "tx3g" to "mov_text")
+        for ((serverFormat, mpvCodec) in pairs) {
+            assertTrue(mpvSelectedEmbeddedTextMatches("[$video,${selected.replace("subrip", mpvCodec)}]",
+                subtitle.copy(format = serverFormat)))
+        }
+        assertFalse(mpvSelectedEmbeddedTextMatches("[$video,${selected.replace("subrip", "ass")}]", subtitle))
+        assertFalse(mpvSelectedEmbeddedTextMatches("[$video,${selected.replace("true", "false")}]", subtitle))
+        assertFalse(mpvSelectedEmbeddedTextMatches("[$video,${selected.replace("4", "5")}]", subtitle))
+        assertFalse(mpvSelectedEmbeddedTextMatches("[$video,$selected,${otherBitmap.replace("5", "4")}]", subtitle))
+        assertFalse(mpvSelectedEmbeddedTextMatches("[$video,$selected,${otherBitmap.replace("false", "true")}]", subtitle))
+        assertFalse(mpvSelectedEmbeddedTextMatches("[$video,${selected.replace("\"selected\":true", "\"selected\":true,\"external\":true")}]", subtitle))
+        assertFalse(mpvSelectedEmbeddedTextMatches("[$video,${selected.replace("\"ff-index\":4", "\"ff-index\":4.5")}]", subtitle))
+        assertFalse(mpvSelectedEmbeddedTextMatches("[$video,$selected,${otherBitmap.replace("\"ff-index\":5,", "")} ]", subtitle))
+        assertFalse(mpvSelectedEmbeddedTextMatches("broken", subtitle))
+        assertFalse(mpvSelectedEmbeddedTextMatches(null, subtitle))
+    }
+}
