@@ -1,10 +1,10 @@
 # 네이티브 대응 소스
 
-PLEXMINI 1.0.18은 공식 mpv-android **2026-09-17**의 ARM64·ARMv7·x86_64 네이티브 라이브러리를 수정하지 않고 사용합니다. 전체 대응 소스는 APK와 함께 제공하는 `PLEXMINI-1.0.18-corresponding-source.zip`이며, 그 안의 `app-source.zip`이 해당 빌드의 앱 소스입니다.
+PLEXMINI 1.0.19은 공식 mpv-android **2026-09-17**의 ARM64·ARMv7·x86_64 네이티브 라이브러리를 수정하지 않고 사용합니다. 전체 대응 소스는 APK와 함께 제공하는 `PLEXMINI-1.0.19-corresponding-source.zip`이며, 그 안의 `app-source.zip`이 해당 빌드의 앱 소스입니다.
 
-- [통합 APK](https://github.com/bluemirr8520-lgtm/shyniflex/releases/tag/plexmini-renewed-v1.0.18)
-- [전체 대응 소스 ZIP](https://github.com/bluemirr8520-lgtm/shyniflex/releases/download/plexmini-renewed-v1.0.18/PLEXMINI-1.0.18-corresponding-source.zip)
-- [앱 소스 태그 plexmini-renewed-v1.0.18](https://github.com/bluemirr8520-lgtm/shyniflex/tree/plexmini-renewed-v1.0.18)
+- [통합 APK](https://github.com/bluemirr8520-lgtm/shyniflex/releases/tag/plexmini-renewed-v1.0.19)
+- [전체 대응 소스 ZIP](https://github.com/bluemirr8520-lgtm/shyniflex/releases/download/plexmini-renewed-v1.0.19/PLEXMINI-1.0.19-corresponding-source.zip)
+- [앱 소스 태그 plexmini-renewed-v1.0.19](https://github.com/bluemirr8520-lgtm/shyniflex/tree/plexmini-renewed-v1.0.19)
 
 이 배포의 통합 APK와 대응 소스 ZIP은 세 CPU의 네이티브 런타임과 전체 네이티브 소스를 함께 제공합니다.
 

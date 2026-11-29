@@ -243,6 +243,85 @@ class PlexClientTest {
         assertEquals(server.url("/plex/library/parts/1085/video.mkv").toString(), nextPlayback.url)
     }
 
+    @Test fun episodeDetailsPreserveListedParentWhenMetadataOmitsItForContinuousPlayback() = runBlocking {
+        val listed = requireNotNull(client.mediaItem(episode(84, 2, 1), 9))
+        val sparse = episode(84, 2, 1).apply {
+            remove("grandparentRatingKey"); remove("parentRatingKey"); remove("parentIndex")
+        }
+        container("Metadata", sparse)
+        val displayed = client.itemInfo(listed).item
+        assertEquals(500, displayed.showId)
+        assertEquals(500, displayed.viewItemId)
+        assertEquals(2, displayed.seasonNumber)
+        assertEquals("/library/metadata/502/children", displayed.folderKey)
+
+        container("Metadata", sparse)
+        val original = client.playback(displayed)
+        container("Metadata", JSONObject("""{"ratingKey":502,"type":"season","title":"S2","index":2}"""))
+        val next = episode(85, 2, 2).apply {
+            remove("grandparentRatingKey"); remove("parentRatingKey"); remove("parentIndex")
+        }
+        container("Metadata", sparse, next)
+        assertEquals(85, continuousPlaybackTarget(true, original, client.neighbors(original, includePrevious = false))?.id)
+    }
+
+    @Test fun episodeDetailsRejectConflictingListedParentContext() = runBlocking {
+        val listed = requireNotNull(client.mediaItem(episode(84, 2, 1), 9)).copy(showId = 999, viewItemId = 999)
+        container("Metadata", episode(84, 2, 1))
+        val updated = client.itemInfo(listed).item
+        assertEquals(500, updated.showId)
+        assertEquals(500, updated.viewItemId)
+    }
+
+    @Test fun autoNextFindsEpisodeInVerifiedSeasonWhenStoredParentKeyIsStale() = runBlocking {
+        val stale = episode(84, 2, 1).put("parentRatingKey", 999)
+        container("Metadata", stale)
+        val spec = client.playback(MediaItem(84, 9, "First", "episode"))
+        container("Metadata", JSONObject("""{"ratingKey":502,"type":"season","title":"S2","index":2}"""))
+        container("Metadata", episode(84, 2, 1), episode(85, 2, 2))
+        assertEquals(85, continuousPlaybackTarget(true, spec, client.neighbors(spec, includePrevious = false))?.id)
+    }
+
+    @Test fun staleParentFallbackNeverAcceptsASeasonWithoutTheExactCurrentEpisode() = runBlocking {
+        val stale = episode(84, 2, 1).put("parentRatingKey", 999)
+        container("Metadata", stale)
+        val spec = client.playback(MediaItem(84, 9, "First", "episode"))
+        container("Metadata", JSONObject("""{"ratingKey":502,"type":"season","title":"S2","index":2}"""))
+        container("Metadata", episode(84, 2, 1).put("grandparentRatingKey", 999), episode(85, 2, 2))
+        assertNull(continuousPlaybackTarget(true, spec, client.neighbors(spec, includePrevious = false)))
+    }
+
+    @Test fun autoNextChecksSeasonHintIfStaleParentStillNamesAnotherSeason() = runBlocking {
+        val stale = episode(84, 2, 1).put("parentRatingKey", 501)
+        container("Metadata", stale)
+        val spec = client.playback(MediaItem(84, 9, "First", "episode"))
+        container("Metadata", JSONObject("""{"ratingKey":501,"type":"season","title":"S1","index":1}"""),
+            JSONObject("""{"ratingKey":502,"type":"season","title":"S2","index":2}"""))
+        container("Metadata", episode(79, 1, 9))
+        container("Metadata", episode(84, 2, 1), episode(85, 2, 2))
+        assertEquals(85, continuousPlaybackTarget(true, spec, client.neighbors(spec, includePrevious = false))?.id)
+    }
+
+    @Test fun autoNextRejectsAmbiguousEpisodePresentInTwoCandidateSeasons() = runBlocking {
+        val stale = episode(84, 2, 1).put("parentRatingKey", 501)
+        container("Metadata", stale)
+        val spec = client.playback(MediaItem(84, 9, "First", "episode"))
+        container("Metadata", JSONObject("""{"ratingKey":501,"type":"season","title":"Unknown"}"""),
+            JSONObject("""{"ratingKey":502,"type":"season","title":"S2","index":2}"""))
+        container("Metadata", episode(84, 2, 1).put("parentRatingKey", 501), episode(86, 2, 2).put("parentRatingKey", 501))
+        container("Metadata", episode(84, 2, 1), episode(85, 2, 2))
+        assertNull(continuousPlaybackTarget(true, spec, client.neighbors(spec, includePrevious = false)))
+        assertEquals(4, server.requestCount)
+    }
+
+    @Test fun autoNextRejectsEpisodeWithConflictingNumberDespiteMatchingId() = runBlocking {
+        container("Metadata", episode(84, 2, 1))
+        val spec = client.playback(MediaItem(84, 9, "First", "episode"))
+        container("Metadata", JSONObject("""{"ratingKey":502,"type":"season","title":"S2","index":2}"""))
+        container("Metadata", episode(84, 2, 2), episode(85, 2, 3))
+        assertNull(continuousPlaybackTarget(true, spec, client.neighbors(spec, includePrevious = false)))
+    }
+
     @Test fun autoNextCrossesAnEmptySeasonWithoutServingAnotherShowsEpisode() = runBlocking {
         val first = episode(80, 1, 9)
         container("Metadata", first)

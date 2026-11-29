@@ -273,7 +273,8 @@ class PlexClient(server: String, token: String, deviceId: String) {
 
     suspend fun itemInfo(item: MediaItem): PlexItemInfo {
         val row = metadata(item.id)
-        val updated = mediaItem(row, item.libraryId) ?: throw IOException("작품 정보를 읽지 못했습니다.")
+        val updated = mediaItem(row, item.libraryId)?.withListedEpisodeContext(item)
+            ?: throw IOException("작품 정보를 읽지 못했습니다.")
         val versions = row.rows("Media").filter(::isPlayableVersion).map { media ->
             val part = media.rows("Part").single()
             val resolution = media.stringOrNull("videoResolution")?.let {
@@ -482,9 +483,17 @@ class PlexClient(server: String, token: String, deviceId: String) {
         val item = spec.sourceItem?.takeIf { it.type == "episode" } ?: return PlaybackNeighbors()
         val show = item.showId ?: return PlaybackNeighbors(currentEpisode = item)
         val seasons = allChildren(show, item.libraryId).filter { it.type == "season" }.sortedBy { it.seasonNumber }
-        val season = if (item.folderKey != null) seasons.indexOfFirst { item.folderKey == "/library/metadata/${it.id}/children" }
-            else seasons.indexOfFirst { item.seasonNumber != null && it.seasonNumber == item.seasonNumber }
-        if (season < 0) return PlaybackNeighbors(currentEpisode = item)
+        val byFolder = item.folderKey?.let { key ->
+            seasons.indexOfFirst { key == "/library/metadata/${it.id}/children" }.takeIf { it >= 0 }
+        }
+        // Plex can retain an obsolete parent key after a library move. A season
+        // number is only a search hint: below we still require the exact current
+        // episode in this show's same-library children before exposing a neighbor.
+        val byNumber = item.seasonNumber?.let { number ->
+            seasons.indices.filter { seasons[it].seasonNumber == number }.singleOrNull()
+        }
+        val candidates = listOfNotNull(byFolder, byNumber).distinct()
+        if (candidates.isEmpty()) return PlaybackNeighbors(currentEpisode = item)
         suspend fun seasonEpisodes(index: Int): List<MediaItem> {
             val parent = seasons[index]
             return children(parent.copy(showId = parent.showId ?: show)).filter {
@@ -493,6 +502,23 @@ class PlexClient(server: String, token: String, deviceId: String) {
             }.map { if (it.episodeNumber == null) detail(it) else it }
                 .filter { it.episodeNumber != null }.sortedBy { it.episodeNumber }
         }
+        // A stored folder can also point to another still-existing season. Only
+        // accept one candidate with the exact current episode and consistent
+        // known numbering; contradictory server responses must fail closed.
+        var matched: Pair<Int, List<MediaItem>>? = null
+        for (candidate in candidates) {
+            val rows = seasonEpisodes(candidate)
+            if (rows.any { row ->
+                    row.id == item.id &&
+                        (item.seasonNumber == null || row.seasonNumber == item.seasonNumber) &&
+                        (item.episodeNumber == null || row.episodeNumber == item.episodeNumber) &&
+                        (seasons[candidate].seasonNumber == null || row.seasonNumber == seasons[candidate].seasonNumber)
+                }) {
+                if (matched != null) return PlaybackNeighbors(currentEpisode = item)
+                matched = candidate to rows
+            }
+        }
+        val (season, episodes) = matched ?: return PlaybackNeighbors(currentEpisode = item)
         suspend fun adjacentSeason(step: Int): MediaItem? {
             var cursor = season + step
             while (cursor in seasons.indices) {
@@ -502,7 +528,6 @@ class PlexClient(server: String, token: String, deviceId: String) {
             }
             return null
         }
-        val episodes = seasonEpisodes(season)
         val index = episodes.indexOfFirst { it.id == item.id }
         if (index < 0) return PlaybackNeighbors(currentEpisode = item)
         val previous = if (includePrevious) episodes.getOrNull(index - 1) ?: adjacentSeason(-1) else null
