@@ -532,10 +532,29 @@ class ShyniClient(
         currentCoroutineContext().ensureActive(); authorization()
         val current = spec.sourceItem?.takeIf { it.playable && it.libraryId == spec.libraryId }
             ?: return@withContext PlaybackNeighbors()
+        fun validOrder(row: JSONObject, key: String, parsed: Int?): Boolean {
+            if (row.isNull(key)) return true
+            return runCatching {
+                val value = row.opt(key)
+                if (value !is Number && value !is String) return@runCatching false
+                val exact = java.math.BigDecimal(value.toString()).intValueExact()
+                exact >= 0 && exact == parsed
+            }.getOrDefault(false)
+        }
         if (episodeOnly && current.type != "episode") return@withContext PlaybackNeighbors()
         val libraryId = spec.libraryId
         val privateCatalog = current.isSpoiler
         val currentInfo = partMediaInfo(spec)
+        val boundShowId = currentInfo.optJSONObject("item")?.let { row ->
+            val id = row.exactPositiveInt("id") ?: row.exactPositiveInt("metadata_item_id")
+            row.exactPositiveInt("show_id")?.takeIf {
+                id == current.id && (row.isNull("id") || row.exactPositiveInt("id") == current.id) &&
+                    (row.isNull("metadata_item_id") || row.exactPositiveInt("metadata_item_id") == current.id) &&
+                    row.exactPositiveInt("library_view_id") == libraryId &&
+                    row.exactPositiveInt("view_item_id") == current.viewItemId &&
+                    (privateCatalog || !row.optBoolean("spoiler_enabled"))
+            }
+        }
         val parts = physicalParts(currentInfo)
         val active = parts.singleOrNull { it.partId == spec.partId } ?: return@withContext PlaybackNeighbors()
         val folder = active.folderKey
@@ -554,6 +573,7 @@ class ShyniClient(
         var episodeEntries = emptyList<MediaItem>()
         var episodeShowBindingClear = false
         var invalidCurrentEpisode = false
+        var invalidEpisodeCatalog = false
         val entries = when (current.type) {
             "movie" -> {
                 val query = spec.navigationQuery.trim()
@@ -571,23 +591,40 @@ class ShyniClient(
             }
             "episode" -> {
                 try {
-                    val showId = current.showId?.also { episodeShowBindingClear = it > 0 }
+                    if (current.showId != null && boundShowId != null && current.showId != boundShowId)
+                        return@withContext PlaybackNeighbors(previousPart, nextPart)
+                    val showId = (current.showId?.takeIf { it > 0 } ?: boundShowId)?.also { episodeShowBindingClear = true }
                         ?: current.viewItemId?.let { viewItemId ->
                             val matches = rows(request("/libraries/$libraryId/shows?sort=title",
                                 responseLimit = 16L * 1024 * 1024, spoiler = privateCatalog))
-                                .take(10_000).filter { it.intOrNull("view_item_id") == viewItemId }
-                            episodeShowBindingClear = matches.mapNotNull { it.intOrNull("id") }.distinct().size == 1
-                            matches.firstOrNull()?.intOrNull("id")
+                                .take(10_000).filter { !it.optBoolean("remote") && it.stringOrNull("federated_id") == null &&
+                                    it.exactPositiveInt("view_item_id") == viewItemId &&
+                                    (it.isNull("library_view_id") || it.exactPositiveInt("library_view_id") == libraryId) &&
+                                    (privateCatalog || !it.optBoolean("spoiler_enabled")) }
+                            val ids = matches.mapNotNull { row ->
+                                val id = row.exactPositiveInt("id") ?: row.exactPositiveInt("metadata_item_id")
+                                id?.takeIf { (row.isNull("id") || row.exactPositiveInt("id") == it) &&
+                                    (row.isNull("metadata_item_id") || row.exactPositiveInt("metadata_item_id") == it) }
+                            }.distinct()
+                            episodeShowBindingClear = ids.size == 1
+                            ids.singleOrNull()
                         } ?: return@withContext PlaybackNeighbors(previousPart, nextPart)
                     val parsed = rows(request("/libraries/$libraryId/shows/$showId/episodes",
                         responseLimit = 16L * 1024 * 1024, spoiler = privateCatalog), "items", "episodes")
                         .asSequence().filter { !it.optBoolean("remote") && it.stringOrNull("federated_id") == null }
                         .take(10_000).map { row ->
                             parseMedia(row, libraryId, "episode").let { episode ->
+                                if ((!row.isNull("id") && row.exactPositiveInt("id") != episode.id) ||
+                                    (!row.isNull("metadata_item_id") && row.exactPositiveInt("metadata_item_id") != episode.id) ||
+                                    (!row.isNull("view_item_id") && row.exactPositiveInt("view_item_id") != episode.viewItemId) ||
+                                    (!row.isNull("show_id") && row.exactPositiveInt("show_id") != episode.showId) ||
+                                    !validOrder(row, "season_number", episode.seasonNumber) ||
+                                    !validOrder(row, "episode_number", episode.episodeNumber) ||
+                                    (row.isNull("episode_number") && !validOrder(row, "index_", episode.episodeNumber))) invalidEpisodeCatalog = true
                                 val sameShow = episodeShowBindingClear && episode.type == "episode" &&
                                     (row.isNull("library_view_id") || row.exactPositiveInt("library_view_id") == libraryId) &&
                                     (episode.showId == null || episode.showId == showId) &&
-                                    (episode.viewItemId == null || episode.viewItemId == current.viewItemId) &&
+                                    (episode.id != current.id || episode.viewItemId == null || episode.viewItemId == current.viewItemId) &&
                                     (episode.isSpoiler || privateCatalog) == current.isSpoiler
                                 if (episode.id == current.id && !sameShow) invalidCurrentEpisode = true
                                 row to episode.copy(showTitle = episode.showTitle ?: current.showTitle.takeIf { sameShow })
@@ -600,11 +637,12 @@ class ShyniClient(
                         (row.isNull("library_view_id") || row.exactPositiveInt("library_view_id") == libraryId) &&
                             (item.showId == null || item.showId == showId)
                     }.map { (_, item) -> item.copy(showId = showId, isSpoiler = item.isSpoiler || privateCatalog,
-                            viewItemId = item.viewItemId ?: current.viewItemId) }
-                        .filter { it.type == "episode" && it.id > 0 && it.viewItemId == current.viewItemId &&
+                            viewItemId = item.viewItemId ?: current.viewItemId.takeIf { item.id == current.id }) }
+                        .filter { it.type == "episode" && it.id > 0 && (it.viewItemId == null || it.viewItemId > 0) &&
+                            (it.id != current.id || it.viewItemId == current.viewItemId) &&
                             it.isSpoiler == privateCatalog }
                     parsed.map { (_, item) -> item.copy(showId = showId, isSpoiler = privateCatalog,
-                        viewItemId = item.viewItemId ?: current.viewItemId) }
+                        viewItemId = item.viewItemId ?: current.viewItemId.takeIf { item.id == current.id }) }
                         .filter { it.type == "episode" && it.viewItemId != null }
                         .sortedWith(compareBy<MediaItem> { it.seasonNumber ?: Int.MAX_VALUE }
                             .thenBy { it.episodeNumber ?: Int.MAX_VALUE }.thenBy { it.id })
@@ -631,18 +669,25 @@ class ShyniClient(
             if (folder == null) return null
             for (candidate in candidates.take(8)) {
                 val info = try {
-                    mediaInfo("$libraryId:item:${candidate.id}",
+                    mediaInfo("$libraryId:item:${candidate.id}:view:${candidate.viewItemId}",
                         "/libraries/$libraryId/media_info/item/${candidate.id}?library_view_id=$libraryId&view_item_id=${candidate.viewItemId}", privateCatalog)
                 } catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
                 catch (_: Exception) { continue }
-                val matching = physicalParts(info).filter { it.folderKey == folder && it.partId != spec.partId }
+                if (current.type == "episode") {
+                    val item = info.optJSONObject("item") ?: continue
+                    if (item.exactPositiveInt("id") != candidate.id ||
+                        (!item.isNull("view_item_id") && item.exactPositiveInt("view_item_id") != candidate.viewItemId) ||
+                        (!item.isNull("library_view_id") && item.exactPositiveInt("library_view_id") != libraryId)) continue
+                }
+                val matching = physicalParts(info).filter { it.folderKey == folder && it.partId != spec.partId &&
+                    (current.type != "episode" || it.metadataId == candidate.id) }
                     .sortedWith(compareBy<PhysicalPart> { it.partIndex ?: Int.MAX_VALUE }.thenBy { it.fileName }.thenBy { it.partId })
                 matching.firstOrNull()?.let { return navigationItem(candidate, it) }
             }
             return null
         }
         suspend fun verifiedNextEpisode(): Pair<MediaItem, MediaItem>? {
-            if (!canFindNextEpisode || !episodeShowBindingClear || invalidCurrentEpisode) return null
+            if (!canFindNextEpisode || !episodeShowBindingClear || invalidCurrentEpisode || invalidEpisodeCatalog) return null
             // The current View's exact episode may fill in numbers omitted by a
             // continue-watching card; never replace a conflicting number or guess.
             val anchor = episodeEntries.filter { it.id == current.id }.singleOrNull() ?: return null
@@ -650,33 +695,123 @@ class ShyniClient(
             val episode = anchor.episodeNumber?.takeIf { it >= 0 } ?: return null
             if ((current.seasonNumber != null && current.seasonNumber != season) ||
                 (current.episodeNumber != null && current.episodeNumber != episode)) return null
-            val candidates = episodeEntries.filter {
+            val ordered = episodeEntries.filter {
                 it.id != current.id && it.id != active.metadataId &&
                     it.seasonNumber?.let { value -> value >= 0 } == true &&
                     it.episodeNumber?.let { value -> value >= 0 } == true &&
                     (it.seasonNumber!! > season || (it.seasonNumber == season && it.episodeNumber!! > episode))
             }.sortedWith(compareBy<MediaItem> { it.seasonNumber!! }.thenBy { it.episodeNumber!! }.thenBy { it.id })
-                .distinctBy { it.id }
+            val next = ordered.firstOrNull() ?: return null
+            // Never skip ahead when the next episode is ambiguous or cannot be
+            // verified. The first ordered position must bind one ID and View.
+            if (episodeEntries.count { it.id == next.id } != 1 ||
+                ordered.count { it.seasonNumber == next.seasonNumber && it.episodeNumber == next.episodeNumber } != 1) return null
+            val candidates = listOf(next)
+            suspend fun infoFor(candidate: MediaItem, view: Int): JSONObject = mediaInfo(
+                "$libraryId:item:${candidate.id}:view:$view",
+                "/libraries/$libraryId/media_info/item/${candidate.id}?library_view_id=$libraryId&view_item_id=$view",
+                privateCatalog, validate = authorization)
+
+            // Some show catalogues omit individual View IDs. Look up the
+            // candidate in its one known season, without guessing its View.
+            suspend fun episodeViewFromSeason(candidate: MediaItem): Int? {
+                val showId = candidate.showId ?: return null
+                val seasonNumber = candidate.seasonNumber ?: return null
+                authorization()
+                val seasons = rows(request("/libraries/$libraryId/shows/$showId/seasons?platform=mobile",
+                    spoiler = privateCatalog), "items", "results").map { row ->
+                    row to parseMedia(row, libraryId, "season")
+                }.filter { (row, season) -> season.id > 0 && season.seasonNumber == seasonNumber &&
+                    (row.isNull("library_view_id") || row.exactPositiveInt("library_view_id") == libraryId) &&
+                    (season.showId == null || season.showId == showId) &&
+                    (season.isSpoiler || privateCatalog) == privateCatalog }
+                val season = seasons.singleOrNull()?.second ?: return null
+                val matches = mutableListOf<MediaItem>()
+                var offset = 0
+                while (offset < 300) {
+                    authorization()
+                    val batch = rows(request("/libraries/$libraryId/shows/$showId/seasons/${season.id}/episodes?limit=100&offset=$offset",
+                        spoiler = privateCatalog), "items", "episodes")
+                    val sameId = batch.map { row -> row to parseMedia(row, libraryId, "episode") }
+                        .filter { (_, item) -> item.id == candidate.id && item.type == "episode" }
+                    if (sameId.any { (row, item) ->
+                            (!row.isNull("id") && row.exactPositiveInt("id") != item.id) ||
+                            (!row.isNull("metadata_item_id") && row.exactPositiveInt("metadata_item_id") != item.id) ||
+                            (!row.isNull("view_item_id") && row.exactPositiveInt("view_item_id") != item.viewItemId) ||
+                            (!row.isNull("show_id") && row.exactPositiveInt("show_id") != showId) ||
+                            (!row.isNull("library_view_id") && row.exactPositiveInt("library_view_id") != libraryId) ||
+                            (item.isSpoiler || privateCatalog) != privateCatalog ||
+                            !validOrder(row, "season_number", item.seasonNumber) ||
+                            !validOrder(row, "episode_number", item.episodeNumber) ||
+                            (item.seasonNumber != null && item.seasonNumber != candidate.seasonNumber) ||
+                            (item.episodeNumber != null && item.episodeNumber != candidate.episodeNumber) }) {
+                        throw IllegalStateException("Conflicting episode order")
+                    }
+                    matches += sameId.filter { (row, item) ->
+                            (row.isNull("id") || row.exactPositiveInt("id") == item.id) &&
+                            (row.isNull("metadata_item_id") || row.exactPositiveInt("metadata_item_id") == item.id) &&
+                            (row.isNull("view_item_id") || row.exactPositiveInt("view_item_id") == item.viewItemId) &&
+                            (row.isNull("show_id") || row.exactPositiveInt("show_id") == item.showId) &&
+                            (row.isNull("library_view_id") || row.exactPositiveInt("library_view_id") == libraryId) &&
+                            (item.showId == null || item.showId == showId) &&
+                            (item.seasonNumber == null || item.seasonNumber == candidate.seasonNumber) &&
+                            (item.episodeNumber == null || item.episodeNumber == candidate.episodeNumber) &&
+                            (item.isSpoiler || privateCatalog) == privateCatalog }
+                        .map { it.second }
+                    if (batch.size < 100) {
+                        if (matches.size > 1) throw IllegalStateException("Ambiguous episode View")
+                        return matches.singleOrNull()?.viewItemId?.takeIf { it > 0 }
+                    }
+                    offset += batch.size
+                }
+                return null
+            }
             for (candidate in candidates.take(8)) {
-                val info = try {
-                    mediaInfo("$libraryId:item:${candidate.id}",
-                        "/libraries/$libraryId/media_info/item/${candidate.id}?library_view_id=$libraryId&view_item_id=${candidate.viewItemId}", privateCatalog)
+                val resolved = try {
+                    val explicit = candidate.viewItemId?.takeIf { it > 0 }
+                    if (explicit != null) candidate to infoFor(candidate, explicit)
+                    else {
+                        // Consult the authenticated season first: a per-episode
+                        // server may reject the current episode's View with 403.
+                        val ownView = try { episodeViewFromSeason(candidate) }
+                        catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
+                        catch (error: ApiException) {
+                            if (error.status == 401 || error.status == 403) throw error
+                            null
+                        }
+                        if (ownView != null) {
+                            candidate.copy(viewItemId = ownView) to infoFor(candidate, ownView)
+                        } else {
+                            val commonView = current.viewItemId ?: continue
+                            val commonInfo = infoFor(candidate, commonView)
+                            val commonItem = commonInfo.optJSONObject("item") ?: continue
+                            if (commonItem.exactPositiveInt("id") != candidate.id ||
+                                commonItem.exactPositiveInt("view_item_id") != commonView ||
+                                (!commonItem.isNull("library_view_id") && commonItem.exactPositiveInt("library_view_id") != libraryId)) continue
+                            candidate.copy(viewItemId = commonView) to commonInfo
+                        }
+                    }
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (error: ApiException) {
                     if (error.status == 401 || error.status == 403) throw error
                     continue
                 } catch (_: Exception) { continue }
-                if (info.optJSONObject("item")?.intOrNull("id") != candidate.id) continue
-                val matching = physicalParts(info).filter { it.metadataId == candidate.id && it.partId != spec.partId }
+                val (boundCandidate, info) = resolved
+                val item = info.optJSONObject("item") ?: continue
+                if (item.exactPositiveInt("id") != boundCandidate.id ||
+                    (!item.isNull("view_item_id") && item.exactPositiveInt("view_item_id") != boundCandidate.viewItemId) ||
+                    (!item.isNull("library_view_id") && item.exactPositiveInt("library_view_id") != libraryId)) continue
+                val matching = physicalParts(info).filter { it.metadataId == boundCandidate.id && it.partId != spec.partId }
                     .sortedWith(compareBy<PhysicalPart> { it.partIndex ?: Int.MAX_VALUE }.thenBy { it.fileName }.thenBy { it.partId })
-                matching.firstOrNull()?.let { return anchor to navigationItem(candidate, it) }
+                matching.firstOrNull()?.let { return anchor to navigationItem(boundCandidate, it) }
             }
             return null
         }
         if (episodeOnly) {
             val verifiedEpisode = verifiedNextEpisode()
-            return@withContext PlaybackNeighbors(nextEpisode = verifiedEpisode?.second, currentEpisode = verifiedEpisode?.first)
+            return@withContext PlaybackNeighbors(nextEpisode = verifiedEpisode?.second, currentEpisode = verifiedEpisode?.first,
+                verifiedEpisodeViews = verifiedEpisode != null)
         }
         if (index < 0) return@withContext PlaybackNeighbors(previousPart, nextPart)
         coroutineScope {
@@ -687,7 +822,8 @@ class ShyniClient(
             val previousItem = previous.await()
             val nextItem = next.await()
             val verifiedEpisode = verifiedNextEpisode()
-            PlaybackNeighbors(previousItem, nextItem, verifiedEpisode?.second, verifiedEpisode?.first)
+            PlaybackNeighbors(previousItem, nextItem, verifiedEpisode?.second, verifiedEpisode?.first,
+                verifiedEpisodeViews = verifiedEpisode != null)
         }
         }.also { currentCoroutineContext().ensureActive(); authorization() }
     }
@@ -1263,15 +1399,50 @@ class ShyniClient(
             val value = request("/libraries/${episode.libraryId}/shows?sort=title",
                 responseLimit = 16L * 1024 * 1024, spoiler = episode.isSpoiler)
             requireCurrent()
-            val candidates = rows(value, "items", "results").asSequence().take(10_000)
-                .filter { !it.optBoolean("remote") && it.stringOrNull("federated_id") == null &&
-                    it.exactPositiveInt("view_item_id") == episode.viewItemId &&
-                    (episode.isSpoiler || !it.optBoolean("spoiler_enabled")) }
+            val catalogue = rows(value, "items", "results").take(10_000)
+            val candidates = catalogue.asSequence()
+                .filter { row ->
+                    val id = row.exactPositiveInt("id") ?: row.exactPositiveInt("metadata_item_id")
+                    !row.optBoolean("remote") && row.stringOrNull("federated_id") == null && id != null &&
+                        (row.isNull("id") || row.exactPositiveInt("id") == id) &&
+                        (row.isNull("metadata_item_id") || row.exactPositiveInt("metadata_item_id") == id) &&
+                        (row.isNull("library_view_id") || row.exactPositiveInt("library_view_id") == episode.libraryId) &&
+                        row.exactPositiveInt("view_item_id") == episode.viewItemId &&
+                        (episode.isSpoiler || !row.optBoolean("spoiler_enabled"))
+                }
                 .map { parseMedia(it, episode.libraryId, "show") }
                 .filter { it.type in setOf("show", "tv") && it.id > 0 && it.viewItemId == episode.viewItemId }
                 .distinctBy { it.id }.map { it.copy(isSpoiler = episode.isSpoiler) }.toList()
             requireCurrent()
-            candidates.singleOrNull()
+            if (candidates.isNotEmpty()) return@withContext candidates.singleOrNull()
+            // Show and episode View IDs may be distinct. The playback-bound
+            // episode media-info must explicitly identify the same episode,
+            // library and View before its show_id can be used for recovery.
+            val info = try {
+                request("/libraries/${episode.libraryId}/media_info/item/${episode.id}?library_view_id=${episode.libraryId}&view_item_id=${episode.viewItemId}",
+                    responseLimit = 2L * 1024 * 1024, spoiler = episode.isSpoiler).objectValue()
+            } catch (cancelled: CancellationException) { throw cancelled }
+            catch (error: ApiException) { if (error.status == 401 || error.status == 403) throw error else return@withContext null }
+            requireCurrent()
+            val row = info.optJSONObject("item") ?: return@withContext null
+            val rowId = row.exactPositiveInt("id") ?: row.exactPositiveInt("metadata_item_id") ?: return@withContext null
+            if (rowId != episode.id || (!row.isNull("id") && row.exactPositiveInt("id") != episode.id) ||
+                (!row.isNull("metadata_item_id") && row.exactPositiveInt("metadata_item_id") != episode.id) ||
+                row.exactPositiveInt("library_view_id") != episode.libraryId ||
+                row.exactPositiveInt("view_item_id") != episode.viewItemId ||
+                (!episode.isSpoiler && row.optBoolean("spoiler_enabled"))) return@withContext null
+            val showId = row.exactPositiveInt("show_id") ?: return@withContext null
+            val shows = catalogue.asSequence().filter { !it.optBoolean("remote") && it.stringOrNull("federated_id") == null &&
+                (it.exactPositiveInt("id") ?: it.exactPositiveInt("metadata_item_id")) == showId &&
+                (it.isNull("id") || it.exactPositiveInt("id") == showId) &&
+                (it.isNull("metadata_item_id") || it.exactPositiveInt("metadata_item_id") == showId) &&
+                (episode.isSpoiler || !it.optBoolean("spoiler_enabled")) &&
+                (it.isNull("library_view_id") || it.exactPositiveInt("library_view_id") == episode.libraryId) }
+                .map { parseMedia(it, episode.libraryId, "show") }
+                .filter { it.type in setOf("show", "tv") && it.id == showId }
+                .map { it.copy(isSpoiler = episode.isSpoiler) }.toList()
+            requireCurrent()
+            shows.singleOrNull()
         }
     }
 

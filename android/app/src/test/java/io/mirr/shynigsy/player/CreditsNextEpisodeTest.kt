@@ -41,4 +41,14 @@ class CreditsNextEpisodeTest {
             next.copy(playbackPartId = 92))
         invalid.forEach { target -> assertNull(verifiedCreditsNextEpisode(spec, PlaybackNeighbors(nextEpisode = target))) }
     }
+
+    @Test fun distinctEpisodeViewsNeedClientVerificationAndAnExactCurrentAnchor() {
+        val distinct = next.copy(viewItemId = 602)
+        assertNull(verifiedCreditsNextEpisode(spec, PlaybackNeighbors(nextEpisode = distinct, currentEpisode = source)))
+        assertNull(verifiedCreditsNextEpisode(spec, PlaybackNeighbors(nextEpisode = distinct, verifiedEpisodeViews = true)))
+        assertNull(verifiedCreditsNextEpisode(spec, PlaybackNeighbors(nextEpisode = distinct,
+            currentEpisode = source.copy(viewItemId = 999), verifiedEpisodeViews = true)))
+        assertEquals(distinct, verifiedCreditsNextEpisode(spec, PlaybackNeighbors(nextEpisode = distinct,
+            currentEpisode = source, verifiedEpisodeViews = true)))
+    }
 }

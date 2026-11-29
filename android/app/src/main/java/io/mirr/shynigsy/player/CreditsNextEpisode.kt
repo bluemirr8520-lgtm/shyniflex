@@ -12,7 +12,9 @@ internal fun verifiedCreditsNextEpisode(spec: PlaybackSpec, neighbors: PlaybackN
             it.viewItemId?.let { view -> view > 0 } == true
     } ?: return null
     val target = neighbors?.nextEpisode ?: return null
-    val current = if (source.seasonNumber != null && source.episodeNumber != null) source else {
+    val distinctViews = target.viewItemId != source.viewItemId
+    if (distinctViews && !neighbors.verifiedEpisodeViews) return null
+    val current = if (!distinctViews && source.seasonNumber != null && source.episodeNumber != null) source else {
         val verified = neighbors.currentEpisode ?: return null
         if (verified.type != "episode" || verified.id != source.id || verified.libraryId != source.libraryId ||
             verified.viewItemId != source.viewItemId || verified.isSpoiler != source.isSpoiler ||
@@ -28,7 +30,7 @@ internal fun verifiedCreditsNextEpisode(spec: PlaybackSpec, neighbors: PlaybackN
     val targetEpisode = target.episodeNumber ?: return null
     return target.takeIf {
         it.type == "episode" && it.id != source.id && it.libraryId == source.libraryId &&
-            it.viewItemId == source.viewItemId && it.isSpoiler == source.isSpoiler && it.showId != null &&
+            it.viewItemId?.let { view -> view > 0 } == true && it.isSpoiler == source.isSpoiler && it.showId != null &&
             (current.showId == null || it.showId == current.showId) &&
             season >= 0 && episode >= 0 && targetSeason >= 0 && targetEpisode >= 0 &&
             (targetSeason > season || targetSeason == season && targetEpisode > episode) &&

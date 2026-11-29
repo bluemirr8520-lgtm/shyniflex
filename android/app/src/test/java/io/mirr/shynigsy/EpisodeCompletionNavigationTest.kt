@@ -12,10 +12,21 @@ class EpisodeCompletionNavigationTest {
     private val detail = MediaDetails(show, listOf(episode))
 
     @Test fun restoresExistingSeriesFromEpisodeDetailOrLaterEpisode() {
-        val stack = listOf(detail, MediaDetails(episode))
+        val season = MediaItem(2, 8, "Season 2", "season", showId = 19, seasonNumber = 2)
+        val stack = listOf(detail.copy(seasons = listOf(season)), MediaDetails(episode))
         assertEquals(0, completedEpisodeSeriesIndex(stack, episode))
         assertEquals(0, completedEpisodeSeriesIndex(stack, episode.copy(id = 43)))
+        // Series and episode View item IDs are not necessarily identical.
+        assertEquals(0, completedEpisodeSeriesIndex(stack, episode.copy(id = 43, viewItemId = 52)))
         assertTrue(verifiedEpisodeInSeries(detail, episode))
+    }
+
+    @Test fun unknownOrAmbiguousSeasonDoesNotReuseTheWrongEpisodeList() {
+        val later = episode.copy(id = 43, viewItemId = 52)
+        assertNull(completedEpisodeSeriesIndex(listOf(detail), later))
+        val season = MediaItem(2, 8, "Season 2", "season", showId = 19, seasonNumber = 2)
+        assertNull(completedEpisodeSeriesIndex(listOf(detail.copy(seasons = listOf(season, season.copy(id = 3)))), later))
+        assertNull(completedEpisodeSeriesIndex(listOf(detail.copy(seasons = listOf(season))), later.copy(seasonNumber = null)))
     }
 
     @Test fun rejectsWrongLibraryViewShowOrPrivateScope() {
@@ -76,5 +87,23 @@ class EpisodeCompletionNavigationTest {
             listOf(episode.copy(viewItemId = 99))
         }
         assertNull(absent)
+    }
+
+    @Test fun missingEpisodeViewIsRecoveredOnlyForTheUniqueCompletedEpisode() = runBlocking {
+        val season = MediaItem(2, 8, "Season 2", "season", showId = 19, seasonNumber = 2)
+        val series = MediaDetails(show, listOf(season))
+        val recovered = findCompletedEpisodeSeries(series, episode) { listOf(episode.copy(viewItemId = null)) }
+        assertEquals(episode.viewItemId, recovered?.children?.single()?.viewItemId)
+
+        val conflicting = findCompletedEpisodeSeries(series, episode) { listOf(episode.copy(viewItemId = 99)) }
+        assertNull(conflicting)
+        val ambiguous = findCompletedEpisodeSeries(series, episode) {
+            listOf(episode.copy(viewItemId = null), episode.copy(viewItemId = 99))
+        }
+        assertNull(ambiguous)
+        val wrongShow = findCompletedEpisodeSeries(series.copy(item = show.copy(id = 20)), episode) {
+            listOf(episode.copy(viewItemId = null))
+        }
+        assertNull(wrongShow)
     }
 }
