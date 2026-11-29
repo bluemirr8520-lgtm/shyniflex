@@ -1694,12 +1694,20 @@ class NativePlayerActivity : AppCompatActivity() {
     private fun finishReplacementAfterFirstFrame(created: Player) {
         if (player !== created || !canFinishPlaybackHandoff(conversionRestore != null,
                 playbackFirstFrameReported, mpvProbePending)) return
+        val wasContinuousHandoff = continuousPrevious != null
         conversionRestore = null
         continuousPrevious = null
         continuousPlaybackGate.reset()
         dismissContinuousLoading(restoreFocus = true)
         conversionLoading = false
         handler.removeCallbacks(conversionTimeout)
+        // The EOF handoff stops the old episode's ticker while loading. Start it
+        // again only after the replacement renders, so progress, subtitles and
+        // the fallback EOF observer continue for every following episode.
+        if (wasContinuousHandoff && visible && !exiting && !isDestroyed) {
+            handler.removeCallbacks(ticker)
+            handler.post(ticker)
+        }
         updatePlaybackButtons()
     }
 

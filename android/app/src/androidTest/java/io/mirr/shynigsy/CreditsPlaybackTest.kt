@@ -381,6 +381,38 @@ class CreditsPlaybackTest {
     @Test fun continuousPlaybackKeepsTheSelectedShaderThroughTheNextFirstFrame() =
         assertContinuousHandoff(shaderId = "plezy/nvscaler")
 
+    @Test fun continuousPlaybackRestartsProgressMonitoringAndContinuesPastTheSecondEpisode() =
+        withFixture(continuous = true, includeThirdEpisode = true) { fixture, scenario ->
+            preparePaused(scenario)
+            seekPaused(scenario, 5_000)
+            scenario.onActivity { player(it).play() }
+            waitFor(scenario, "The second episode must render before checking its progress", 15_000) {
+                spec(it).itemId == NEXT_ITEM && field<Boolean>(it, "playbackFirstFrameReported") &&
+                    player(it).playbackState == Player.STATE_READY
+            }
+            scenario.onActivity {
+                player(it).pause()
+                // Force the next normal tick to write progress, independent of wall-clock runtime.
+                setField(it, "lastSyncAt", 0L)
+            }
+            waitFor(scenario, "The periodic monitor must restart for the next episode") {
+                field<Long>(it, "lastSyncAt") > 0L
+            }
+            waitUntil("The next episode must keep receiving periodic progress updates", 5_000) {
+                fixture.requests().any { it.path == "/playback/progress" && it.method == "POST" &&
+                    it.body.optInt("metadata_item_id") == NEXT_ITEM }
+            }
+            seekPaused(scenario, 5_000)
+            scenario.onActivity { player(it).play() }
+            waitFor(scenario, "Natural EOF must continue from the second to the third episode", 15_000) {
+                spec(it).itemId == THIRD_ITEM && field<Boolean>(it, "playbackFirstFrameReported") &&
+                    player(it).playbackState == Player.STATE_READY
+            }
+            assertEquals(2, fixture.count("/playback/decision"))
+            assertTrue(fixture.requests().any { it.path == "/stream/$THIRD_PART" })
+            fixture.assertHealthy()
+        }
+
     private fun assertContinuousHandoff(shaderId: String?) =
         withFixture(continuous = true, nextDecisionDelayMs = 1_000, shaderId = shaderId) { fixture, scenario ->
             preparePaused(scenario)
@@ -532,6 +564,7 @@ class CreditsPlaybackTest {
         }
 
     private fun withFixture(includeNextEpisode: Boolean = true, denyNextDecision: Boolean = false,
+        includeThirdEpisode: Boolean = false,
         continuous: Boolean = false, nextDecisionDelayMs: Long = 0, shaderId: String? = null,
         test: (Fixture, ActivityScenario<NativePlayerActivity>) -> Unit) {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
@@ -549,7 +582,7 @@ class CreditsPlaybackTest {
         val oldEngine = settings.getString("playback_engine", null)
         val store = SessionStore(context)
         val clip = instrumentation.context.assets.open("media3/gesture-av.mp4").use { it.readBytes() }
-        Fixture(clip, includeNextEpisode, denyNextDecision, nextDecisionDelayMs).use { fixture ->
+        Fixture(clip, includeNextEpisode, includeThirdEpisode, denyNextDecision, nextDecisionDelayMs).use { fixture ->
             try {
                 settings.edit().putString("device_id", DEVICE).putFloat("playback_speed", 1f)
                     .putBoolean("continuous_playback", continuous).apply {
@@ -687,7 +720,7 @@ class CreditsPlaybackTest {
     private data class Request(val method: String, val path: String, val uri: Uri, val body: JSONObject)
 
     /** Exact synthetic API, no proxy, redirection, DNS or external destination. */
-    private class Fixture(private val clip: ByteArray, private val includeNext: Boolean,
+    private class Fixture(private val clip: ByteArray, private val includeNext: Boolean, private val includeThird: Boolean,
         private val denyNext: Boolean, private val nextDecisionDelayMs: Long) : AutoCloseable {
         private val server = ServerSocket(0, 16, InetAddress.getByName("127.0.0.1")).apply { soTimeout = 200 }
         private val workers = Executors.newFixedThreadPool(6) { task -> Thread(task, "credits-qa-http").apply { isDaemon = true } }
@@ -736,9 +769,14 @@ class CreditsPlaybackTest {
                     val request = Request(first[0], uri.path.orEmpty(), uri,
                         if (length == 0) JSONObject() else JSONObject(String(bytes, Charsets.UTF_8)))
                     records += request
-                    if (request.path in setOf("/stream/$PART", "/stream/$NEXT_PART")) {
+                    if (request.path in setOf("/stream/$PART", "/stream/$NEXT_PART", "/stream/$THIRD_PART")) {
                         streaming = true
-                        check(uri.getQueryParameter("ticket") == if (request.path == "/stream/$PART") TICKET else NEXT_TICKET)
+                        val expectedTicket = when (request.path) {
+                            "/stream/$PART" -> TICKET
+                            "/stream/$NEXT_PART" -> NEXT_TICKET
+                            else -> THIRD_TICKET
+                        }
+                        check(uri.getQueryParameter("ticket") == expectedTicket)
                         video(connection, request.method, headers["range"])
                         return
                     }
@@ -747,7 +785,9 @@ class CreditsPlaybackTest {
                     // Handoff cancels in-flight read-only metadata for the episode being replaced.
                     cancellableMetadataResponse = request.method == "GET" && request.path in setOf(
                         "/libraries/$VIEW/media_info/$PART", "/libraries/$VIEW/media_info/item/$ITEM",
-                        "/libraries/$VIEW/shows/$SHOW", "/libraries/$VIEW/shows/$SHOW/episodes", "/subtitles/$PART")
+                        "/libraries/$VIEW/shows/$SHOW", "/libraries/$VIEW/shows/$SHOW/episodes", "/subtitles/$PART",
+                        "/libraries/$VIEW/media_info/$NEXT_PART", "/libraries/$VIEW/media_info/item/$NEXT_ITEM", "/subtitles/$NEXT_PART",
+                        "/libraries/$VIEW/media_info/$THIRD_PART", "/libraries/$VIEW/media_info/item/$THIRD_ITEM", "/subtitles/$THIRD_PART")
                     when (request.path) {
                         "/libraries/$VIEW/media_info/$PART", "/libraries/$VIEW/media_info/item/$ITEM" ->
                             json(connection, info(ITEM, PART, true).put("markers", JSONArray().put(JSONObject()
@@ -755,30 +795,41 @@ class CreditsPlaybackTest {
                                 .put("segment_type", "credits").put("start_ms", CREDITS_START).put("end_ms", CREDITS_END))))
                         "/libraries/$VIEW/media_info/$NEXT_PART", "/libraries/$VIEW/media_info/item/$NEXT_ITEM" ->
                             json(connection, info(NEXT_ITEM, NEXT_PART, false))
+                        "/libraries/$VIEW/media_info/$THIRD_PART", "/libraries/$VIEW/media_info/item/$THIRD_ITEM" ->
+                            json(connection, info(THIRD_ITEM, THIRD_PART, false))
                         "/libraries/$VIEW/shows/$SHOW/episodes" -> json(connection, JSONArray().put(episode(ITEM, 1)).apply {
                             if (includeNext) put(episode(NEXT_ITEM, 2))
+                            if (includeThird) put(episode(THIRD_ITEM, 3))
                         })
                         "/libraries/$VIEW/shows/$SHOW" -> json(connection, JSONObject().put("id", SHOW)
                             .put("type", "show").put("library_view_id", VIEW).put("view_item_id", VIEW_ITEM))
                         "/playback/decision" -> {
                             decisionRequest = true
                             check(includeNext)
-                            check(request.body.getInt("part_id") == NEXT_PART)
+                            val part = request.body.getInt("part_id")
+                            check(part == NEXT_PART || (includeThird && part == THIRD_PART))
+                            val item = if (part == NEXT_PART) NEXT_ITEM else THIRD_ITEM
+                            val context = if (part == NEXT_PART) NEXT_CONTEXT else THIRD_CONTEXT
                             check(request.body.getInt("library_view_id") == VIEW)
                             check(request.body.getInt("view_item_id") == VIEW_ITEM)
                             if (nextDecisionDelayMs > 0) Thread.sleep(nextDecisionDelayMs)
                             if (denyNext) json(connection, JSONObject().put("detail", "합성 다음 회차 권한 거부"), 403)
                             else json(connection, JSONObject().put("decision", "direct_play")
-                                .put("library_view_id", VIEW).put("view_item_id", VIEW_ITEM).put("playback_context_token", NEXT_CONTEXT)
-                                .put("selected", JSONObject().put("part_id", NEXT_PART).put("metadata_item_id", NEXT_ITEM).put("duration_ms", 6_000)))
+                                .put("library_view_id", VIEW).put("view_item_id", VIEW_ITEM).put("playback_context_token", context)
+                                .put("selected", JSONObject().put("part_id", part).put("metadata_item_id", item).put("duration_ms", 6_000)))
                         }
                         "/stream-ticket/$NEXT_PART" -> {
                             check(uri.getQueryParameter("playback_context_token") == NEXT_CONTEXT)
                             json(connection, JSONObject().put("ticket", NEXT_TICKET).put("library_view_id", VIEW)
                                 .put("view_item_id", VIEW_ITEM).put("part_id", NEXT_PART))
                         }
-                        "/subtitles/$PART", "/subtitles/$NEXT_PART" -> json(connection, JSONObject().put("subtitles", JSONArray()))
-                        "/continue-watching/$ITEM/watch-state", "/continue-watching/$NEXT_ITEM/watch-state" -> {
+                        "/stream-ticket/$THIRD_PART" -> {
+                            check(includeThird && uri.getQueryParameter("playback_context_token") == THIRD_CONTEXT)
+                            json(connection, JSONObject().put("ticket", THIRD_TICKET).put("library_view_id", VIEW)
+                                .put("view_item_id", VIEW_ITEM).put("part_id", THIRD_PART))
+                        }
+                        "/subtitles/$PART", "/subtitles/$NEXT_PART", "/subtitles/$THIRD_PART" -> json(connection, JSONObject().put("subtitles", JSONArray()))
+                        "/continue-watching/$ITEM/watch-state", "/continue-watching/$NEXT_ITEM/watch-state", "/continue-watching/$THIRD_ITEM/watch-state" -> {
                             check(request.method == "PUT" && request.body.optBoolean("watched"))
                             json(connection, JSONObject().put("ok", true).put("watched", true))
                         }
@@ -854,12 +905,14 @@ class CreditsPlaybackTest {
     private companion object {
         const val ITEM = 11
         const val NEXT_ITEM = 12
+        const val THIRD_ITEM = 13
         const val VIEW = 5
         const val VIEW_ITEM = 17
         const val SHOW = 21
         const val PART = 77
         const val NEXT_PART = 78
         const val ALTERNATE_PART = 79
+        const val THIRD_PART = 80
         const val CREDITS_START = 2_250L
         const val CREDITS_END = 4_750L
         const val INTRO_START = 750L
@@ -868,7 +921,9 @@ class CreditsPlaybackTest {
         const val SESSION = "synthetic-credits-account-session"
         const val TICKET = "synthetic-credits-original-ticket"
         const val NEXT_TICKET = "synthetic-credits-next-ticket"
+        const val THIRD_TICKET = "synthetic-credits-third-ticket"
         const val CONTEXT = "synthetic-credits-original-context"
         const val NEXT_CONTEXT = "synthetic-credits-next-context"
+        const val THIRD_CONTEXT = "synthetic-credits-third-context"
     }
 }

@@ -370,6 +370,87 @@ class PlaybackNeighborsTest {
         assertNull(client.continuousPlaybackNeighbors(spec(episode())).nextEpisode)
     }
 
+    @Test fun nextEpisodeVersionsNeedAnAuthenticatedSharedVersionPool() = runBlocking {
+        responses["/libraries/9/media_info/90"] = info(23, 90, "/fixture/current.mp4")
+        responses["/libraries/9/shows/5/episodes"] = """[
+            {"id":23,"view_item_id":601,"season_number":1,"episode_number":1},
+            {"id":24,"view_item_id":602,"season_number":1,"episode_number":2},
+            {"id":26,"view_item_id":602,"season_number":1,"episode_number":2}]"""
+        responses["/libraries/9/media_info/item/26"] = """{"item":{"id":26,"view_item_id":602},
+            "parts":[{"id":89,"metadata_item_id":26,"part_index":0},{"id":92,"metadata_item_id":26,"part_index":1}]}"""
+        responses["/playback/versions"] = """{"library_view_id":9,"view_item_id":602,
+            "options":[{"part_id":91,"metadata_item_id":24},{"part_id":92,"metadata_item_id":26}],
+            "source_info":{"part_id":92,"metadata_item_id":26}}"""
+        val current = spec(episode())
+        val next = continuousPlaybackTarget(true, current, client.continuousPlaybackNeighbors(current))
+        assertEquals(26, next?.id)
+        assertEquals(92, next?.navigationPartId)
+        assertEquals(602, next?.viewItemId)
+        server.takeRequest(); server.takeRequest()
+        val version = server.takeRequest()
+        assertEquals("/playback/versions", version.requestUrl!!.encodedPath)
+        val body = org.json.JSONObject(version.body.readUtf8())
+        assertEquals(24, body.getInt("metadata_item_id"))
+        assertEquals(9, body.getInt("library_view_id"))
+        assertEquals(602, body.getInt("view_item_id"))
+        assertEquals("Bearer account", version.getHeader("Authorization"))
+        // The selected version must be the exact verified part, not a different
+        // file with the same metadata ID returned earlier by media_info.
+        client = ShyniClient(server.url("/").toString(), "account", deviceId = "device")
+        responses["/libraries/9/media_info/item/26"] = """{"item":{"id":26,"view_item_id":602},
+            "parts":[{"id":89,"metadata_item_id":26}]}"""
+        assertNull(client.continuousPlaybackNeighbors(current).nextEpisode)
+    }
+
+    @Test fun ambiguousNextVersionsStayBlockedWhenEvidenceIsMissingOrConflicting() = runBlocking {
+        responses["/libraries/9/media_info/90"] = info(23, 90, "/fixture/current.mp4")
+        responses["/libraries/9/shows/5/episodes"] = """[
+            {"id":23,"view_item_id":601,"season_number":1,"episode_number":1},
+            {"id":24,"view_item_id":602,"season_number":1,"episode_number":2},
+            {"id":26,"view_item_id":602,"season_number":1,"episode_number":2}]"""
+        responses["/libraries/9/media_info/item/24"] = """{"item":{"id":24,"view_item_id":602},
+            "parts":[{"id":91,"metadata_item_id":24}]}"""
+        val bad = listOf(
+            """{"options":[{"part_id":91,"metadata_item_id":24}]}""",
+            """{"view_item_id":999,"options":[{"part_id":91,"metadata_item_id":24},{"part_id":92,"metadata_item_id":26}]}""",
+            """{"options":[{"part_id":91,"metadata_item_id":24},{"part_id":91,"metadata_item_id":26}]}""",
+            """{"options":[{"part_id":91,"metadata_item_id":24},{"part_id":92,"metadata_item_id":26,"episode_number":3}]}""",
+            """{"options":[{"part_id":91,"metadata_item_id":24},{"part_id":92,"metadata_item_id":26,"index_":3}]}""",
+            """{"options":[{"part_id":91,"metadata_item_id":24},{"part_id":92,"metadata_item_id":26},{"part_id":93,"metadata_item_id":27}]}""",
+            """{"options":[{"part_id":91,"metadata_item_id":24},{"part_id":92,"metadata_item_id":26},null]}"""
+        )
+        for (response in bad) {
+            client = ShyniClient(server.url("/").toString(), "account", deviceId = "device")
+            responses["/playback/versions"] = response
+            assertNull(client.continuousPlaybackNeighbors(spec(episode())).nextEpisode)
+        }
+        client = ShyniClient(server.url("/").toString(), "account", deviceId = "device")
+        statuses["/playback/versions"] = 403
+        responses["/playback/versions"] = "{}"
+        val error = runCatching { client.continuousPlaybackNeighbors(spec(episode())) }.exceptionOrNull()
+        assertTrue(error is ApiException)
+        assertEquals(403, (error as ApiException).status)
+    }
+
+    @Test fun nextVersionPoolWithoutSourceUsesAnOptionAndRetainsPrivateGrant() = runBlocking {
+        responses["/spoiler/client/unlock"] = """{"token":"spc_fixture-grant","expires_in":1800}"""
+        client.unlockSpoiler("1234")
+        responses["/libraries/9/media_info/90"] = info(23, 90, "/fixture/current.mp4")
+        responses["/libraries/9/shows/5/episodes"] = """[
+            {"id":23,"view_item_id":601,"season_number":1,"episode_number":1},
+            {"id":24,"view_item_id":602,"season_number":1,"episode_number":2},
+            {"id":26,"view_item_id":602,"season_number":1,"episode_number":2}]"""
+        responses["/libraries/9/media_info/item/24"] = """{"item":{"id":24,"view_item_id":602},
+            "parts":[{"id":89,"metadata_item_id":24},{"id":91,"metadata_item_id":24}]}"""
+        responses["/playback/versions"] = """{"options":[{"part_id":91,"metadata_item_id":24},
+            {"part_id":92,"metadata_item_id":26}]}"""
+        val target = client.continuousPlaybackNeighbors(spec(episode(privateItem = true))).nextEpisode
+        assertEquals(24, target?.id)
+        assertEquals(91, target?.navigationPartId)
+        server.takeRequest() // unlock
+        repeat(4) { assertEquals("spc_fixture-grant", server.takeRequest().getHeader("X-Shyni-Spoiler")) }
+    }
+
     @Test fun matchingSeasonNumbersNeverProveASharedPhysicalFolder() = runBlocking {
         responses["/libraries/9/media_info/90"] = info(23, 90, "/actual-a/current.mp4")
         responses["/libraries/9/shows/5/episodes"] = """[{"id":22,"season_number":1,"episode_number":1},{"id":23,"season_number":1,"episode_number":2},{"id":24,"season_number":1,"episode_number":3}]"""
