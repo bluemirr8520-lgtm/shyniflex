@@ -36,8 +36,10 @@ import androidx.media3.common.util.UnstableApi
 import com.google.common.util.concurrent.Futures
 import com.google.common.util.concurrent.ListenableFuture
 import `is`.xyz.mpv.MPVLib
+import io.mirr.shynigsy.data.SubtitleTrack
 import io.mirr.shynigsy.player.BundledShaderCatalog
 import io.mirr.shynigsy.player.PictureSettings
+import io.mirr.shynigsy.player.mpvSelectedEmbeddedTextMatches
 import java.io.File
 import java.util.Locale
 
@@ -547,9 +549,12 @@ class MpvPlayer(
 
     /** Compare native track identities before a manually selected Exo handoff. */
     internal fun manualExoEvidence(expected: List<Int>, expectedAudioIndex: Int?,
-        expectedAudioOrdinal: Int?): MpvManualExoEvidence? = if (alive && loaded)
+        expectedAudioOrdinal: Int?, ignoreText: Boolean = false): MpvManualExoEvidence? = if (alive && loaded)
         MpvTrackSnapshot.manualExoEvidence(MPVLib.getPropertyString("track-list"), expected,
-            expectedAudioIndex, expectedAudioOrdinal) else null
+            expectedAudioIndex, expectedAudioOrdinal, ignoreText) else null
+
+    internal fun selectedManualEmbeddedMatches(track: SubtitleTrack): Boolean = alive && loaded &&
+        mpvSelectedEmbeddedTextMatches(MPVLib.getPropertyString("track-list"), track)
 
     /** A finite, seekable header-indexed original; never infer this from its URL suffix. */
     internal fun hasFixedTrackHeaders(): Boolean {

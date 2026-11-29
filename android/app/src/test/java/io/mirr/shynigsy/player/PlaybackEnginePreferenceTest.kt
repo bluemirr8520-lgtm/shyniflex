@@ -43,4 +43,20 @@ class PlaybackEnginePreferenceTest {
         assertFalse(manuallyExtractedTracksSafe(listOf(video, audio.copy(supported = false)), false, true))
         assertFalse(manuallyExtractedTracksSafe(listOf(video, audio, text), false, true))
     }
+
+    @Test fun manualExoIgnoresInBandTextOnlyForExplicitOffOrLoadedOverlay() {
+        assertTrue(manualExoMayIgnoreInBandText(false, true, false))
+        assertTrue(manualExoMayIgnoreInBandText(true, true, true))
+        assertFalse(manualExoMayIgnoreInBandText(false, false, false))
+        assertFalse(manualExoMayIgnoreInBandText(true, true, false))
+        assertTrue(manualExoMayIgnoreInBandText(true, false, true))
+        val video = ExtractedTrack(C.TRACK_TYPE_VIDEO, MimeTypes.VIDEO_H265, true, true)
+        val audio = ExtractedTrack(C.TRACK_TYPE_AUDIO, MimeTypes.AUDIO_E_AC3, true, true)
+        val bitmap = ExtractedTrack(C.TRACK_TYPE_TEXT, MimeTypes.APPLICATION_PGS, false, false)
+        assertTrue(manuallyExtractedTracksSafe(listOf(video, audio, bitmap), false, true, ignoreText = true))
+        assertFalse(manuallyExtractedTracksSafe(listOf(video, audio, bitmap.copy(selected = true)), false, true, ignoreText = true))
+        assertFalse(manuallyExtractedTracksSafe(listOf(video, audio.copy(supported = false), bitmap), false, true, ignoreText = true))
+        assertFalse(manuallyExtractedTracksSafe(listOf(video, bitmap), false, true, ignoreText = true))
+        assertFalse(manuallyExtractedTracksSafe(listOf(video, audio, bitmap), true, true, ignoreText = true))
+    }
 }

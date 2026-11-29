@@ -144,6 +144,32 @@ class PlexClientTest {
         assertTrue(runCatching { client.playback(info.item, selectedPartId = 501) }.exceptionOrNull() is IOException)
     }
 
+    @Test fun continuousPlaybackFindsNextEpisodeWhenBothHaveTwoVersions() = runBlocking {
+        fun withSecondVersion(row: JSONObject, partId: Int): JSONObject = row.apply {
+            getJSONArray("Media").put(JSONObject().put("container", "mkv").put("videoResolution", "4k")
+                .put("Part", JSONArray().put(JSONObject().put("id", partId)
+                    .put("key", "/library/parts/$partId/alternate.mkv"))))
+        }
+        val first = withSecondVersion(episode(84, 2, 1), 2084)
+        val second = withSecondVersion(episode(85, 2, 2), 2085)
+        val listed = requireNotNull(client.mediaItem(first, 9))
+        container("Metadata", first)
+        val original = client.playback(listed, selectedPartId = 2084)
+        assertEquals(2084, original.partId)
+        assertEquals(2084, original.sourceItem?.playbackPartId)
+
+        container("Metadata", JSONObject("""{"ratingKey":502,"type":"season","title":"S2","index":2}"""))
+        container("Metadata", first, second)
+        val target = requireNotNull(continuousPlaybackTarget(true, original, client.neighbors(original, includePrevious = false)))
+        assertEquals(85, target.id)
+        assertEquals(1085, target.navigationPartId)
+
+        container("Metadata", second)
+        val nextPlayback = client.playback(target, selectedPartId = target.navigationPartId)
+        assertEquals(85, nextPlayback.itemId)
+        assertEquals(1085, nextPlayback.partId)
+    }
+
     @Test fun searchEncodesTheTermAndKeepsLocalVideoResultsInServerOrder() = runBlocking {
         assertTrue(client.search("  ").isEmpty())
         assertEquals(0, server.requestCount)

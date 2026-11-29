@@ -5,7 +5,37 @@ import org.json.JSONObject
 import java.util.Locale
 
 /** `safeForExo` covers returned rows only; embedded identity requires a separate native track probe. */
-internal data class PlaybackSubtitleInspection(val tracks: List<SubtitleTrack>, val safeForExo: Boolean)
+internal data class PlaybackSubtitleInspection(val tracks: List<SubtitleTrack>, val safeForExo: Boolean,
+    val verifiedEmbeddedIds: Set<Int> = emptySet())
+
+/** Prove each selected embedded row independently, without trusting optInt coercion. */
+internal fun verifiedRawEmbeddedSubtitleIds(value: Any, tracks: List<SubtitleTrack>): Set<Int> {
+    val array = when (value) {
+        is JSONArray -> value
+        is JSONObject -> {
+            val keys = listOf("subtitles", "items", "results").filter { value.has(it) }
+            if (keys.size != 1) return emptySet()
+            value.opt(keys.single()) as? JSONArray ?: return emptySet()
+        }
+        else -> return emptySet()
+    }
+    fun exactInt(raw: Any?): Int? = try {
+        if (raw !is Number && raw !is String) null else java.math.BigDecimal(raw.toString()).intValueExact()
+    } catch (_: Exception) { null }
+    val rows = (0 until array.length()).map { array.optJSONObject(it) ?: return emptySet() }
+    if (rows.any { exactInt(it.opt("id"))?.let { id -> id > 0 } != true }) return emptySet()
+    return tracks.filter { track ->
+        val matching = rows.filter { exactInt(it.opt("id")) == track.id }
+        val row = matching.singleOrNull() ?: return@filter false
+        val source = (row.opt("source") as? String)?.trim()?.lowercase(Locale.ROOT)
+        val format = (row.opt("format") as? String)?.trim()?.lowercase(Locale.ROOT)
+        track.id > 0 && tracks.count { it.id == track.id } == 1 &&
+            source in setOf("embedded", "internal") && source == track.source &&
+            format != null && format == track.format?.trim()?.lowercase(Locale.ROOT) &&
+            exactInt(row.opt("stream_index"))?.let { it >= 0 && it == track.streamIndex } == true &&
+            (!row.has("playable") || row.isNull("playable") || row.opt("playable") == true)
+    }.map { it.id }.toSet()
+}
 
 /** Fail closed if a row was discarded or is not a supported and identifiable text track. */
 internal fun areRawSubtitlesSafeForExo(value: Any, tracks: List<SubtitleTrack>): Boolean {

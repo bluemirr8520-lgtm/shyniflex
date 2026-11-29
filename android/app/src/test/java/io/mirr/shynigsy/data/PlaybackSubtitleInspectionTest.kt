@@ -96,9 +96,27 @@ class PlaybackSubtitleInspectionTest {
                 itemId = 23, libraryId = 8, partId = 90, viewItemId = 501, sessionId = "session", sourceItem = item)
             val inspected = client.playbackSubtitlesForEngine(spec)
             assertTrue(inspected.safeForExo)
+            assertEquals(setOf(7), inspected.verifiedEmbeddedIds)
             assertEquals(4, inspected.tracks.single().streamIndex)
             assertEquals("embedded", inspected.tracks.single().source)
             assertEquals(1, server.requestCount)
         } finally { server.shutdown() }
+    }
+    @Test fun embeddedProofRejectsCoercedOrAmbiguousServerRows() {
+        val embedded = SubtitleTrack(7, "embedded", "https://example.invalid/sub", source = "embedded",
+            streamIndex = 4, format = "ass")
+        val good = """{"id":7,"source":"embedded","format":"ass","stream_index":4}"""
+        assertEquals(setOf(7), verifiedRawEmbeddedSubtitleIds(JSONArray("[$good]"), listOf(embedded)))
+        for (bad in listOf(
+            good.replace("\"stream_index\":4", "\"stream_index\":4.5"),
+            good.replace("\"stream_index\":4", "\"stream_index\":\"bad\""),
+            good.replace("\"stream_index\":4", "\"stream_index\":null"),
+            good.replace("\"id\":7", "\"id\":7.5"),
+            good.replace("\"source\":\"embedded\"", "\"source\":\"external\""),
+            good.replace("\"format\":\"ass\"", "\"format\":\"srt\""),
+            good.dropLast(1) + ",\"playable\":false}",
+        )) assertTrue(verifiedRawEmbeddedSubtitleIds(JSONArray("[$bad]"), listOf(embedded)).isEmpty())
+        assertTrue(verifiedRawEmbeddedSubtitleIds(JSONArray("[$good,$good]"), listOf(embedded)).isEmpty())
+        assertTrue(verifiedRawEmbeddedSubtitleIds(JSONArray("[$good]"), listOf(embedded, embedded)).isEmpty())
     }
 }

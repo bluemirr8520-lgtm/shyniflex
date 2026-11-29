@@ -2525,7 +2525,8 @@ class ShyniClient(
                 .mapNotNull { subtitleTrack(it, ticket, context) }
                 .map { progressiveSubtitle(it, converted) }
             currentCoroutineContext().ensureActive(); authorize()
-            PlaybackSubtitleInspection(subtitles, !converted && areRawSubtitlesSafeForExo(raw, subtitles))
+            PlaybackSubtitleInspection(subtitles, !converted && areRawSubtitlesSafeForExo(raw, subtitles),
+                if (converted) emptySet() else verifiedRawEmbeddedSubtitleIds(raw, subtitles))
         }
     }
 

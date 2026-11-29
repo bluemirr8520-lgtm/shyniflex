@@ -163,11 +163,6 @@ internal class PictureSettingsDialog(
         action("원본으로 되돌리기", "picture-reset") {
             apply(PictureSettings(), "builtin_original"); showControls("picture-reset")
         }
-        action("기본 보정 적용", "picture-default") {
-            apply(defaultAndroidPicture.copy(libraryShaderId = value.libraryShaderId, darkNoise = value.darkNoise,
-                hdrStyle = value.hdrStyle && !hdrStyleActive()))
-            showControls("picture-default")
-        }
         action("프리셋 불러오기·관리", "picture-presets") { showPresets() }
         action("현재 설정 저장", "picture-save-current") { showNameEditor(null, value) }
         action("닫기", "picture-close") { dismiss() }
