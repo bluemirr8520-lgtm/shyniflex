@@ -1329,6 +1329,9 @@ class NativePlayerActivity : AppCompatActivity() {
             created.onShaderPerformanceModeChanged = { lightweight ->
                 if (player === created) pictureDialog?.setRealtimeShader(lightweight)
             }
+            created.onHdrStyleChanged = {
+                if (player === created) pictureDialog?.refreshHdrStyle()
+            }
             created.onLibraryShaderUnavailable = { id ->
                 if (player === created && pictureSettings.libraryShaderId == id) {
                     pictureSettings = pictureSettings.copy(libraryShaderId = null)
@@ -3363,7 +3366,7 @@ class NativePlayerActivity : AppCompatActivity() {
     }
 
     private fun pictureSupportNote(): String =
-        "밝기·대비·채도는 두 엔진에서 조절합니다. 붉은색 보정은 SDR에 적용됩니다. 보호된 영상은 보정을 지원하지 않습니다."
+        "밝기·대비·채도는 두 엔진에서 조절합니다. 붉은색 보정은 SDR에 적용됩니다. HDR 스타일은 MPV에서 식별 가능한 HDR에 밝기 +5 · 대비 0 · 채도 -15로 적용하며 Exo에서는 적용되지 않을 수 있습니다. HDR 스타일이 꺼져 있거나 형식을 확인할 수 없으면 기본 설정을 사용합니다. 보호된 영상은 보정을 지원하지 않습니다."
 
     private fun showPictureSettings() {
         if (exiting || isFinishing || isDestroyed) return
@@ -3375,7 +3378,8 @@ class NativePlayerActivity : AppCompatActivity() {
                     pictureStore.writeCurrent(pictureSettings)
                     applyPictureToPlayer()
                 }
-            }, supportNote = ::pictureSupportNote).also {
+            }, supportNote = ::pictureSupportNote,
+            hdrStyleActive = { (player as? MpvPlayer)?.isHdrStyleActive() == true }).also {
                 it.setRealtimeShader((player as? MpvPlayer)?.usesRealtimeShader == true)
                 it.show()
             }

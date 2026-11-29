@@ -101,6 +101,8 @@ class MpvPlayer(
     var usesRealtimeShader: Boolean = false
         private set
     var onShaderPerformanceModeChanged: ((Boolean) -> Unit)? = null
+    internal var onHdrStyleChanged: ((Boolean) -> Unit)? = null
+    private var lastHdrStyleActive = false
     private val shaderChain = MpvShaderChain(
         directory = File(app.filesDir, "mpv-plezy-shaders"),
         lookup = { BundledShaderCatalog.from(app).find(it)?.assetPaths.orEmpty() },
@@ -324,6 +326,7 @@ class MpvPlayer(
         bufferedMs = positionMs; durationMs = conversionTimeline?.duration(null) ?: originalDuration.durationMs ?: C.TIME_UNSET
         seekable = isServerConverted && durationMs > 0
         loaded = false; loading = false; status = Player.STATE_IDLE; failure = null
+        applyPictureSettings()
         shaderChain.setRedTone(0)
         if (item?.localConfiguration?.drmConfiguration != null) shaderChain.select(null)
         startObserved = false; firstFrame = false; nativeFirstFrameSeen = false; readiness.reset()
@@ -338,6 +341,7 @@ class MpvPlayer(
         main.removeCallbacks(eofCheck); eofState.reset()
         resetRebufferWait()
         failure = null; stopRequested = false; startObserved = false; loaded = false; loading = true; status = Player.STATE_BUFFERING
+        applyPictureSettings()
         firstFrame = false; nativeFirstFrameSeen = false; readiness.reset(); bufferedMs = pendingStartMs
         nativePaused = !requestedPlay || focusSuppressed
         positionMs = pendingStartMs; positionUpdatedAt = SystemClock.elapsedRealtime()
@@ -435,6 +439,7 @@ class MpvPlayer(
         main.removeCallbacks(eofCheck); eofState.reset()
         positionMs = currentPositionValue(); pendingStartMs = positionMs
         stopRequested = true; loaded = false; loading = false; status = Player.STATE_IDLE
+        applyPictureSettings()
         readiness.reset()
         MPVLib.command(arrayOf("stop")); clearCues(); abandonFocus()
         return done()
@@ -445,6 +450,7 @@ class MpvPlayer(
         released = true
         shaderChain.close()
         onShaderPerformanceModeChanged = null
+        onHdrStyleChanged = null
         onLibraryShaderUnavailable = null
         onDarkNoiseUnavailable = null
         onNativeHeadersReady = null
@@ -626,7 +632,8 @@ class MpvPlayer(
             "track-list" -> { nativeTracks = emptyList(); tracks = Tracks.EMPTY }
             "video-params" -> if (loaded) {
                 updateVideoSize()
-                if (configuredPictureSettings.libraryShaderId != null || configuredPictureSettings.redTone != 0 ||
+                if (isHdrStyleActive() != lastHdrStyleActive) applyPictureSettings()
+                else if (configuredPictureSettings.libraryShaderId != null || configuredPictureSettings.redTone != 0 ||
                     configuredPictureSettings.darkNoise != 0) applyLibraryShader()
             }
             "sub-text" -> clearCues()
@@ -693,6 +700,7 @@ class MpvPlayer(
             MPVLib.MpvEvent.MPV_EVENT_START_FILE -> {
                 if (!isExpectedNativeSource()) return@dispatchNative
                 startObserved = true; loaded = false; nativeFirstFrameSeen = false; loading = true; status = Player.STATE_BUFFERING
+                applyPictureSettings()
                 readiness.reset(); clearCues()
             }
             MPVLib.MpvEvent.MPV_EVENT_FILE_LOADED -> {
@@ -793,11 +801,21 @@ class MpvPlayer(
 
     private fun applyPictureSettings() {
         if (!alive || released) return
-        MPVLib.setPropertyDouble("brightness", configuredPictureSettings.brightness.toDouble())
-        MPVLib.setPropertyDouble("contrast", configuredPictureSettings.contrast.toDouble())
-        MPVLib.setPropertyDouble("saturation", configuredPictureSettings.saturation.toDouble())
+        val hdrActive = isHdrStyleActive()
+        val effective = hdrStylePicture(configuredPictureSettings, hdrActive)
+        MPVLib.setPropertyDouble("brightness", effective.brightness.toDouble())
+        MPVLib.setPropertyDouble("contrast", effective.contrast.toDouble())
+        MPVLib.setPropertyDouble("saturation", effective.saturation.toDouble())
         applyLibraryShader()
+        if (lastHdrStyleActive != hdrActive) {
+            lastHdrStyleActive = hdrActive
+            onHdrStyleChanged?.invoke(hdrActive)
+        }
     }
+
+    internal fun isHdrStyleActive(): Boolean = hdrStyleApplies(configuredPictureSettings,
+        loaded && surfaceAttached && item != null && item?.localConfiguration?.drmConfiguration == null,
+        MPVLib::getPropertyString)
 
     private fun applyLibraryShader() {
         val eligible = loaded && surfaceAttached && item?.localConfiguration?.drmConfiguration == null
@@ -866,6 +884,7 @@ class MpvPlayer(
             MPVLib.detachSurface()
         }
         surfaceAttached = false
+        applyPictureSettings()
         ownedSurface?.release(); ownedSurface = null
     }
     private fun clearOutput() {

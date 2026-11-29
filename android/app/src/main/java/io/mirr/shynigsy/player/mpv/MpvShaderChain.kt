@@ -1,6 +1,7 @@
 package io.mirr.shynigsy.player.mpv
 
 import io.mirr.shynigsy.player.RED_TONE_RANGE
+import io.mirr.shynigsy.player.PictureSettings
 import java.io.File
 import java.io.IOException
 import java.io.InputStream
@@ -16,6 +17,16 @@ import java.util.concurrent.atomic.AtomicLong
 
 internal const val PLEZY_NVSCALER_ID = "plezy/nvscaler"
 private val sdrTransfers = setOf("bt.1886", "bt.709", "srgb", "gamma1.8", "gamma2.0", "gamma2.2", "gamma2.4", "gamma2.6", "gamma2.8", "prophoto")
+
+/** Only use the HDR look when colour metadata is explicit and the stream is unprotected.
+ * Unknown and explicitly reported Dolby Vision matrices keep the user's stored values. */
+internal fun hdrStyleApplies(settings: PictureSettings, eligible: Boolean, property: (String) -> String?): Boolean =
+    settings.hdrStyle && eligible && property("video-params/gamma") in setOf("pq", "hlg") &&
+        property("video-params/primaries") == "bt.2020" &&
+        property("video-params/colormatrix") in setOf("bt.2020-ncl", "bt.2020-cl")
+
+internal fun hdrStylePicture(settings: PictureSettings, active: Boolean): PictureSettings =
+    if (active) settings.copy(brightness = 5, contrast = 0, saturation = -15) else settings
 
 /** Plezy skips NVScaler when decoded HDR colour information becomes available. Retain the requested
  * preset in preferences so a subsequent SDR title automatically restores it. */

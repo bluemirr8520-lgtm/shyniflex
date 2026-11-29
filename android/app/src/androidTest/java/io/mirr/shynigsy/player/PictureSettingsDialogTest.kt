@@ -39,6 +39,48 @@ class PictureSettingsDialogTest {
     private var originalTouchMode = true
     private var changedInputMode = false
 
+    @Test fun activeHdrStyleShowsEffectiveValuesAndRequiresTurningItOffBeforeManualEditing() {
+        current = PictureSettings(brightness = 8, contrast = 2, saturation = 3, redTone = -8,
+            darkNoise = 2, hdrStyle = true)
+        scenario.onActivity { activity ->
+            helper = PictureSettingsDialog(activity, false, store, { current }, { value ->
+                current = value; store.writeCurrent(value)
+            }, hdrStyleActive = { current.hdrStyle })
+            helper.show()
+            for (tag in listOf("picture-brightness", "picture-contrast", "picture-saturation", "picture-red-tone")) {
+                assertFalse(view(tag).isEnabled)
+            }
+        }
+        click("picture-hdr-style")
+        scenario.onActivity {
+            assertFalse(current.hdrStyle)
+            assertEquals(8, current.brightness)
+            assertEquals(2, current.contrast)
+            assertEquals(3, current.saturation)
+            assertEquals(2, current.darkNoise)
+            assertTrue(view("picture-brightness").isEnabled)
+        }
+    }
+
+    @Test fun changingHdrStylePreservesTheSelectedColorPresetAndNoise() {
+        val preset = lgInspiredPicturePresets().first { it.id == "lg_filmmaker" }
+        current = preset.settings.copy(darkNoise = 2, hdrStyle = true)
+        store.writeCurrent(current)
+        assertTrue(store.selectAppliedPreset(preset.id, current))
+        scenario.onActivity { activity ->
+            helper = PictureSettingsDialog(activity, false, store, { current }, { value ->
+                current = value; store.writeCurrent(value)
+            }, hdrStyleActive = { current.hdrStyle })
+            helper.show()
+        }
+        click("picture-hdr-style")
+        scenario.onActivity {
+            assertFalse(current.hdrStyle)
+            assertEquals(2, current.darkNoise)
+            assertEquals(preset.id, store.currentPreset(current)?.id)
+        }
+    }
+
     @Suppress("DEPRECATION")
     @Before fun launchIsolatedApplication() {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
@@ -91,6 +133,8 @@ class PictureSettingsDialogTest {
         press(KeyEvent.KEYCODE_DPAD_LEFT)
         scenario.onActivity { assertEquals(-1, current.redTone) }
         press(KeyEvent.KEYCODE_DPAD_DOWN)
+        scenario.onActivity { assertTrue(view("picture-hdr-style").hasFocus()) }
+        press(KeyEvent.KEYCODE_DPAD_DOWN)
         scenario.onActivity { assertTrue(view("picture-library").hasFocus()) }
         press(KeyEvent.KEYCODE_DPAD_DOWN)
         scenario.onActivity { assertTrue(view("picture-dark-noise").hasFocus()) }
@@ -134,7 +178,7 @@ class PictureSettingsDialogTest {
         val baseline = PictureSettings(brightness = 5, saturation = 8)
         val scaler = "plezy/nvscaler"
         val denoise = "plezy/artcnn_c4f16_dn"
-        assertEquals(defaultAndroidPicture, store.readCurrent())
+        assertEquals(defaultAndroidPicture.copy(hdrStyle = true), store.readCurrent())
         current = baseline
         store.writeCurrent(baseline)
         show(television = false)

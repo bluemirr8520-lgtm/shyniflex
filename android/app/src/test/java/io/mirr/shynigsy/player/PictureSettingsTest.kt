@@ -6,6 +6,14 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class PictureSettingsTest {
+    @Test fun hdrStyleIsIndependentOfOtherPreferencesAndOldPresets() {
+        val enabled = PictureSettings(4, 3, -8, libraryShaderId = "plezy/nvscaler", darkNoise = 2, hdrStyle = true)
+        assertEquals(enabled, decodePictureSettings(encodePictureSettings(enabled)))
+        assertEquals(PictureSettings(4, 3, -8), enabled.colorsOnly())
+        val old = """{"schema":1,"brightness":4,"contrast":3,"saturation":-8,"redTone":0}"""
+        assertFalse(decodePictureSettings(old).hdrStyle)
+        assertFalse(PictureSettings(hdrStyle = true).requiresExoPictureHandling)
+    }
     @Test fun darkNoiseIsOptionalPersistedAndIndependentFromTheShader() {
         val selected = PictureSettings(libraryShaderId = "plezy/nvscaler", darkNoise = 2)
         assertEquals(selected, decodePictureSettings(encodePictureSettings(selected)))

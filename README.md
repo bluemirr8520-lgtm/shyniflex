@@ -4,7 +4,7 @@ Shyni 서버용 미디어 플레이어입니다. Android 앱은 MPV를 사용하
 
 ## PLEXMINI (Android)
 
-**PLEXMINI Renewed 1.0.17**은 Android 휴대폰·태블릿·TV에서 같은 APK로 업데이트할 수 있습니다. **영상 보정 → 어두운 화면 노이즈**를 끔·약하게·강하게로 선택할 수 있으며 기본값은 약하게입니다. 기존 셰이더와 함께 사용할 수 있습니다. 재생 중 **영상 보정 → 셰이더**에서 한국어 설명을 보고 19개 프리셋을 선택합니다. 기본 보정은 밝기 +8, 붉은색 −8입니다. [PLEXMINI Renewed 1.0.17 설치 파일](https://github.com/bluemirr8520-lgtm/shyniflex/releases/download/plexmini-renewed-v1.0.17/PLEXMINI-1.0.17.apk)
+**PLEXMINI Renewed 1.0.18**은 Android 휴대폰·태블릿·TV에서 같은 APK로 업데이트할 수 있습니다. MPV에서 색상 정보가 확인되는 BT.2020 PQ·HLG HDR 영상에 밝기 +5·대비 0·채도 -15의 HDR 스타일을 선택할 수 있습니다. 새 설치는 기본으로 켜지고 기존 영상 설정은 보존되며, 기존 설치에서는 영상 보정에서 직접 켤 수 있습니다. ExoPlayer, 보호 영상과 색상 정보가 불명확한 영상에서는 적용되지 않을 수 있습니다. **영상 보정 → 어두운 화면 노이즈**를 끔·약하게·강하게로 선택할 수 있으며 기본값은 약하게입니다. 기존 셰이더와 함께 사용할 수 있습니다. 재생 중 **영상 보정 → 셰이더**에서 한국어 설명을 보고 19개 프리셋을 선택합니다. 기본 보정은 밝기 +8, 붉은색 −8입니다. [PLEXMINI Renewed 1.0.18 설치 파일](https://github.com/bluemirr8520-lgtm/shyniflex/releases/download/plexmini-renewed-v1.0.18/PLEXMINI-1.0.18.apk)
 
 기존 PLEXMINI와 함께 설치할 수 있습니다. Renewed를 처음 설치했다면 Plex 계정에 한 번 로그인하세요. Android TV에서는 연결 코드를 사용하고, TV와 태블릿에서는 상세 화면 왼쪽에 포스터와 설명, 오른쪽에 회차 목록을 표시합니다.
 
