@@ -393,6 +393,12 @@ class CreditsPlaybackTest {
                 assertEquals(0L, spec(it).resumeMs)
                 assertTrue(player(it).currentPosition < 3_000)
                 assertNull(it.window.decorView.findViewWithTag<View>("continuous_loading"))
+                player(it).pause()
+                // Force the next normal periodic update without waiting ten seconds.
+                setField(it, "lastSyncAt", 0L)
+            }
+            waitFor(scenario, "The periodic playback monitor must restart for the next episode") {
+                field<Long>(it, "lastSyncAt") > 0L
             }
             assertEquals(1, fixture.count("/playback/decision"))
             waitUntil("The previous episode must be recorded as completed") {

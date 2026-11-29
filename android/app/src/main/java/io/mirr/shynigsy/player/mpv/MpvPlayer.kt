@@ -976,6 +976,18 @@ class MpvPlayer(
         val seeking = MPVLib.getPropertyBoolean("seeking") == true
         eofState.nativeSeekingChanged(seeking)
         if (!eofState.confirm(loaded, stopRequested, eof, seeking)) return false
+        if (item?.localConfiguration?.uri?.scheme == "edl") {
+            val observed = MpvSourceDuration.nativeMilliseconds(MPVLib.getPropertyDouble("time-pos"))
+            if (!multipartEofIsComplete(durationMs, observed)) {
+                observed?.let { positionMs = it }
+                positionUpdatedAt = SystemClock.elapsedRealtime()
+                status = Player.STATE_IDLE; loading = false
+                failure = PlaybackException("분할 영상이 끝나기 전에 중단됐습니다. 서버 연결과 파일을 확인해 주세요.",
+                    null, PlaybackException.ERROR_CODE_IO_UNSPECIFIED)
+                main.removeCallbacks(eofCheck); abandonFocus()
+                return true
+            }
+        }
         status = Player.STATE_ENDED; loading = false
         if (durationMs > 0) positionMs = durationMs
         positionUpdatedAt = SystemClock.elapsedRealtime()

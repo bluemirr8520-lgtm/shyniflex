@@ -1,5 +1,9 @@
 package io.mirr.shynigsy.player.mpv
 
+/** A multipart stream may fail at a boundary while mpv still reports EOF. */
+internal fun multipartEofIsComplete(durationMs: Long, nativePositionMs: Long?): Boolean =
+    durationMs > 0 && nativePositionMs != null && nativePositionMs >= durationMs - minOf(1500L, durationMs / 100)
+
 /** An EOF signal belongs to a loaded playback, never to a pending seek/reload. */
 internal class MpvEofState {
     var ended: Boolean = false

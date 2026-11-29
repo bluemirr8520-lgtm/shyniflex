@@ -202,6 +202,11 @@ data class PlaybackSpec(
     /** Format observations for the exact part selected by playback/decision. */
     val sourceContainer: String? = null,
     val sourceVideoCodec: String? = null,
+    /** Ordered, credential-free URLs for a Plex multipart original. */
+    val multipartUrls: List<String> = emptyList(),
+    val multipartDurationsMs: List<Long> = emptyList(),
+    val multipartExternalSubtitles: Boolean = false,
+    val multipartTracksUnverified: Boolean = false,
 ) {
     /** Show the work name in playback controls while keeping the episode's own metadata intact. */
     val controllerTitle: String
@@ -237,6 +242,9 @@ data class PlaybackSpec(
         put("selectedAudioCodec", selectedAudioCodec); put("aacConversionContext", aacConversionContext)
         put("subtitlesPending", subtitlesPending)
         put("sourceContainer", sourceContainer); put("sourceVideoCodec", sourceVideoCodec)
+        put("multipartUrls", JSONArray(multipartUrls)); put("multipartExternalSubtitles", multipartExternalSubtitles)
+        put("multipartDurationsMs", JSONArray(multipartDurationsMs))
+        put("multipartTracksUnverified", multipartTracksUnverified)
     }.toString()
 
     companion object {
@@ -277,6 +285,14 @@ data class PlaybackSpec(
                 subtitlesPending = json.opt("subtitlesPending") == true,
                 sourceContainer = json.stringOrNull("sourceContainer"),
                 sourceVideoCodec = json.stringOrNull("sourceVideoCodec"),
+                multipartUrls = json.optJSONArray("multipartUrls")?.let { urls ->
+                    (0 until urls.length()).map { urls.getString(it) }
+                }.orEmpty(),
+                multipartDurationsMs = json.optJSONArray("multipartDurationsMs")?.let { durations ->
+                    (0 until durations.length()).map { durations.getLong(it) }
+                }.orEmpty(),
+                multipartExternalSubtitles = json.optBoolean("multipartExternalSubtitles"),
+                multipartTracksUnverified = json.optBoolean("multipartTracksUnverified"),
             )
         }
     }

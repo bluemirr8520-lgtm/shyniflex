@@ -1175,6 +1175,13 @@ class NativePlayerActivity : AppCompatActivity() {
             enginePreferenceForContent = playbackEnginePreference()
         }
         val preference = enginePreferenceForContent
+        if (current.multipartUrls.size > 1 && !current.isServerConversion) {
+            if (preference == PlaybackEnginePreference.EXO) toast("분할 영상의 원본 재생에는 MPV를 사용합니다.")
+            if (current.multipartExternalSubtitles) toast("분할 영상의 외장 자막은 현재 지원하지 않습니다. 내장 자막을 이용해 주세요.")
+            if (current.multipartTracksUnverified) toast("분할 영상의 음성·자막 구성을 모두 확인하지 못했습니다.")
+            startPreparedPlayer(null, false)
+            return
+        }
         val start = engineStart(preference, forceMpvSession == key,
             current.isServerConversion, current.sourceItem?.isSpoiler != false, current.preferSoftwareDecode,
             pendingTextPreference != null, current.sessionId.isNullOrBlank(),
@@ -1332,7 +1339,10 @@ class NativePlayerActivity : AppCompatActivity() {
             return
         }
         val mediaItem = try {
-            MediaItem.Builder().setMediaId("${spec.partId}").setUri(client.playbackUrl(spec)).build()
+            val uri = if (spec.multipartUrls.size > 1 && !spec.isServerConversion) {
+                multipartEdl(spec.multipartUrls.map { client.playbackUrl(spec.copy(url = it)) }, spec.multipartDurationsMs)
+            } else client.playbackUrl(spec)
+            MediaItem.Builder().setMediaId("${spec.partId}").setUri(uri).build()
         } catch (error: ApiException) {
             showError(error.message ?: "영상 주소를 확인할 수 없습니다.")
             return
@@ -1704,12 +1714,20 @@ class NativePlayerActivity : AppCompatActivity() {
     private fun finishReplacementAfterFirstFrame(created: Player) {
         if (player !== created || !canFinishPlaybackHandoff(conversionRestore != null,
                 playbackFirstFrameReported, mpvProbePending)) return
+        val wasContinuousHandoff = continuousPrevious != null
         conversionRestore = null
         continuousPrevious = null
         continuousPlaybackGate.reset()
         dismissContinuousLoading(restoreFocus = true)
         conversionLoading = false
         handler.removeCallbacks(conversionTimeout)
+        // The EOF handoff stops the old episode's ticker while loading. Start it
+        // again only after the replacement renders, so progress, subtitles and
+        // the fallback EOF observer continue for every following episode.
+        if (wasContinuousHandoff && visible && !exiting && !isDestroyed) {
+            handler.removeCallbacks(ticker)
+            handler.post(ticker)
+        }
         updatePlaybackButtons()
     }
 
@@ -2239,6 +2257,10 @@ class NativePlayerActivity : AppCompatActivity() {
 
     private fun applyPlaybackEnginePreference(next: PlaybackEnginePreference) {
         if (exiting || isDestroyed || refreshing || navigationLoading) return
+        if (next == PlaybackEnginePreference.EXO && spec.multipartUrls.size > 1 && !spec.isServerConversion) {
+            toast("분할 영상의 원본 재생에는 MPV를 사용합니다.")
+            return
+        }
         if (next == PlaybackEnginePreference.EXO && pictureSettings.libraryShaderId != null) {
             pictureSettings = pictureSettings.copy(libraryShaderId = null)
             pictureStore.writeCurrent(pictureSettings)
