@@ -37,6 +37,94 @@ internal fun sdrRedTone(requested: Int, property: (String) -> String?): Int {
     return requested.coerceIn(RED_TONE_RANGE)
 }
 
+/** Limit dark-noise smoothing to decoded SDR; keep HDR and unknown transfers untouched. */
+internal fun sdrDarkNoise(requested: Int, property: (String) -> String?): Int =
+    sdrRedTone(requested.coerceIn(0, 2), property)
+
+internal enum class DarkNoiseTransfer { SDR, PQ, HLG }
+
+/** Select HDR math only with an explicit known transfer and BT.2020 primaries. */
+internal fun darkNoiseTransfer(requested: Int, property: (String) -> String?): DarkNoiseTransfer? {
+    if (requested <= 0) return null
+    val gamma = property("video-params/gamma") ?: return null
+    if (gamma in sdrTransfers) return DarkNoiseTransfer.SDR.takeIf { sdrDarkNoise(requested, property) > 0 }
+    if (property("video-params/primaries")?.contains("bt.2020") != true) return null
+    return when (gamma) { "pq" -> DarkNoiseTransfer.PQ; "hlg" -> DarkNoiseTransfer.HLG; else -> null }
+}
+
+/** A light, edge-aware spatial filter. It does not average consecutive frames. */
+internal fun darkNoiseShaderSource(level: Int, transfer: DarkNoiseTransfer = DarkNoiseTransfer.SDR): String {
+    val strength = if (level.coerceIn(1, 2) == 1) "0.40" else "0.70"
+    if (transfer != DarkNoiseTransfer.SDR) return hdrDarkNoiseShaderSource(strength, transfer)
+    return """//!HOOK MAIN
+        |//!BIND HOOKED
+        |//!DESC SDR dark-area spatial noise reduction
+        |float luminance(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }
+        |vec4 sampleNeighbor(vec2 off, float center) {
+        |    vec3 n = HOOKED_texOff(off).rgb;
+        |    float weight = 1.0 - smoothstep(0.015, 0.09, abs(luminance(n) - center));
+        |    return vec4(n * weight, weight);
+        |}
+        |vec4 hook() {
+        |    vec4 c = HOOKED_tex(HOOKED_pos);
+        |    float y = luminance(c.rgb);
+        |    vec4 sum = vec4(c.rgb * 2.0, 2.0);
+        |    sum += sampleNeighbor(vec2(-1.0, 0.0), y);
+        |    sum += sampleNeighbor(vec2(1.0, 0.0), y);
+        |    sum += sampleNeighbor(vec2(0.0, -1.0), y);
+        |    sum += sampleNeighbor(vec2(0.0, 1.0), y);
+        |    float dark = 1.0 - smoothstep(0.10, 0.38, y);
+        |    return vec4(mix(c.rgb, sum.rgb / sum.a, dark * $strength), c.a);
+        |}
+    """.trimMargin()
+}
+
+/** HDR RGB arrives at MAIN before linearization. Decode solely to classify shadows;
+ * blend original extended RGB values without clamping them or touching alpha. */
+private fun hdrDarkNoiseShaderSource(strength: String, transfer: DarkNoiseTransfer): String {
+    val conversion = when (transfer) {
+        DarkNoiseTransfer.PQ -> """vec3 decodeForShadows(vec3 c) {
+            |    vec3 p = pow(clamp(c, 0.0, 1.0), vec3(1.0 / 78.84375));
+            |    return 10000.0 * pow(max(p - 0.8359375, vec3(0.0)) /
+            |        max(18.8515625 - 18.6875 * p, vec3(0.000001)), vec3(1.0 / 0.1593017578125));
+            |}""".trimMargin()
+        DarkNoiseTransfer.HLG -> """vec3 decodeForShadows(vec3 c) {
+            |    vec3 v = clamp(c, 0.0, 1.0);
+            |    vec3 lo = v * v / 3.0;
+            |    vec3 hi = (exp((v - 0.55991073) / 0.17883277) + 0.28466892) / 12.0;
+            |    return mix(lo, hi, step(vec3(0.5), v));
+            |}""".trimMargin()
+        DarkNoiseTransfer.SDR -> error("HDR transfer required")
+    }
+    // PQ uses absolute cd/m²; HLG is relative scene light and needs no assumed display peak.
+    val range = if (transfer == DarkNoiseTransfer.PQ) "0.5, 15.0" else "0.004, 0.04"
+    return """//!HOOK MAIN
+        |//!BIND HOOKED
+        |//!DESC ${transfer.name} BT.2020 dark-area spatial noise reduction
+        |$conversion
+        |const vec3 bt2020 = vec3(0.2627, 0.6780, 0.0593);
+        |float encodedLuma(vec3 c) { return dot(c, bt2020); }
+        |vec4 sampleNeighbor(vec2 off, float center) {
+        |    vec3 n = HOOKED_texOff(off).rgb;
+        |    float weight = 1.0 - smoothstep(0.008, 0.04, abs(encodedLuma(n) - center));
+        |    return vec4(n * weight, weight);
+        |}
+        |vec4 hook() {
+        |    vec4 c = HOOKED_tex(HOOKED_pos);
+        |    float y = dot(decodeForShadows(c.rgb), bt2020);
+        |    float dark = 1.0 - smoothstep($range, y);
+        |    if (dark <= 0.0) return c;
+        |    float encoded = encodedLuma(c.rgb);
+        |    vec4 sum = vec4(c.rgb * 2.0, 2.0);
+        |    sum += sampleNeighbor(vec2(-1.0, 0.0), encoded);
+        |    sum += sampleNeighbor(vec2(1.0, 0.0), encoded);
+        |    sum += sampleNeighbor(vec2(0.0, -1.0), encoded);
+        |    sum += sampleNeighbor(vec2(0.0, 1.0), encoded);
+        |    return vec4(mix(c.rgb, sum.rgb / sum.a, dark * $strength), c.a);
+        |}
+    """.trimMargin()
+}
+
 internal fun redToneShaderSource(redTone: Int): String {
     val amount = -redTone.coerceIn(RED_TONE_RANGE)
     return """//!HOOK MAIN
@@ -59,10 +147,16 @@ internal class MpvShaderChain(
     private val post: (() -> Unit) -> Unit,
     private val setPaths: (List<File>) -> Unit,
     private val unavailable: (String) -> Unit,
+    private val noiseUnavailable: () -> Unit = {},
     private val worker: ExecutorService = Executors.newSingleThreadExecutor(),
 ) {
     private var library: List<File> = emptyList()
     private var tone: File? = null
+    private var noise: File? = null
+    private var noiseValue = 0
+    private var noiseTransfer = DarkNoiseTransfer.SDR
+    private var noisePending: Future<*>? = null
+    private var omitNoise = false
     private var toneValue = 0
     private var tonePending: Future<*>? = null
     private var omitTone = false
@@ -100,6 +194,7 @@ internal class MpvShaderChain(
             requested = id
             realtime = useRealtime
             omitTone = false
+            omitNoise = false
             val request = ++generation
             pending?.cancel(true)
             library = emptyList()
@@ -152,8 +247,38 @@ internal class MpvShaderChain(
         }
     }
 
+    fun setDarkNoise(value: Int, transfer: DarkNoiseTransfer = DarkNoiseTransfer.SDR) {
+        val requested = value.coerceIn(0, 2)
+        if (closed || (requested == noiseValue && transfer == noiseTransfer)) return
+        noiseValue = requested
+        noiseTransfer = transfer
+        omitNoise = false
+        noisePending?.cancel(true)
+        // Never display the previous transfer's shader on a new color mode.
+        noise = null
+        apply()
+        if (requested == 0) {
+            return
+        }
+        noisePending = worker.submit {
+            val file = try {
+                extracted.getOrPut("dark-noise:$requested:$transfer") {
+                    store(darkNoiseShaderSource(requested, transfer).toByteArray(Charsets.UTF_8))
+                }
+            } catch (_: IOException) { null }
+            post {
+                if (!closed && requested == noiseValue && transfer == noiseTransfer) {
+                    noise = file
+                    apply()
+                    if (file == null) noiseUnavailable()
+                }
+            }
+        }
+    }
+
     private fun apply() {
-        val paths = if (omitTone || tone == null) library else library + listOfNotNull(tone)
+        val paths = (if (omitNoise) emptyList() else listOfNotNull(noise)) + library +
+            (if (omitTone) emptyList() else listOfNotNull(tone))
         if (applied != paths) {
             applied = paths
             appliedRevision++
@@ -167,6 +292,7 @@ internal class MpvShaderChain(
         renderingGeneration.set(0)
         pending?.cancel(true)
         tonePending?.cancel(true)
+        noisePending?.cancel(true)
         worker.shutdownNow()
     }
 
@@ -182,9 +308,15 @@ internal class MpvShaderChain(
                     // before reporting a bad preset, including when only the SDR balance failed.
                     omitTone = true
                     apply()
+                } else if (!omitNoise && noise != null) {
+                    omitNoise = true
+                    omitTone = false
+                    apply()
+                    noiseUnavailable()
                 } else if (library.isNotEmpty() && id != null) {
                     library = emptyList()
                     omitTone = false
+                    omitNoise = false
                     apply()
                     unavailable(id)
                 }

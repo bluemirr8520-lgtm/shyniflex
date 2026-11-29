@@ -8,7 +8,7 @@ class PicturePresetStoreTest {
     @Test fun androidPlaybackStartsBrighterUntilTheUserSavesAPictureSetting() {
         val prefs = MemoryPreferences()
         val store = PicturePresetStore(prefs)
-        assertEquals(PictureSettings(brightness = 8, redTone = -8), store.readCurrent())
+        assertEquals(PictureSettings(brightness = 8, redTone = -8, darkNoise = 1), store.readCurrent())
         assertTrue(prefs.all.isEmpty())
         for (chosen in listOf(PictureSettings(), PictureSettings(-2, 4, 1))) {
             store.writeCurrent(chosen)
@@ -25,12 +25,22 @@ class PicturePresetStoreTest {
         val previousLook = PictureSettings(brightness = 5, libraryShaderId = "plezy/nvscaler")
         val saved = store.save("내 설정", previousLook)
         prefs.edit().putString("picture_selected_preset_v1", saved.id).apply()
-        assertEquals(previousLook, store.readCurrent())
+        assertEquals(previousLook.copy(darkNoise = 1), store.readCurrent())
         store.clearSelectedPreset()
         store.writeCurrent(previousLook)
         assertEquals(previousLook, store.readCurrent())
         prefs.edit().putString("picture_settings_v1", old.replace("\"brightness\":5", "\"brightness\":4")).apply()
-        assertEquals(previousLook.copy(brightness = 4), store.readCurrent())
+        assertEquals(previousLook.copy(brightness = 4, darkNoise = 1), store.readCurrent())
+    }
+
+    @Test fun noiseDefaultsOnForExistingSettingsButExplicitOffIsPreserved() {
+        val prefs = MemoryPreferences()
+        val store = PicturePresetStore(prefs)
+        val legacy = """{"schema":1,"brightness":0,"contrast":0,"saturation":0}"""
+        prefs.edit().putString("picture_settings_v1", legacy).apply()
+        assertEquals(1, store.readCurrent().darkNoise)
+        store.writeCurrent(store.readCurrent().copy(darkNoise = 0))
+        assertEquals(0, PicturePresetStore(prefs).readCurrent().darkNoise)
     }
 
     @Test fun currentVideoSettingsSurviveANewStoreWithoutTouchingPlaybackOrSubtitleSettings() {

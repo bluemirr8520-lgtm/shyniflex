@@ -109,6 +109,7 @@ class MpvPlayer(
         post = { action -> dispatch(action) },
         setPaths = ::setShaderPaths,
         unavailable = ::handleUnavailableShader,
+        noiseUnavailable = { onDarkNoiseUnavailable?.invoke() },
     )
     private val shaderLogObserver = object : MPVLib.LogObserver {
         override fun logMessage(prefix: String, level: Int, text: String) {
@@ -155,6 +156,7 @@ class MpvPlayer(
 
     var onNativeSubtitleText: ((String) -> Unit)? = null
     var onLibraryShaderUnavailable: ((String) -> Unit)? = null
+    var onDarkNoiseUnavailable: (() -> Unit)? = null
     var onNativePosition: ((Long) -> Unit)? = null
     /** Called after the current file's headers/tracks are loaded, before a frame
      * is required. Hosts must post a handoff instead of releasing in this callback. */
@@ -444,6 +446,7 @@ class MpvPlayer(
         shaderChain.close()
         onShaderPerformanceModeChanged = null
         onLibraryShaderUnavailable = null
+        onDarkNoiseUnavailable = null
         onNativeHeadersReady = null
         loadGeneration++
         main.removeCallbacksAndMessages(null)
@@ -623,7 +626,8 @@ class MpvPlayer(
             "track-list" -> { nativeTracks = emptyList(); tracks = Tracks.EMPTY }
             "video-params" -> if (loaded) {
                 updateVideoSize()
-                if (configuredPictureSettings.libraryShaderId != null || configuredPictureSettings.redTone != 0) applyLibraryShader()
+                if (configuredPictureSettings.libraryShaderId != null || configuredPictureSettings.redTone != 0 ||
+                    configuredPictureSettings.darkNoise != 0) applyLibraryShader()
             }
             "sub-text" -> clearCues()
             "eof-reached" -> reconcileNativeEof()
@@ -813,6 +817,9 @@ class MpvPlayer(
         }
         shaderChain.select(effective, realtime)
         shaderChain.setRedTone(if (eligible) sdrRedTone(configuredPictureSettings.redTone, MPVLib::getPropertyString) else 0)
+        val noiseTransfer = if (eligible) darkNoiseTransfer(configuredPictureSettings.darkNoise, MPVLib::getPropertyString) else null
+        shaderChain.setDarkNoise(if (noiseTransfer != null) configuredPictureSettings.darkNoise else 0,
+            noiseTransfer ?: DarkNoiseTransfer.SDR)
     }
 
     private fun checkShaderPerformance() {

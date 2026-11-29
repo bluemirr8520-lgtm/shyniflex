@@ -7,17 +7,19 @@ import org.json.JSONObject
 
 /** Video image adjustments only, independent of subtitles, resizing and the source file. */
 internal data class PictureSettings(val brightness: Int = 0, val contrast: Int = 0, val saturation: Int = 0,
-    val libraryShaderId: String? = null, val redTone: Int = 0) {
+    val libraryShaderId: String? = null, val redTone: Int = 0, val darkNoise: Int = 0) {
     fun normalized() = copy(brightness = brightness.coerceIn(-50, 50),
         contrast = contrast.coerceIn(-50, 50), saturation = saturation.coerceIn(-100, 100),
-        redTone = redTone.coerceIn(RED_TONE_RANGE))
-    fun colorsOnly() = copy(libraryShaderId = null)
+        redTone = redTone.coerceIn(RED_TONE_RANGE), darkNoise = darkNoise.coerceIn(0, 2))
+    fun colorsOnly() = copy(libraryShaderId = null, darkNoise = 0)
     val hasBuiltInEffects: Boolean get() = brightness != 0 || contrast != 0 || saturation != 0 || redTone != 0
-    val isNeutral: Boolean get() = !hasBuiltInEffects && libraryShaderId == null
+    /** Noise alone does not require the existing color-correction or library-shader MPV fallback. */
+    val requiresExoPictureHandling: Boolean get() = hasBuiltInEffects || libraryShaderId != null
+    val isNeutral: Boolean get() = !hasBuiltInEffects && libraryShaderId == null && darkNoise == 0
 }
 
 internal val RED_TONE_RANGE = -30..30
-internal val defaultAndroidPicture = PictureSettings(brightness = 8, redTone = -8)
+internal val defaultAndroidPicture = PictureSettings(brightness = 8, redTone = -8, darkNoise = 1)
 
 private val libraryIdPattern = Regex("plezy/[A-Za-z0-9_]{1,80}")
 internal fun validLibraryShaderId(id: String): Boolean = libraryIdPattern.matches(id)
@@ -89,17 +91,19 @@ internal fun updatedPicturePresets(previous: List<PicturePreset>, name: String, 
 
 internal fun encodePictureSettings(value: PictureSettings): String =
     value.normalized().toJson().put("schema", 1)
-        .put("libraryShaderId", value.libraryShaderId).toString()
+        .put("libraryShaderId", value.libraryShaderId).put("darkNoise", value.normalized().darkNoise).toString()
 
-internal fun decodePictureSettings(value: String?, upgradeOldDefault: Boolean = false): PictureSettings {
+internal fun decodePictureSettings(value: String?, upgradeOldDefault: Boolean = false,
+    enableNoiseWhenMissing: Boolean = false): PictureSettings {
     if (value == null || value.length !in 1..512) return PictureSettings()
     return runCatching {
         val root = JSONObject(value)
         require(root.strictInt("schema") == 1)
         val decoded = root.toPictureSettings().copy(
-            libraryShaderId = (root.opt("libraryShaderId") as? String)?.takeIf(::validLibraryShaderId))
+            libraryShaderId = (root.opt("libraryShaderId") as? String)?.takeIf(::validLibraryShaderId),
+            darkNoise = if (root.has("darkNoise")) root.strictInt("darkNoise").coerceIn(0, 2) else if (enableNoiseWhenMissing) 1 else 0)
         if (upgradeOldDefault && !root.has("redTone") && decoded.colorsOnly() == PictureSettings(brightness = 5))
-            defaultAndroidPicture.copy(libraryShaderId = decoded.libraryShaderId)
+            defaultAndroidPicture.copy(libraryShaderId = decoded.libraryShaderId, darkNoise = decoded.darkNoise)
         else decoded
     }.getOrDefault(PictureSettings())
 }

@@ -178,6 +178,7 @@ class NativePlayerActivity : AppCompatActivity() {
     private var pictureSettings = PictureSettings()
     private var pictureDialog: PictureSettingsDialog? = null
     private var exoPictureEffect: ExoPictureEffect? = null
+    private var exoNoiseEffect: ExoDarkNoiseEffect? = null
     private var exoPictureOwner: ExoPlayer? = null
     private var exoPictureSurfaceRebinder: CorrectedExoSurfaceRebinder? = null
     private var exoPictureRestartPending: ExoPlayer? = null
@@ -1251,6 +1252,10 @@ class NativePlayerActivity : AppCompatActivity() {
             return
         }
         val headers = client.playbackHeaders(spec)
+        val exoEffectContentKey = subtitlePlaybackContentKey(spec)
+        val attemptingExoEffects = useExo &&
+            (pictureSettings.hasBuiltInEffects || pictureSettings.darkNoise != 0) &&
+            exoPictureBypassContent != exoEffectContentKey
         var initializingExo: ExoPlayer? = null
         val created: Player = try {
             if (useExo) try {
@@ -1261,7 +1266,7 @@ class NativePlayerActivity : AppCompatActivity() {
                     .connectTimeout(20, TimeUnit.SECONDS).readTimeout(20, TimeUnit.SECONDS).build()
                 val data = OkHttpDataSource.Factory(http).setDefaultRequestProperties(headers)
                 ExoPlayer.Builder(this).apply {
-                    if (pictureSettings.hasBuiltInEffects && exoPictureBypassContent != subtitlePlaybackContentKey(spec))
+                    if ((pictureSettings.hasBuiltInEffects || pictureSettings.darkNoise != 0) && exoPictureBypassContent != subtitlePlaybackContentKey(spec))
                         setRenderersFactory(ExoPictureRenderersFactory(this@NativePlayerActivity))
                 }.setMediaSourceFactory(DefaultMediaSourceFactory(data))
                     .setHandleAudioBecomingNoisy(true).build().apply {
@@ -1269,16 +1274,24 @@ class NativePlayerActivity : AppCompatActivity() {
                         setAudioAttributes(AudioAttributes.DEFAULT, true)
                         // A neutral first playback keeps Exo's direct surface. Install a real effect
                         // before prepare only when needed; never activate an empty effects pipeline.
-                        if (pictureSettings.hasBuiltInEffects && exoPictureBypassContent != subtitlePlaybackContentKey(spec)) {
+                        if ((pictureSettings.hasBuiltInEffects || pictureSettings.darkNoise != 0) && exoPictureBypassContent != subtitlePlaybackContentKey(spec)) {
                             val effect = ExoPictureEffect(pictureSettings)
-                            setVideoEffects(listOf(effect))
+                            val noise = ExoDarkNoiseEffect(pictureSettings.darkNoise)
+                            setVideoEffects(listOf(noise, effect))
                             exoPictureEffect = effect; exoPictureOwner = this
+                            exoNoiseEffect = noise
                         }
                     }
             } catch (_: Exception) {
                 initializingExo?.release()
                 initializingExo = null
-                exoPictureEffect = null; exoPictureOwner = null
+                exoPictureEffect = null; exoNoiseEffect = null; exoPictureOwner = null
+                if (mayRetryExoWithoutPictureEffects(attemptingExoEffects, exoEffectContentKey, exoPictureBypassContent)) {
+                    exoPictureBypassContent = exoEffectContentKey
+                    toast("이 영상은 보정 없이 재생합니다.")
+                    startPreparedPlayer(candidate, true, chapterCarry, manualExo, manualProbe, sourceHasAudio, headerExo)
+                    return
+                }
                 if (exoRestoreSubtitlePending) spec = spec.copy(subtitlesPending = true)
                 exoRestoreSubtitlePending = false
                 if (manualExo) toast("ExoPlayer를 시작하지 못해 MPV로 재생합니다.")
@@ -1288,12 +1301,18 @@ class NativePlayerActivity : AppCompatActivity() {
                 serverConversion = spec.isServerConversion, sourceDurationMs = lastDuration)
         } catch (_: LinkageError) {
             initializingExo?.release()
-            exoPictureEffect = null; exoPictureOwner = null
+            exoPictureEffect = null; exoNoiseEffect = null; exoPictureOwner = null
+            if (mayRetryExoWithoutPictureEffects(attemptingExoEffects, exoEffectContentKey, exoPictureBypassContent)) {
+                exoPictureBypassContent = exoEffectContentKey
+                toast("이 영상은 보정 없이 재생합니다.")
+                startPreparedPlayer(candidate, true, chapterCarry, manualExo, manualProbe, sourceHasAudio, headerExo)
+                return
+            }
             onPlayerInitializationFailure()
             return
         } catch (_: Exception) {
             initializingExo?.release()
-            exoPictureEffect = null; exoPictureOwner = null
+            exoPictureEffect = null; exoNoiseEffect = null; exoPictureOwner = null
             onPlayerInitializationFailure()
             return
         }
@@ -1317,6 +1336,11 @@ class NativePlayerActivity : AppCompatActivity() {
                     created.setPictureSettings(pictureSettings)
                     pictureDialog?.refreshShaderSelection()
                     toast("이 기기에서 셰이더를 적용할 수 없어 셰이더 모음을 껐습니다.")
+                }
+            }
+            created.onDarkNoiseUnavailable = {
+                if (player === created && pictureSettings.darkNoise != 0) {
+                    toast("영상 효과 호환성을 확인하는 동안 이 재생에서 노이즈 감소를 일시 중단합니다.")
                 }
             }
         }
@@ -1393,7 +1417,8 @@ class NativePlayerActivity : AppCompatActivity() {
             override fun onTracksChanged(tracks: androidx.media3.common.Tracks) {
                 if (player !== created) return
                 if (created is ExoPlayer) applyExoPictureAspectRatio(created)
-                if (created is ExoPlayer && !pictureSettings.isNeutral &&
+                if (created is ExoPlayer && shouldCheckExoPictureRoute(pictureSettings, exoPictureUnsupportedReason(tracks),
+                        subtitlePlaybackContentKey(spec), exoPictureBypassContent) &&
                     handleUnsupportedExoPicture(created)) return
                 if (created is ExoPlayer && exoValidated && !exoPlaybackTracksSafe(tracks)) {
                     fallbackFromExo(created)
@@ -1476,6 +1501,8 @@ class NativePlayerActivity : AppCompatActivity() {
                 if (created is ExoPlayer && exoPictureOwner === created &&
                     exoPictureUnsupportedReason(created.currentTracks) == ExoPictureUnsupportedReason.DRM &&
                     handleUnsupportedExoPicture(created)) return
+                if (created is ExoPlayer && (shouldFallbackFromExo(error.errorCode) ||
+                        isExoPictureProcessingError(error.errorCode)) && retryExoWithoutPictureEffects(created)) return
                 if (created is ExoPlayer && (shouldFallbackFromExo(error.errorCode) ||
                         (exoPictureOwner === created && isExoPictureProcessingError(error.errorCode))) && !exiting && !refreshing) {
                     if (exoPictureOwner === created) captureTrackPreferencesForReplacement()
@@ -3331,11 +3358,12 @@ class NativePlayerActivity : AppCompatActivity() {
     private fun pictureSettingsLabel(): String {
         val color = pictureStore.currentPreset(pictureSettings)?.name ?: "사용자 조절"
         return listOfNotNull(color,
-            pictureSettings.libraryShaderId?.let { BundledShaderCatalog.from(this).find(it)?.label }).joinToString(" · ")
+            pictureSettings.libraryShaderId?.let { BundledShaderCatalog.from(this).find(it)?.label },
+            if (pictureSettings.darkNoise != 0) "어두운 화면 노이즈 감소" else null).joinToString(" · ")
     }
 
     private fun pictureSupportNote(): String =
-        "밝기·대비·채도는 두 엔진에서 조절합니다. 붉은색 보정은 SDR 영상에 적용됩니다. 셰이더와 HDR·Dolby Vision 보정은 MPV에서 적용합니다. 보호된 영상은 보정을 지원하지 않습니다."
+        "밝기·대비·채도는 두 엔진에서 조절합니다. 붉은색 보정은 SDR에 적용됩니다. 보호된 영상은 보정을 지원하지 않습니다."
 
     private fun showPictureSettings() {
         if (exiting || isFinishing || isDestroyed) return
@@ -3363,14 +3391,18 @@ class NativePlayerActivity : AppCompatActivity() {
         when (val active = player) {
             is MpvPlayer -> active.setPictureSettings(pictureSettings)
             is ExoPlayer -> {
-                if (!pictureSettings.isNeutral && handleUnsupportedExoPicture(active)) return
-                if (exoPictureBypassContent == subtitlePlaybackContentKey(spec)) return
+                val contentKey = subtitlePlaybackContentKey(spec)
+                if (exoPictureEffectsBypassed(contentKey, exoPictureBypassContent)) return
+                if (shouldCheckExoPictureRoute(pictureSettings, exoPictureUnsupportedReason(active.currentTracks),
+                        contentKey, exoPictureBypassContent) &&
+                    handleUnsupportedExoPicture(active)) return
                 val effect = exoPictureEffect.takeIf { exoPictureOwner === active }
                 if (effect == null) {
-                    if (pictureSettings.hasBuiltInEffects) scheduleExoPictureRestart(active)
+                    if (pictureSettings.hasBuiltInEffects || pictureSettings.darkNoise != 0) scheduleExoPictureRestart(active)
                     return
                 }
                 effect.update(pictureSettings)
+                exoNoiseEffect?.update(pictureSettings.darkNoise)
                 exoPictureRedraw?.let(handler::removeCallbacks)
                 exoPictureRedraw = null
                 // Live picture effects update on the next frame. Paused playback needs the
@@ -3426,6 +3458,19 @@ class NativePlayerActivity : AppCompatActivity() {
         }
     }
 
+    /** Keep the original engine when a GPU effect fails. The bypass is scoped to one content key. */
+    private fun retryExoWithoutPictureEffects(active: ExoPlayer): Boolean {
+        if (player !== active || exoPictureOwner !== active || exiting || isDestroyed || refreshing ||
+            navigationLoading || conversionLoading || closeLockedSpoilerPlayback()) return false
+        val key = subtitlePlaybackContentKey(spec)
+        if (exoPictureRestartPending === active && exoPictureBypassContent == key) return true
+        if (!mayRetryExoWithoutPictureEffects(true, key, exoPictureBypassContent)) return false
+        exoPictureBypassContent = key
+        toast("이 영상은 보정 없이 재생합니다.")
+        scheduleExoPictureRestart(active)
+        return true
+    }
+
     private fun scheduleExoPictureRestart(active: ExoPlayer) {
         if (exoPictureRestartPending === active) return
         exoPictureRestartPending = active
@@ -3465,7 +3510,8 @@ class NativePlayerActivity : AppCompatActivity() {
                 active.playbackState == Player.STATE_READY && !playbackFirstFrameReported &&
                 (active.videoSize.width > 0 || exoPictureAspectRatio(active.currentTracks) != null) &&
                 surface?.holder?.surface?.isValid == true) {
-                schedulePictureMpvFallback(active, "보정 화면을 출력하지 못해 같은 위치에서 MPV로 재생합니다.")
+                if (!retryExoWithoutPictureEffects(active))
+                    schedulePictureMpvFallback(active, "보정 화면을 출력하지 못해 같은 위치에서 MPV로 재생합니다.")
             }
         }
         exoPictureFrameTimeout = check
@@ -4227,7 +4273,7 @@ class NativePlayerActivity : AppCompatActivity() {
         exoPictureRedraw?.let(handler::removeCallbacks); exoPictureRedraw = null
         exoPictureFrameTimeout?.let(handler::removeCallbacks); exoPictureFrameTimeout = null
         exoPictureSurfaceRebinder?.close(); exoPictureSurfaceRebinder = null
-        exoPictureEffect = null; exoPictureOwner = null; exoPictureRestartPending = null
+        exoPictureEffect = null; exoNoiseEffect = null; exoPictureOwner = null; exoPictureRestartPending = null
         chapterCreditsOwner = null
         chapterCreditsEvidence = null
         chapterCreditsRetry?.let(handler::removeCallbacks)

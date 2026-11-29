@@ -6,6 +6,20 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class PictureSettingsTest {
+    @Test fun darkNoiseIsOptionalPersistedAndIndependentFromTheShader() {
+        val selected = PictureSettings(libraryShaderId = "plezy/nvscaler", darkNoise = 2)
+        assertEquals(selected, decodePictureSettings(encodePictureSettings(selected)))
+        assertFalse(selected.isNeutral)
+        assertTrue(selected.colorsOnly().isNeutral)
+        assertEquals(0, decodePictureSettings("{\"schema\":1,\"brightness\":0,\"contrast\":0,\"saturation\":0}").darkNoise)
+        assertEquals(2, PictureSettings(darkNoise = 100).normalized().darkNoise)
+    }
+
+    @Test fun noiseAloneNeverRequestsExoPictureRouting() {
+        assertFalse(PictureSettings(darkNoise = 2).requiresExoPictureHandling)
+        assertTrue(PictureSettings(darkNoise = 2, brightness = 1).requiresExoPictureHandling)
+        assertTrue(PictureSettings(darkNoise = 2, libraryShaderId = "plezy/nvscaler").requiresExoPictureHandling)
+    }
     private fun id(number: Int) = "custom_00000000-0000-0000-0000-${number.toString().padStart(12, '0')}"
     private fun preset(number: Int, name: String = "설정 $number", settings: PictureSettings = PictureSettings(number, -number, 10)) =
         PicturePreset(id(number), name, settings)

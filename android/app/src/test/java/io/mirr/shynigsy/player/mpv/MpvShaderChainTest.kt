@@ -23,6 +23,100 @@ class MpvShaderChainTest {
         { posted.add(it) }, { applied.add(it) }, { failed.add(it) })
     private fun next() = requireNotNull(posted.poll(5, TimeUnit.SECONDS))
 
+    @Test fun darkNoiseKeepsTheExistingShaderAndIsRemovedIndependently() {
+        val chain = newChain()
+        try {
+            chain.select("single"); next().invoke()
+            val preset = applied.last().single()
+            chain.setDarkNoise(1); next().invoke()
+            val noise = applied.last().first()
+            assertTrue(noise.readText().contains("SDR dark-area spatial noise reduction"))
+            assertEquals(listOf(noise, preset), applied.last())
+            chain.setDarkNoise(2); next().invoke()
+            assertNotEquals(noise, applied.last().first())
+            assertEquals(preset, applied.last().last())
+            chain.setDarkNoise(0)
+            assertEquals(listOf(preset), applied.last())
+        } finally { chain.close() }
+    }
+
+    @Test fun darkNoiseSkipsHdrAndUnknownTransfers() {
+        val props = mutableMapOf<String, String>()
+        assertEquals(0, sdrDarkNoise(2, props::get))
+        props["video-params/gamma"] = "bt.1886"
+        assertEquals(2, sdrDarkNoise(2, props::get))
+        props["video-params/primaries"] = "bt.2020"
+        assertEquals(0, sdrDarkNoise(2, props::get))
+        props.clear(); props["video-params/gamma"] = "pq"
+        assertEquals(0, sdrDarkNoise(2, props::get))
+    }
+
+    @Test fun hdrNoiseRequiresAnExplicitKnownTransferAndBt2020Primaries() {
+        val props = mutableMapOf("video-params/gamma" to "pq")
+        assertNull(darkNoiseTransfer(1, props::get))
+        props["video-params/primaries"] = "bt.2020"
+        assertEquals(DarkNoiseTransfer.PQ, darkNoiseTransfer(1, props::get))
+        props["video-params/gamma"] = "hlg"
+        assertEquals(DarkNoiseTransfer.HLG, darkNoiseTransfer(2, props::get))
+        assertNull(darkNoiseTransfer(0, props::get))
+        props["video-params/gamma"] = "unknown"
+        assertNull(darkNoiseTransfer(1, props::get))
+        props["video-params/gamma"] = "bt.1886"
+        assertNull(darkNoiseTransfer(1, props::get))
+        props["video-params/primaries"] = "bt.709"
+        assertEquals(DarkNoiseTransfer.SDR, darkNoiseTransfer(1, props::get))
+    }
+
+    @Test fun changingHdrTransferReplacesTheOldShaderAndPreservesThePreset() {
+        val chain = newChain()
+        try {
+            chain.select("single"); next().invoke()
+            val preset = applied.last().single()
+            chain.setDarkNoise(1, DarkNoiseTransfer.PQ); next().invoke()
+            assertTrue(applied.last().first().readText().contains("PQ BT.2020"))
+            chain.setDarkNoise(1, DarkNoiseTransfer.HLG)
+            assertEquals(listOf(preset), applied.last()) // no PQ shader on an HLG frame
+            next().invoke()
+            assertTrue(applied.last().first().readText().contains("HLG BT.2020"))
+            chain.setDarkNoise(0)
+            assertEquals(listOf(preset), applied.last())
+        } finally { chain.close() }
+    }
+
+    @Test fun failedDarkNoiseRestoresRedToneAndPreservesTheSelectedPreset() {
+        val chain = newChain()
+        try {
+            chain.select("single"); next().invoke()
+            val preset = applied.last().single()
+            chain.setRedTone(-8); next().invoke()
+            val tone = applied.last().last()
+            chain.setDarkNoise(1); next().invoke()
+            chain.rendererFailed(); next().invoke() // Retry without tone first.
+            chain.rendererFailed(); next().invoke() // Retry without noise, restoring tone.
+            assertEquals(listOf(preset, tone), applied.last())
+        } finally { chain.close() }
+    }
+
+    @Test fun aFailingLibraryShaderRestoresBothIndependentEffects() {
+        val chain = newChain()
+        try {
+            chain.select("single"); next().invoke()
+            val preset = applied.last().single()
+            chain.setRedTone(-8); next().invoke()
+            val tone = applied.last().last()
+            chain.setDarkNoise(1); next().invoke()
+            val noise = applied.last().first()
+            // Renderer errors identify the whole chain, not the faulty element.
+            chain.rendererFailed(); next().invoke()
+            chain.rendererFailed(); next().invoke()
+            chain.rendererFailed(); next().invoke()
+            assertEquals(listOf(preset), applied.last())
+            chain.rendererFailed(); next().invoke()
+            assertEquals(listOf(noise, tone), applied.last())
+            assertEquals(listOf("single"), failed)
+        } finally { chain.close() }
+    }
+
     @Test fun realtimeProfileKeepsTheRequestedIdAndCanReturnToTheExactOriginalChain() {
         val chain = newChain()
         try {
