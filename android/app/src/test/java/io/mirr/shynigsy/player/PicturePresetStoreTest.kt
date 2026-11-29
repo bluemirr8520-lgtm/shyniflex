@@ -8,7 +8,7 @@ class PicturePresetStoreTest {
     @Test fun freshAndroidPlaybackUsesBrighterDefaultsWithLessRedUntilTheUserSavesAnAdjustment() {
         val preferences = MemoryPreferences()
         val store = PicturePresetStore(preferences)
-        assertEquals(PictureSettings(brightness = 8, redTone = -8, darkNoise = 1), store.readCurrent())
+        assertEquals(PictureSettings(brightness = 8, redTone = -8, darkNoise = 1, hdrStyle = true), store.readCurrent())
         assertTrue(preferences.all.isEmpty())
         val filmmaker = lgInspiredPicturePresets().first { it.id == "lg_filmmaker" }
         store.writeCurrent(filmmaker.settings)
@@ -18,6 +18,24 @@ class PicturePresetStoreTest {
         val custom = PictureSettings(-7, 2, 10)
         store.writeCurrent(custom)
         assertEquals(custom, PicturePresetStore(preferences).readCurrent())
+    }
+
+    @Test fun hdrStyleStartsOnlyWithoutASavedSettingAndNeverReplacesExistingValues() {
+        val prefs = MemoryPreferences()
+        val store = PicturePresetStore(prefs)
+        assertTrue(store.readCurrent().hdrStyle)
+        for (saved in listOf(PictureSettings(), defaultAndroidPicture,
+                PictureSettings(0, 0, -10, libraryShaderId = "plezy/nvscaler", darkNoise = 2))) {
+            store.writeCurrent(saved)
+            assertEquals(saved, PicturePresetStore(prefs).readCurrent())
+            assertFalse(PicturePresetStore(prefs).readCurrent().hdrStyle)
+        }
+        val old = """{"schema":1,"brightness":8,"contrast":0,"saturation":0,"redTone":-8,"darkNoise":1}"""
+        prefs.edit().putString("picture_settings_v1", old).apply()
+        assertEquals(defaultAndroidPicture, store.readCurrent())
+        val enabled = store.readCurrent().copy(hdrStyle = true)
+        store.writeCurrent(enabled)
+        assertEquals(enabled, PicturePresetStore(prefs).readCurrent())
     }
 
     @Test fun previousDefaultMigratesWithItsShaderWhileCustomValuesAndNamedPresetsAreKept() {

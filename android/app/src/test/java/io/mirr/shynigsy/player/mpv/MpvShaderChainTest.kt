@@ -1,5 +1,6 @@
 package io.mirr.shynigsy.player.mpv
 
+import io.mirr.shynigsy.player.PictureSettings
 import java.io.File
 import java.io.FileNotFoundException
 import java.util.concurrent.LinkedBlockingQueue
@@ -10,6 +11,32 @@ import org.junit.Test
 import org.junit.rules.TemporaryFolder
 
 class MpvShaderChainTest {
+    @Test fun hdrStyleAppliesOnlyToExplicitUnprotectedHdrAndRestoresCustomValues() {
+        val saved = PictureSettings(brightness = 8, contrast = 3, saturation = 7,
+            redTone = -8, darkNoise = 2, libraryShaderId = "plezy/nvscaler", hdrStyle = true)
+        val props = mutableMapOf<String, String>()
+        fun effective(eligible: Boolean = true) = hdrStylePicture(saved, hdrStyleApplies(saved, eligible, props::get))
+        assertEquals(saved, effective()) // no metadata
+        props["video-params/primaries"] = "bt.2020"
+        props["video-params/colormatrix"] = "bt.2020-ncl"
+        props["video-params/gamma"] = "pq"
+        assertEquals(saved.copy(brightness = 5, contrast = 0, saturation = -15), effective())
+        assertEquals(saved, effective(false)) // protected, unavailable surface, or not loaded
+        props["video-params/gamma"] = "hlg"
+        assertEquals(saved.copy(brightness = 5, contrast = 0, saturation = -15), effective())
+        props["video-params/colormatrix"] = "dolbyvision"
+        assertEquals(saved, effective())
+        props["video-params/colormatrix"] = "bt.2020-cl"
+        assertEquals(saved.copy(brightness = 5, contrast = 0, saturation = -15), effective())
+        props["video-params/gamma"] = "bt.1886"
+        assertEquals(saved, effective()) // HDR to SDR
+        props.remove("video-params/colormatrix")
+        props["video-params/gamma"] = "pq"
+        assertEquals(saved, effective()) // next file / incomplete metadata
+        props["video-params/colormatrix"] = "bt.2020-ncl"
+        assertEquals(saved.copy(brightness = 5, contrast = 0, saturation = -15), effective())
+        assertFalse(hdrStyleApplies(saved.copy(hdrStyle = false), true, props::get))
+    }
     @get:Rule val folder = TemporaryFolder()
     private val first = "shaders/plezy/anime4k/first.glsl"
     private val second = "shaders/plezy/anime4k/second.glsl"

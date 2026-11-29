@@ -7,7 +7,7 @@ import java.util.UUID
 internal class PicturePresetStore(private val preferences: SharedPreferences) {
     fun readCurrent(): PictureSettings {
         val stored = preferences.all[CURRENT_KEY]
-        return if (stored == null) defaultAndroidPicture
+        return if (stored == null) defaultAndroidPicture.copy(hdrStyle = true)
         else decodePictureSettings(stored as? String, upgradeOldDefault = !preferences.contains(SELECTED_KEY),
             enableNoiseWhenMissing = true)
     }
