@@ -205,6 +205,11 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     private var tvApprovalJob: Job? = null
     private var tvApprovalRevision = 0L
     private var refreshJob: Job? = null
+    private var pendingCatalogRefresh = false
+    private var automaticSyncJob: Job? = null
+    private var automaticMultipartSyncJob: Job? = null
+    private val serverSyncSchedule = ServerSyncSchedule()
+    private var lastPlaybackItem: MediaItem? = null
     private var multipartResumeHomeJob: Job? = null
     private var revision = 0
     private var homeRefreshRevision = 0
@@ -241,7 +246,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     private var detailVersionsGrant: Long? = null
     private var detailVersionsSnapshot: List<MediaVersion>? = null
     private val continueDetailsCache = linkedMapOf<ContinueIdentity, MediaItem>()
-    private val collectionWatch = linkedMapOf<ContinueIdentity, Pair<MediaItem, Boolean>>()
+    private data class CollectionWatchOverride(val first: MediaItem, val second: Boolean,
+        val savedAt: Long = android.os.SystemClock.elapsedRealtime())
+    private val collectionWatch = linkedMapOf<ContinueIdentity, CollectionWatchOverride>()
     private var lastPlaybackConfirmation = 0L
     private val reportedCompletionFailures = linkedSetOf<Long>()
 
@@ -323,6 +330,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun collectionWatchState(item: MediaItem): MediaItem {
         val result = collectionWatch[continueIdentity(item)]?.takeIf { it.first.isSpoiler == item.isSpoiler } ?: return item
+        if (!retainCollectionWatchOverride(result.savedAt, android.os.SystemClock.elapsedRealtime())) {
+            collectionWatch.remove(continueIdentity(item))
+            return item
+        }
         return item.copy(watched = result.second, resumeMs = 0)
     }
 
@@ -409,6 +420,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun activateHomeSnapshot(active: ShyniClient) {
+        serverSyncSchedule.reset()
+        lastPlaybackItem = null
         homeSnapshotOwner = HomeContinueOwner(active, active.token)
         homeSnapshotKey = homeSnapshotScope(active.server, active.token)
     }
@@ -449,7 +462,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     /** Hydration is detached from server shelves so a slow local card cannot delay Home. */
     private fun scheduleMultipartResumeHome(active: ShyniClient, homeRevision: Int, grantRevision: Long,
-        libraries: List<Library>, denied: Set<Int>) {
+        libraries: List<Library>, denied: Set<Int>, automatic: Boolean = false) {
         multipartResumeHomeJob?.cancel()
         multipartResumeHome.value = null
         val account = active.token?.takeIf { it.isNotBlank() } ?: return
@@ -494,6 +507,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 } }
             }
         }
+        if (automatic) automaticMultipartSyncJob = multipartResumeHomeJob
     }
 
     private fun requireHttps(server: String) {
@@ -503,11 +517,11 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private fun launchRequest(keepCompletedEpisodePending: Boolean = false, block: suspend () -> Unit) {
+    private fun launchRequest(keepCompletedEpisodePending: Boolean = false, quiet: Boolean = false, block: suspend () -> Unit) {
         dismissPlaybackResolution()
         requestJob?.cancel()
         val current = ++revision
-        mutableState.update { it.copy(busy = true, restoringSession = false, error = null, homeLoading = false, searchHydrating = false,
+        mutableState.update { it.copy(busy = !quiet, restoringSession = false, error = if (quiet) it.error else null, homeLoading = false, searchHydrating = false,
             completedEpisodePending = if (keepCompletedEpisodePending) it.completedEpisodePending else null) }
         requestJob = viewModelScope.launch {
             try {
@@ -815,7 +829,11 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     private suspend fun loadHome(active: ShyniClient, refreshUserName: Boolean = false,
         allowHomeInteraction: Boolean = true,
         prioritizePrivateCatalog: Boolean = false,
+        automatic: Boolean = false,
         reconcile: (AppState) -> AppState = { it }) {
+        serverSyncSchedule.started(android.os.SystemClock.elapsedRealtime(), catalog = true)
+        var syncSucceeded = false
+        var syncCancelled = false
         cancelRecentRetries()
         val homeRevision = ++homeRefreshRevision
         val navigationRevision = revision
@@ -914,7 +932,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 .joinToString("|") { "${it.id}:${it.type}:${it.isSpoiler}" }
             if (localResumeScheduleKey != scheduleKey) {
                 localResumeScheduleKey = scheduleKey
-                scheduleMultipartResumeHome(active, homeRevision, grantRevision, authorizedLibraries, homeDeniedViewIds.toSet())
+                scheduleMultipartResumeHome(active, homeRevision, grantRevision, authorizedLibraries, homeDeniedViewIds.toSet(), automatic)
             }
         }
         fun publishRecent() {
@@ -1097,19 +1115,26 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     },
                 )
             }
+            syncSucceeded = publicContinue is HomeContinueLoad.Success && privateContinue is HomeContinueLoad.Success &&
+                publicRecent?.second == null && homeRecentStatus().values.none { it == RecentLibraryStatus.ERROR }
         } catch (cancel: CancellationException) {
+            // Leaving the screen is not a server failure; the automatic time budget is.
+            syncCancelled = cancel !is kotlinx.coroutines.TimeoutCancellationException
             throw cancel
         } catch (error: Exception) {
             if (canPublishHome()) mutableState.update { it.copy(continueError = "이어보기를 불러오지 못했습니다. 새로고침해 주세요.") }
             throw error
         } finally {
-            if (active === client && homeRevision == homeRefreshRevision) mutableState.update {
+            if (active === client && homeRevision == homeRefreshRevision) {
+                if (!syncCancelled) serverSyncSchedule.finished(android.os.SystemClock.elapsedRealtime(), catalog = true, success = syncSucceeded)
+                mutableState.update {
                 it.copy(homeLoading = false, continueLoading = false, recentLoading = false,
                     recentLibraryStatus = it.recentLibraryStatus.mapValues { (id, status) ->
                         if (status == RecentLibraryStatus.LOADING && id !in recentRetryOwners)
                             RecentLibraryStatus.ERROR else status
                     },
                     spoilerLibrariesLoading = false)
+                }
             }
         }
     }
@@ -1903,7 +1928,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             if (!item.playable) {
                 val key = continueIdentity(item)
                 collectionWatch.remove(key)
-                collectionWatch[key] = item to watched
+                collectionWatch[key] = CollectionWatchOverride(item, watched)
                 while (collectionWatch.size > 32) collectionWatch.remove(collectionWatch.keys.first())
             }
             val accountToken = active.token
@@ -1923,7 +1948,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             saveHomeSnapshot()
             // A queued playback-completion refresh waits until this confirmed change
             // has finished publishing instead of cancelling its reconciliation.
-            refreshCurrent(applyResult, allowHomeInteraction = false)
+            refreshCurrent(applyResult, allowHomeInteraction = false, watchOnly = true)
         }
     }
 
@@ -2131,6 +2156,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         val playback = resolved.copy(sourceItem = resolved.sourceItem ?: item, navigationQuery = navigationQuery,
             multipartAutoResume = item.type == "movie" && !startOver && !explicitFile && item.navigationPartId == null)
         playbackOwner = HomeContinueOwner(active, active.token)
+        lastPlaybackItem = playback.sourceItem
         playbackGrantRevision = SpoilerAccessRegistry.changes.value
         mutableState.update { it.copy(playback = if (startOver) playback.copy(resumeMs = 0) else playback) }
     }
@@ -2142,6 +2168,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         val active = client ?: return
         if (playbackOwner?.matches(active, active.token) != true || !mutableState.value.loggedIn) return
         if (episode.isSpoiler && !active.spoilerUnlocked) { clearSpoilerUi(); return }
+        lastPlaybackItem = episode
         mutableState.update { it.copy(completedEpisodePending = episode, error = null) }
         val reuse = mayReuseCompletedSeries(episode, playbackGrantRevision, SpoilerAccessRegistry.changes.value)
         if (!reuse) {
@@ -2166,7 +2193,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             requestJob?.cancel(); revision++
             mutableState.update { it.copy(detailStack = stack.take(index) + restored,
                 versions = emptyList(), selectedPartId = null, busy = false, error = null, completedEpisodePending = null) }
-            refresh()
+            if (restored.children.isEmpty()) refresh() else refreshPlaybackState()
             return
         }
         if (episode.type != "episode" || episode.id <= 0 || episode.libraryId <= 0 ||
@@ -2311,6 +2338,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         mutableState.update { it.copy(detailStack = emptyList(), library = null, items = emptyList(),
             total = 0, query = "", searchOpen = false, searchQuery = "", searchItems = emptyList(), searchFailureCount = 0, searchHydrating = false,
             busy = false, error = null, versions = emptyList(), selectedPartId = null, completedEpisodePending = null) }
+        syncIfDue()
     }
 
     fun back() {
@@ -2337,32 +2365,81 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             mutableState.value.loggedIn && (!item.isSpoiler || (mutableState.value.spoilerUnlocked && active.spoilerUnlocked)) }
     }
 
-    fun refresh() {
+    fun refresh() = scheduleRefresh(catalog = true)
+
+    /** A player return/acknowledgement changes history, not every library's metadata. */
+    fun refreshPlaybackState() = scheduleRefresh(catalog = false)
+
+    private fun scheduleRefresh(catalog: Boolean) {
         if (mutableState.value.completedEpisodePending != null) return
         val active = client ?: return
         val navigationRevision = revision
+        pendingCatalogRefresh = pendingCatalogRefresh || catalog
         refreshJob?.cancel()
         refreshJob = viewModelScope.launch {
             // Activity results and committed playback updates can describe the same change.
             // Coalesce that burst without letting it refresh a later navigation/session.
             delay(250)
-            if (active !== client || navigationRevision != revision || mutableState.value.completedEpisodePending != null) return@launch
+            if (active !== client || navigationRevision != revision || mutableState.value.completedEpisodePending != null) {
+                pendingCatalogRefresh = false
+                return@launch
+            }
+            val fullCatalog = pendingCatalogRefresh
+            pendingCatalogRefresh = false
             refreshJob = null
-            refreshCurrent(reconcile = ::applyConfirmedPlaybackWatch)
+            refreshCurrent(reconcile = ::applyConfirmedPlaybackWatch, watchOnly = !fullCatalog, background = !fullCatalog)
         }
     }
 
+    /** Called only by the resumed browse activity. Never restart active user work. */
+    fun syncIfDue() {
+        val current = mutableState.value
+        if (client == null || !current.loggedIn || current.busy || current.homeLoading || current.spoilerBusy ||
+            current.spoilerPromptOpen || current.playback != null || current.playbackResolution != null ||
+            current.completedEpisodePending != null || requestJob?.isActive == true || refreshJob?.isActive == true ||
+            current.tvLoginApproval != null || actorWorksJob?.isActive == true || relatedWorksJob?.isActive == true) return
+        val now = android.os.SystemClock.elapsedRealtime()
+        // Do not rebuild an open search or series detail merely because a timer elapsed.
+        val catalog = current.library == null && !current.searchOpen && current.detailStack.isEmpty() && serverSyncSchedule.catalogDue(now)
+        if (catalog || serverSyncSchedule.watchDue(now)) {
+            refreshCurrent(reconcile = ::applyConfirmedPlaybackWatch, watchOnly = !catalog, background = true, automatic = true)
+            automaticSyncJob = requestJob
+        }
+    }
+
+    fun stopAutomaticSync() {
+        automaticSyncJob?.cancel()
+        automaticSyncJob = null
+        automaticMultipartSyncJob?.cancel()
+        automaticMultipartSyncJob = null
+    }
+
     private fun refreshCurrent(reconcile: (AppState) -> AppState = { it },
-        allowHomeInteraction: Boolean = true) {
+        allowHomeInteraction: Boolean = true, watchOnly: Boolean = false, background: Boolean = false, automatic: Boolean = false) {
         val active = client ?: return
-        cancelDetailDiscoveryJobs()
-        active.invalidateSeriesCounts()
-        mutableState.update { it.copy(seriesCountRevision = it.seriesCountRevision + 1,
-            libraryBrowseRevision = if (it.library != null && it.detailStack.isEmpty()) it.libraryBrowseRevision + 1 else it.libraryBrowseRevision) }
+        if (!watchOnly) cancelDetailDiscoveryJobs()
+        if (!watchOnly) {
+            active.invalidateSeriesCounts()
+            mutableState.update { it.copy(seriesCountRevision = it.seriesCountRevision + 1,
+                libraryBrowseRevision = if (!background && it.library != null && it.detailStack.isEmpty())
+                    it.libraryBrowseRevision + 1 else it.libraryBrowseRevision) }
+        }
         val snapshot = mutableState.value
-        launchRequest {
+        launchRequest(quiet = background) {
+            if (watchOnly && snapshot.libraries.isNotEmpty()) {
+                loadWatchState(active, snapshot, reconcile, automatic)
+                return@launchRequest
+            }
+            if (background && !watchOnly && snapshot.library == null && !snapshot.searchOpen && snapshot.detailStack.isEmpty()) {
+                // Partial shelves already publish independently. Do not let a slow
+                // full catalog prevent the next lightweight history refresh for minutes.
+                withTimeoutOrNull(20_000L) {
+                    loadHome(active, allowHomeInteraction = allowHomeInteraction, reconcile = reconcile, automatic = automatic)
+                }
+                return@launchRequest
+            }
             coroutineScope {
-                launch { loadHome(active, allowHomeInteraction = allowHomeInteraction, reconcile = reconcile) }
+                launch { loadHome(active, allowHomeInteraction = allowHomeInteraction, reconcile = reconcile, automatic = automatic) }
                 if (snapshot.detailStack.isNotEmpty()) {
                     val item = snapshot.detailStack.last().item
                     var detail = active.details(item)
@@ -2386,6 +2463,92 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                         contentType = snapshot.libraryContentType, onCatalogReady = publish)
                     publish(page)
                 }
+            }
+        }
+    }
+
+    private suspend fun loadWatchState(active: ShyniClient, snapshot: AppState, reconcile: (AppState) -> AppState,
+        automatic: Boolean) {
+        val navigation = revision
+        val homeRevision = ++homeRefreshRevision
+        val account = active.token
+        val grant = SpoilerAccessRegistry.changes.value
+        val privateAccess = snapshot.spoilerUnlocked && active.spoilerUnlocked
+        val previousOwnerMatches = continueOwner?.matches(active, account) == true
+        val libraries = snapshot.libraries.filter { !it.isSpoiler || privateAccess }
+        val authorized = libraries.associateBy { it.id }
+        val targets = watchSyncTargets(snapshot, lastPlaybackItem).filter {
+            authorized[it.libraryId]?.isSpoiler == it.isSpoiler
+        }
+        var publicLoad: HomeContinueLoad? = null
+        var privateLoad: HomeContinueLoad? = if (privateAccess) null else HomeContinueLoad.Success(emptyList())
+        var progressSucceeded = false
+        var succeeded = false
+        var cancelled = false
+        fun current(): Boolean = active === client && account == active.token && navigation == revision &&
+            homeRevision == homeRefreshRevision && mutableState.value.loggedIn &&
+            grant == SpoilerAccessRegistry.changes.value && privateAccess == (mutableState.value.spoilerUnlocked && active.spoilerUnlocked)
+        fun publishContinue() {
+            val ordinary = publicLoad ?: return
+            if (!current()) return
+            val rows = resolveHomeContinueWatching(ordinary,
+                privateLoad ?: HomeContinueLoad.Failure(transient = true), snapshot.continueItems,
+                libraries, privateAccess, sameAccountScope = true, privateGrantUnchanged = true,
+                previousOwnerMatches = previousOwnerMatches, deniedViewIds = homeDeniedViewIds)
+            val visibleRows = mergeMultipartResumeHome(rows, multipartResumeHome.value,
+                PlaybackCompletionSignals.scope(active.server, account), libraries, privateAccess, grant, homeDeniedViewIds)
+            continueOwner = HomeContinueOwner(active, account)
+            mutableState.update { state ->
+                val selected = visibleRows.firstOrNull { continueIdentity(it) == selectedContinueIdentity }
+                reconcile(state.copy(continueItems = rows, continueLoading = false,
+                    continueError = homeContinueLoadError(ordinary, privateLoad ?: HomeContinueLoad.Success(emptyList())),
+                    continueDetails = selected?.let { row -> state.continueDetails?.let { continueMetadata(row, it) } }))
+            }
+            saveHomeSnapshot()
+        }
+        suspend fun fetchContinue(isPrivate: Boolean): HomeContinueLoad = try {
+            HomeContinueLoad.Success(if (isPrivate) active.spoilerContinueWatching() else active.continueWatching())
+        } catch (cancel: CancellationException) { throw cancel }
+          catch (error: Exception) { failedHomeContinueLoad(error) }
+        serverSyncSchedule.started(android.os.SystemClock.elapsedRealtime(), catalog = false)
+        try {
+            val finished = withTimeoutOrNull(12_000L) {
+                coroutineScope {
+                    launch { publicLoad = fetchContinue(false); publishContinue() }
+                    if (privateAccess) launch { privateLoad = fetchContinue(true); publishContinue() }
+                    launch {
+                        try {
+                            val updates = active.refreshVisibleProgress(targets)
+                            currentCoroutineContext().ensureActive()
+                            if (current()) {
+                                mutableState.update { reconcile(applyWatchSync(it, updates)) }
+                                saveHomeSnapshot()
+                                progressSucceeded = true
+                            }
+                        } catch (cancel: CancellationException) { throw cancel }
+                          catch (error: Exception) {
+                            if (error is ApiException && error.status == 401) throw error
+                            // A missing optional history response retains the last known badges.
+                        }
+                    }
+                }
+                true
+            } == true
+            succeeded = finished && progressSucceeded && publicLoad is HomeContinueLoad.Success && privateLoad is HomeContinueLoad.Success
+            if (current() && !automatic) {
+                // These positions are device-local. Only playback/manual changes
+                // need rehydration; a 20-second server poll must not make CD cards flicker.
+                scheduleMultipartResumeHome(active, homeRevision, grant, libraries, homeDeniedViewIds.toSet())
+            }
+        } catch (cancel: CancellationException) {
+            cancelled = true
+            throw cancel
+        } finally {
+            if (current() && !cancelled) {
+                serverSyncSchedule.finished(android.os.SystemClock.elapsedRealtime(), catalog = false, success = succeeded)
+            }
+            if (active === client && navigation == revision && homeRevision == homeRefreshRevision) {
+                mutableState.update { it.copy(continueLoading = false) }
             }
         }
     }

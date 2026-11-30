@@ -602,10 +602,14 @@ class NativePlayerActivity : AppCompatActivity() {
                             }
                             if (update.completionEligible) {
                                 try {
-                                    retryPlaybackProgress {
-                                        PlaybackCompletionSignals.withWatchMutation {
-                                            ensureProgressAuthentication(update)
-                                            client.markPlaybackWatched(update.spec.copy(durationMs = update.duration))
+                                    // Keep sending the position, but do not repeat the part lookup
+                                    // and watched mutation after this playback already confirmed it.
+                                    if (key !in watchedConfirmed) {
+                                        retryPlaybackProgress {
+                                            PlaybackCompletionSignals.withWatchMutation {
+                                                ensureProgressAuthentication(update)
+                                                client.markPlaybackWatched(update.spec.copy(durationMs = update.duration))
+                                            }
                                         }
                                     }
                                     if (playbackAuthentication.isCurrent(update.authenticationEpoch) && isProgressChoiceCurrent(update)) {

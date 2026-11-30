@@ -26,6 +26,7 @@ import io.mirr.shynigsy.ui.ArtworkNetworkClient
 import io.mirr.shynigsy.ui.ArtworkBrowsingState
 import okhttp3.OkHttpClient
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.collect
@@ -60,7 +61,7 @@ class MainActivity : ComponentActivity() {
         val completedEpisode = if (result.resultCode == RESULT_OK)
             result.data?.getStringExtra("completedEpisode")?.let { runCatching { MediaItem.fromJson(it) }.getOrNull() }
         else null
-        if (completedEpisode != null) model.showCompletedEpisodeList(completedEpisode) else model.refresh()
+        if (completedEpisode != null) model.showCompletedEpisodeList(completedEpisode) else model.refreshPlaybackState()
     }
     // Keep the existing permission/playback registry keys stable across app updates.
     private val updateInstaller = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
@@ -91,6 +92,18 @@ class MainActivity : ComponentActivity() {
         consumeTvLoginIntent(intent)
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.RESUMED) {
+                try {
+                    while (true) {
+                        if (!playbackInFlight.value) model.syncIfDue()
+                        delay(5_000L)
+                    }
+                } finally {
+                    model.stopAutomaticSync()
+                }
+            }
+        }
+        lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.RESUMED) {
                 combine(updates.state, model.state, playbackInFlight, PlaybackCompletionSignals.progressWriters) { update, app, playing, writers ->
                     update.automaticInstallPending && writers == 0 && !playing && app.playback == null &&
                         (!app.busy || app.homeLoading) && !app.spoilerBusy
@@ -115,7 +128,7 @@ class MainActivity : ComponentActivity() {
                     if (revision > lastCompletionRevision && state.loggedIn &&
                         (!state.busy || state.homeLoading) && !state.spoilerBusy) {
                         lastCompletionRevision = revision
-                        model.refresh()
+                        model.refreshPlaybackState()
                     }
                 }
             }

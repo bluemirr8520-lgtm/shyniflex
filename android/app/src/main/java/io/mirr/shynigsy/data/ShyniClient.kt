@@ -2606,6 +2606,27 @@ class ShyniClient(
         }
     }
 
+    /** Refresh history without redownloading a View's entire catalog or resolving playback files. */
+    suspend fun refreshVisibleProgress(items: List<MediaItem>): List<MediaItem> {
+        val account = token?.takeIf { it.isNotBlank() } ?: throw ApiException("로그인이 필요합니다.", 401)
+        val targets = items.filter { it.playable && !it.localResumeOnly && it.id > 0 && it.libraryId > 0 }
+            .distinctBy { listOf(it.libraryId, it.id, it.type, it.viewItemId, it.isSpoiler) }.take(100)
+        val identity = spoilerKey()
+        val grant = if (targets.any { it.isSpoiler }) spoilerGrant()
+            ?: throw ApiException("스포일러 표시가 잠겼습니다. PIN으로 다시 열어 주세요.", 403) else null
+        fun validate() {
+            if (token != account) throw CancellationException("시청 기록 조회 계정이 변경되었습니다.")
+            if (grant != null && (spoilerKey() != identity || !SpoilerAccessRegistry.isCurrent(identity, grant)))
+                throw CancellationException("시청 기록 조회 권한이 변경되었습니다.")
+        }
+        return withContext(Dispatchers.Default) {
+            currentCoroutineContext().ensureActive(); validate()
+            val updated = withProgress(targets, expectedToken = account, spoilerToken = grant?.token, validate = ::validate)
+            currentCoroutineContext().ensureActive(); validate()
+            updated
+        }
+    }
+
     private suspend fun withProgress(item: MediaItem): MediaItem {
         return withProgress(listOf(item)).single()
     }
