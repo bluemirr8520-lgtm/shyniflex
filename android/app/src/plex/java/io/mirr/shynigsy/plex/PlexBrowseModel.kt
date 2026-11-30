@@ -1,6 +1,7 @@
 package io.mirr.shynigsy.plex
 
 import android.app.Application
+import android.os.SystemClock
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -23,15 +24,21 @@ import io.mirr.shynigsy.data.PlexClient
 import io.mirr.shynigsy.data.SessionStore
 import io.mirr.shynigsy.player.PlaybackCompletionSignals
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import java.net.SocketTimeoutException
@@ -91,8 +98,20 @@ internal class PlexBrowseModel(application: Application) : AndroidViewModel(appl
         private set
     private var launchedItem: MediaItem? = null
     private var playbackRefresh: Job? = null
+    private var foregroundRequest: Job? = null
+    private val ongoingSync = PlexSyncWindow(15_000)
+    private val catalogSync = PlexSyncWindow(60_000)
+    private val syncLimit = Semaphore(2)
 
-    init { reconnect() }
+    init {
+        reconnect()
+        viewModelScope.launch {
+            PlaybackCompletionSignals.changes.collect {
+                ongoingSync.invalidate()
+                catalogSync.invalidate()
+            }
+        }
+    }
 
     fun reconnect() = runRequest {
         val saved = withContext(Dispatchers.IO) { sessions.loadLast() } ?: return@runRequest
@@ -133,6 +152,11 @@ internal class PlexBrowseModel(application: Application) : AndroidViewModel(appl
             if (savedServer.isNotBlank() && savedServer != active.server) sessions.clear(savedServer)
         }
         switchingServer = false
+        stopVisibleSync()
+        ongoingRequest?.cancel()
+        recentRequest?.cancel()
+        ongoingSync.reset()
+        catalogSync.reset()
         savedServer = active.server
         client = active
         artworkSession = UUID.randomUUID().toString()
@@ -142,6 +166,7 @@ internal class PlexBrowseModel(application: Application) : AndroidViewModel(appl
 
     fun switchServer() {
         if (home == null || busy) return
+        stopVisibleSync()
         error = null
         switchingServer = true
         page = PlexPage.Login
@@ -154,9 +179,12 @@ internal class PlexBrowseModel(application: Application) : AndroidViewModel(appl
     }
 
     fun disconnect() {
+        stopVisibleSync()
         request?.cancel()
         ongoingRequest?.cancel()
         recentRequest?.cancel()
+        playbackRefresh?.cancel()
+        heroRequest?.cancel()
         home = null
         client = null
         artworkSession = ""
@@ -185,6 +213,7 @@ internal class PlexBrowseModel(application: Application) : AndroidViewModel(appl
         val initial = PlexPage.Home(libraries)
         home = initial
         page = initial
+        catalogSync.finish(SystemClock.elapsedRealtime(), success = true)
         refreshOngoing()
         refreshRecent(active, libraries)
     }
@@ -199,6 +228,7 @@ internal class PlexBrowseModel(application: Application) : AndroidViewModel(appl
 
     fun goHome() {
         val current = home ?: return
+        stopVisibleSync()
         request?.cancel()
         history.clear()
         page = current
@@ -247,6 +277,7 @@ internal class PlexBrowseModel(application: Application) : AndroidViewModel(appl
 
     fun back() {
         if (history.isEmpty()) return
+        stopVisibleSync()
         request?.cancel()
         busy = false
         error = null
@@ -279,36 +310,40 @@ internal class PlexBrowseModel(application: Application) : AndroidViewModel(appl
         playbackRefresh = viewModelScope.launch {
             PlaybackCompletionSignals.progressWriters.first { it == 0 }
             if (client !== active) return@launch
+            // The continue hub is independent of season/detail hydration. Let it update
+            // immediately after final writes drain, even when a large season is slow.
+            refreshOngoing()
             // Continuous play can update every intervening episode, including siblings of the original item.
-            for (season in affectedSeasons.distinctBy { it.id }) {
-                val children = try { active.children(season) } catch (cancel: CancellationException) {
-                    throw cancel
-                } catch (_: Exception) { continue }
-                if (client !== active) return@launch
-                updateCachedItems(children, season.id)
-            }
-            for (item in listOf(launched, last).distinctBy { it.id }) {
-                val latest = try {
-                    if (movedToLast && last.id == item.id) {
-                        val info = active.itemInfo(item)
-                        val current = page as? PlexPage.Detail
-                        if (client === active && current?.item?.id == item.id) {
-                            page = current.copy(versions = info.versions, selectedPartId = info.versions.firstOrNull()?.partId,
-                                cast = info.cast, files = info.files)
-                        }
-                        info.item
-                    } else active.detail(item)
-                } catch (cancel: CancellationException) {
-                    throw cancel
-                } catch (failure: Exception) {
-                    if (client === active && (page as? PlexPage.Detail)?.item?.id == item.id) error = readableError(failure)
-                    continue
-                }
-                if (client !== active) return@launch
-                updateCachedItems(listOf(latest))
+            coroutineScope {
+                for (season in affectedSeasons.distinctBy { it.id }) launch { syncLimit.withPermit {
+                    val children = try { active.children(season) } catch (cancel: CancellationException) {
+                        throw cancel
+                    } catch (_: Exception) { return@withPermit }
+                    if (client !== active) return@withPermit
+                    updateCachedItems(children, season.id)
+                } }
+                for (item in listOf(launched, last).distinctBy { it.id }) launch { syncLimit.withPermit {
+                    val latest = try {
+                        if (movedToLast && last.id == item.id) {
+                            val info = active.itemInfo(item)
+                            val current = page as? PlexPage.Detail
+                            if (client === active && current?.item?.id == item.id) {
+                                page = current.copy(versions = info.versions, selectedPartId = info.versions.firstOrNull()?.partId,
+                                    cast = info.cast, files = info.files)
+                            }
+                            info.item
+                        } else active.detail(item)
+                    } catch (cancel: CancellationException) {
+                        throw cancel
+                    } catch (failure: Exception) {
+                        if (client === active && (page as? PlexPage.Detail)?.item?.id == item.id) error = readableError(failure)
+                        return@withPermit
+                    }
+                    if (client !== active) return@withPermit
+                    updateCachedItems(listOf(latest))
+                } }
             }
             invalidateWatchFilters()
-            refreshOngoing()
         }
     }
 
@@ -354,6 +389,7 @@ internal class PlexBrowseModel(application: Application) : AndroidViewModel(appl
         val active = client ?: return
         if (busy || !(item.playable || item.type in setOf("show", "season"))) return
         playbackRefresh?.cancel()
+        ongoingRequest?.cancel()
         PlaybackCompletionSignals.invalidateForManualChoice(libraryOrderScope, item)
         runRequest {
             PlaybackCompletionSignals.withWatchMutation { active.setWatched(item.id, watched) }
@@ -372,6 +408,8 @@ internal class PlexBrowseModel(application: Application) : AndroidViewModel(appl
             }.map { it.copy(watched = watched, resumeMs = 0,
                 watchState = if (watched) MediaWatchState.WATCHED else MediaWatchState.UNWATCHED) }
             updateCachedItems(changed)
+            val changedIds = changed.mapTo(HashSet()) { it.id }
+            updateHome { it.copy(ongoing = it.ongoing.filterNot { row -> row.id in changedIds }) }
             invalidateWatchFilters()
             refreshOngoing()
             // A watched episode can also change the badges of its season and series.
@@ -390,11 +428,10 @@ internal class PlexBrowseModel(application: Application) : AndroidViewModel(appl
             PlexPage.Login -> reconnect()
             is PlexPage.Home -> runRequest {
                 val libraries = active.libraries()
-                val ids = libraries.map { it.id }.toSet()
-                updateHome { it.copy(libraries = libraries, recent = it.recent.filter { row -> row.libraryId in ids },
-                    ongoing = it.ongoing.filter { row -> row.libraryId in ids }, recentLibraryStatus = it.recentLibraryStatus.filterKeys(ids::contains)) }
+                reconcileLibraries(libraries)
                 refreshOngoing()
                 refreshRecent(active, libraries)
+                catalogSync.finish(SystemClock.elapsedRealtime(), success = true)
             }
             is PlexPage.Shelf -> loadShelf(active, current, append = false)
             is PlexPage.Search -> if (current.query.isNotBlank()) search(current.query)
@@ -440,9 +477,10 @@ internal class PlexBrowseModel(application: Application) : AndroidViewModel(appl
     private fun loadShelf(active: PlexClient, shelf: PlexPage.Shelf, append: Boolean) =
         runRequest { page = readShelf(active, shelf, append) }
 
-    private suspend fun readShelf(active: PlexClient, shelf: PlexPage.Shelf, append: Boolean): PlexPage.Shelf {
+    private suspend fun readShelf(active: PlexClient, shelf: PlexPage.Shelf, append: Boolean,
+        limit: Int = 60): PlexPage.Shelf {
         val offset = if (append) shelf.nextOffset else 0
-        val batch = active.page(shelf.library, offset, contentType = shelf.contentType, sort = shelf.sort,
+        val batch = active.page(shelf.library, offset, limit = limit, contentType = shelf.contentType, sort = shelf.sort,
             watchFilter = shelf.watchFilter, title = shelf.query, searchPeople = true)
         // A failed lookup may fall back to title-only results. Do not append a different
         // query's page or skip its earlier people results on the next pagination request.
@@ -488,11 +526,136 @@ internal class PlexBrowseModel(application: Application) : AndroidViewModel(appl
             val items = try { active.continueWatching() } catch (cancel: CancellationException) {
                 throw cancel
             } catch (failure: Exception) {
-                if (client === active) updateHome { it.copy(continueLoading = false, continueError = readableError(failure)) }
+                if (client === active) {
+                    ongoingSync.finish(SystemClock.elapsedRealtime(), success = false)
+                    updateHome { it.copy(continueLoading = false, continueError = readableError(failure)) }
+                }
                 return@launch
             }
-            if (client === active) updateHome { it.copy(ongoing = items, continueLoading = false) }
+            if (client === active) {
+                ongoingSync.finish(SystemClock.elapsedRealtime(), success = true)
+                updateHome { current -> current.copy(ongoing = mergePlexContinueSnapshot(items.filter { row ->
+                    row.libraryId in current.libraries.map { it.id }
+                }, current.ongoing), continueLoading = false) }
+            }
         }
+    }
+
+    /** Called only while the browser Activity is resumed; no polling during playback. */
+    fun syncVisible(): Job? {
+        val active = client ?: return null
+        val current = page
+        if (foregroundRequest?.isActive == true || busy || request?.isActive == true ||
+            playbackRefresh?.isActive == true || PlaybackCompletionSignals.progressWriters.value != 0 ||
+            current is PlexPage.Login || current is PlexPage.Search) return foregroundRequest
+        val now = SystemClock.elapsedRealtime()
+        val watchAttempt = if (ongoingRequest?.isActive != true) ongoingSync.begin(now) else null
+        val catalogAttempt = if (recentRequest?.isActive != true) catalogSync.begin(now) else null
+        if (watchAttempt == null && catalogAttempt == null) return null
+        return viewModelScope.launch {
+            try {
+                coroutineScope {
+                    if (watchAttempt != null) launch { syncWindow(ongoingSync, watchAttempt, 10_000) {
+                        val items = syncLimit.withPermit { active.continueWatching() }
+                        if (client === active) updateHome { state ->
+                            val allowed = state.libraries.mapTo(HashSet()) { it.id }
+                            state.copy(ongoing = mergePlexContinueSnapshot(items.filter { it.libraryId in allowed }, state.ongoing),
+                                continueError = null, continueLoading = false)
+                        }
+                    } }
+                    if (catalogAttempt != null) launch { syncWindow(catalogSync, catalogAttempt, 20_000) {
+                        val fresh = syncLimit.withPermit { active.libraries() }
+                        if (client !== active) return@syncWindow
+                        reconcileLibraries(fresh)
+                        when (current) {
+                            is PlexPage.Home -> {
+                                val generation = ++recentGeneration
+                                val loaded = coroutineScope {
+                                    fresh.map { library -> async {
+                                        syncLimit.withPermit { loadRecent(active, library, generation) }
+                                    } }.awaitAll()
+                                }
+                                if (loaded.any { !it }) throw java.io.IOException("최근 작품 동기화가 완료되지 않았습니다.")
+                            }
+                            is PlexPage.Shelf -> if (current.query.isBlank() && current.library.id in fresh.map { it.id }) {
+                                // Preserve the entire loaded prefix and LazyGrid's stable keys;
+                                // a background refresh must not truncate a scrolled catalog.
+                                val latest = syncLimit.withPermit {
+                                    refreshPlexShelfPrefix(current) { shelf, append, limit -> readShelf(active, shelf, append, limit) }
+                                }
+                                if (client === active && page === current) page = latest
+                            }
+                            is PlexPage.Detail -> if (current.item.libraryId in fresh.map { it.id }) {
+                                val latest = coroutineScope {
+                                    val item = async { syncLimit.withPermit { active.detail(current.item) } }
+                                    val childParent = if (current.item.type == "season") current.item
+                                        else current.seasons.firstOrNull { it.id == current.selectedSeasonId }
+                                    val children = async {
+                                        childParent?.let { syncLimit.withPermit { active.children(it) } } ?: current.children
+                                    }
+                                    val seasons = async {
+                                        if (current.item.type == "show") syncLimit.withPermit { active.children(current.item) }
+                                        else current.seasons
+                                    }
+                                    current.copy(item = item.await(), children = children.await(), seasons = seasons.await())
+                                }
+                                if (client === active && page === current) {
+                                    page = latest
+                                    updateCachedItems(listOf(latest.item) + latest.children + latest.seasons)
+                                }
+                            }
+                            else -> Unit
+                        }
+                    } }
+                }
+            } finally {
+                watchAttempt?.let(ongoingSync::cancel)
+                catalogAttempt?.let(catalogSync::cancel)
+            }
+        }.also { foregroundRequest = it }
+    }
+
+    private suspend fun syncWindow(window: PlexSyncWindow, attempt: Long, budgetMs: Long, action: suspend () -> Unit) {
+        try {
+            withTimeout(budgetMs) { action() }
+            window.finish(SystemClock.elapsedRealtime(), success = true, attempt = attempt)
+        } catch (_: TimeoutCancellationException) {
+            currentCoroutineContext().ensureActive()
+            window.finish(SystemClock.elapsedRealtime(), success = false, attempt = attempt)
+        } catch (cancel: CancellationException) {
+            window.cancel(attempt)
+            throw cancel
+        } catch (_: Exception) {
+            // Keep the visible snapshot on transient failure, and avoid retry storms.
+            window.finish(SystemClock.elapsedRealtime(), success = false, attempt = attempt)
+        }
+    }
+
+    private fun reconcileLibraries(fresh: List<Library>) {
+        val allowed = fresh.mapTo(HashSet()) { it.id }
+        updateHome { it.copy(libraries = fresh, recent = it.recent.filter { row -> row.libraryId in allowed },
+            ongoing = it.ongoing.filter { row -> row.libraryId in allowed },
+            recentLibraryStatus = it.recentLibraryStatus.filterKeys(allowed::contains)) }
+        history.removeAll { old -> when (old) {
+            is PlexPage.Shelf -> old.library.id !in allowed
+            is PlexPage.Detail -> old.item.libraryId !in allowed
+            else -> false
+        } }
+        history.indices.forEach { index ->
+            val old = history[index]
+            if (old is PlexPage.Search) history[index] = old.copy(items = old.items.filter { it.libraryId in allowed })
+        }
+        val removed = when (val shown = page) {
+            is PlexPage.Shelf -> shown.library.id !in allowed
+            is PlexPage.Detail -> shown.item.libraryId !in allowed
+            else -> false
+        }
+        if (removed) { history.clear(); home?.let { page = it } }
+    }
+
+    fun stopVisibleSync() {
+        foregroundRequest?.cancel()
+        foregroundRequest = null
     }
 
     private val recentLimit = Semaphore(3)
@@ -513,19 +676,20 @@ internal class PlexBrowseModel(application: Application) : AndroidViewModel(appl
         viewModelScope.launch { recentLimit.withPermit { loadRecent(active, library, generation) } }
     }
 
-    private suspend fun loadRecent(active: PlexClient, library: Library, generation: Long) {
+    private suspend fun loadRecent(active: PlexClient, library: Library, generation: Long): Boolean {
         val items = try {
             active.page(library, limit = 12, sort = if (library.type == "tv") LibrarySort.LATEST_EPISODE else LibrarySort.RECENT).items
         } catch (cancel: CancellationException) { throw cancel } catch (_: Exception) {
             if (client === active && generation == recentGeneration) updateHome {
                 it.copy(recentLibraryStatus = it.recentLibraryStatus + (library.id to RecentLibraryStatus.ERROR))
             }
-            return
+            return false
         }
         if (client === active && generation == recentGeneration && library in libraries) updateHome {
             it.copy(recent = it.recent.filterNot { row -> row.libraryId == library.id } + items,
                 recentLibraryStatus = it.recentLibraryStatus + (library.id to if (items.isEmpty()) RecentLibraryStatus.EMPTY else RecentLibraryStatus.READY))
         }
+        return true
     }
 
     suspend fun playback(item: MediaItem, fromStart: Boolean): Pair<String, PlaybackSpec>? {
@@ -539,6 +703,7 @@ internal class PlexBrowseModel(application: Application) : AndroidViewModel(appl
             else -> false
         }
         if (!available) return null
+        stopVisibleSync()
         fun current() = active === client && if (sourceDetail == null) page is PlexPage.Home
             else (page as? PlexPage.Detail)?.item?.id == sourceDetail.item.id
         busy = true
@@ -560,6 +725,7 @@ internal class PlexBrowseModel(application: Application) : AndroidViewModel(appl
     }
 
     private fun runRequest(action: suspend () -> Unit) {
+        stopVisibleSync()
         request?.cancel()
         error = null
         busy = true

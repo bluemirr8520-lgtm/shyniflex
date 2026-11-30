@@ -41,6 +41,8 @@ import io.mirr.shynigsy.updates.UpdateViewModel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import okhttp3.OkHttpClient
 
@@ -82,6 +84,16 @@ class PlexMainActivity : ComponentActivity() {
             preparingPlayback || playbackInFlight.value
         }
         updates.checkOnStartup()
+        lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.RESUMED) {
+                try {
+                    while (isActive) {
+                        if (!preparingPlayback && !playbackInFlight.value) model.syncVisible()?.join()
+                        delay(5_000)
+                    }
+                } finally { model.stopVisibleSync() }
+            }
+        }
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.RESUMED) {
                 val browsing = snapshotFlow { !model.busy && !link.linking }

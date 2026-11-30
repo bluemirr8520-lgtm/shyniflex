@@ -79,6 +79,7 @@ class PlexClient(server: String, token: String, deviceId: String) {
         query: Map<String, String> = emptyMap(),
         expectContainer: Boolean = true,
         maximumResponseBytes: Long? = null,
+        playbackControl: Boolean = false,
     ): JSONObject {
         val url = requireNotNull(resource(path)).newBuilder().apply {
             query.forEach { (key, value) -> addQueryParameter(key, value) }
@@ -86,7 +87,7 @@ class PlexClient(server: String, token: String, deviceId: String) {
         val request = Request.Builder().url(url).header("Accept", "application/json").apply {
             this@PlexClient.headers.forEach { (key, value) -> header(key, value) }
         }.build()
-        val call = http.newCall(request)
+        val call = (if (playbackControl) controlHttp else http).newCall(request)
         return suspendCancellableCoroutine { cont ->
             cont.invokeOnCancellation { call.cancel() }
             call.enqueue(object : Callback {
@@ -685,17 +686,25 @@ class PlexClient(server: String, token: String, deviceId: String) {
             "state" to state, "time" to positionMs.coerceAtLeast(0).toString(), "duration" to durationMs.coerceAtLeast(0).toString(),
             "identifier" to "com.plexapp.plugins.library")
         spec.sessionId?.let { query["X-Plex-Session-Identifier"] = it }
-        request("/:/timeline", query, expectContainer = false)
+        request("/:/timeline", query, expectContainer = false, playbackControl = true)
     }
 
     suspend fun setWatched(itemId: Int, watched: Boolean) {
         request(if (watched) "/:/scrobble" else "/:/unscrobble",
-            mapOf("identifier" to "com.plexapp.plugins.library", "key" to itemId.toString()), expectContainer = false)
+            mapOf("identifier" to "com.plexapp.plugins.library", "key" to itemId.toString()),
+            expectContainer = false, playbackControl = true)
     }
 
     private companion object {
         val http = OkHttpClient.Builder().followRedirects(false).followSslRedirects(false)
+            .dispatcher(okhttp3.Dispatcher().apply { maxRequestsPerHost = 4 })
             .callTimeout(30, TimeUnit.SECONDS).build()
+        // Reserve one of the previous five per-host requests for playback state. A slow
+        // library scan/search must not consume the player's bounded progress-write budget.
+        // Sharing the pool preserves existing authenticated connections, not call queues.
+        val controlHttp = http.newBuilder().dispatcher(okhttp3.Dispatcher().apply {
+            maxRequestsPerHost = 1
+        }).build()
         val videoTypes = setOf("movie", "show", "season", "episode")
         val timelineStates = setOf("playing", "paused", "buffering", "stopped")
         val markerTypes = setOf("intro", "credits", "recap", "preview")
