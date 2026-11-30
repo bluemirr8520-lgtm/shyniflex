@@ -527,6 +527,83 @@ class ShyniClient(
     /** File navigation stays in one physical folder. Series navigation follows verified episode order. */
     suspend fun playbackNeighbors(spec: PlaybackSpec): PlaybackNeighbors = playbackNeighbors(spec, episodeOnly = false)
 
+    /** Resolve only the movie-detail endpoint's explicit ordered-part contract. */
+    internal suspend fun movieParts(spec: PlaybackSpec): VerifiedMovieParts? {
+        val source = spec.sourceItem?.takeIf { it.type == "movie" && it.id == spec.itemId &&
+            it.libraryId == spec.libraryId && it.viewItemId == spec.viewItemId } ?: return null
+        val viewItem = spec.viewItemId?.takeIf { it > 0 } ?: return null
+        val authorize = playbackTransportAuthorization(spec)
+        val account = token
+        val privateGrant = if (source.isSpoiler) spoilerGrant() else null
+        authorize()
+        val response = request("/libraries/${spec.libraryId}/movies/${spec.itemId}",
+            spoiler = source.isSpoiler, spoilerToken = privateGrant?.token, expectedToken = account,
+            responseLimit = 2L * 1024 * 1024, singleAttempt = true, failFastAuthorization = true)
+        currentCoroutineContext().ensureActive()
+        authorize()
+        return (response as? JSONObject)?.let {
+            verifiedMovieParts(it, spec.libraryId, viewItem, spec.itemId, spec.partId)
+        }
+    }
+
+    /** Retry an authenticated movie progress observation without using device time. */
+    internal suspend fun movieProgress(spec: PlaybackSpec): VerifiedMovieProgress? {
+        val source = spec.sourceItem?.takeIf { it.type == "movie" && it.id == spec.itemId &&
+            it.libraryId == spec.libraryId && it.viewItemId == spec.viewItemId } ?: return null
+        val authorize = playbackTransportAuthorization(spec)
+        val account = token
+        val privateGrant = if (source.isSpoiler) spoilerGrant() else null
+        authorize()
+        val response = request("/playback/progress?item_ids=${spec.itemId}&library_view_id=${spec.libraryId}",
+            spoiler = source.isSpoiler, spoilerToken = privateGrant?.token, expectedToken = account,
+            responseLimit = 2L * 1024 * 1024, singleAttempt = true, failFastAuthorization = true)
+        currentCoroutineContext().ensureActive(); authorize()
+        val revision = multipartProgressRevision(response, spec.itemId, spec.libraryId, spec.viewItemId) ?: return null
+        val row = progressFor(response, spec.itemId)
+        return VerifiedMovieProgress(revision, row?.intOrNull("part_id")?.takeIf { it > 0 }, row?.watchedState())
+    }
+
+    /** Rehydrate an encrypted local Home record only after current server authorization and revision checks. */
+    internal suspend fun localResumeHomeItem(entry: MultipartResumeEntry): MediaItem? {
+        val account = token?.takeIf { it.isNotBlank() } ?: throw ApiException("로그인이 필요합니다.", 401)
+        val privateIdentity = if (entry.isSpoiler) spoilerKey() else null
+        val privateGrant = if (entry.isSpoiler) spoilerGrant() else null
+        fun authorize() {
+            if (account != token) throw ApiException("로그인 정보가 변경되었습니다.", 401)
+            if (entry.isSpoiler && (privateIdentity == null || privateIdentity != spoilerKey() || privateGrant == null ||
+                    !SpoilerAccessRegistry.isCurrent(privateIdentity, privateGrant))) {
+                throw ApiException("스포일러 표시가 잠겼습니다. PIN으로 다시 열어 주세요.", 403)
+            }
+        }
+        authorize()
+        val progress = request("/playback/progress?item_ids=${entry.itemId}&library_view_id=${entry.libraryId}",
+            spoiler = entry.isSpoiler, spoilerToken = privateGrant?.token, expectedToken = account,
+            responseLimit = 2L * 1024 * 1024, singleAttempt = true, failFastAuthorization = true)
+        currentCoroutineContext().ensureActive(); authorize()
+        if (multipartProgressRevision(progress, entry.itemId, entry.libraryId, entry.viewItemId) != entry.resume.serverRevision ||
+            progressFor(progress, entry.itemId)?.watchedState() == true) return null
+        val detail = request("/libraries/${entry.libraryId}/movies/${entry.itemId}",
+            spoiler = entry.isSpoiler, spoilerToken = privateGrant?.token, expectedToken = account,
+            responseLimit = 2L * 1024 * 1024, singleAttempt = true, failFastAuthorization = true) as? JSONObject ?: return null
+        currentCoroutineContext().ensureActive(); authorize()
+        val parts = verifiedMovieParts(detail, entry.libraryId, entry.viewItemId, entry.itemId, entry.resume.partId) ?: return null
+        if (detail.stringOrNull("title") == null && detail.stringOrNull("name") == null) return null
+        val movie = parseMedia(detail, entry.libraryId, "movie")
+        if (movie.id != entry.itemId || movie.type != "movie" || movie.viewItemId != entry.viewItemId) return null
+        val duration = entry.resume.durationMs.takeIf { it > 0 } ?: movie.durationMs
+        if (duration > 0 && entry.resume.positionMs >= duration) return null
+        val finalProgress = request("/playback/progress?item_ids=${entry.itemId}&library_view_id=${entry.libraryId}",
+            spoiler = entry.isSpoiler, spoilerToken = privateGrant?.token, expectedToken = account,
+            responseLimit = 2L * 1024 * 1024, singleAttempt = true, failFastAuthorization = true)
+        currentCoroutineContext().ensureActive(); authorize()
+        if (multipartProgressRevision(finalProgress, entry.itemId, entry.libraryId, entry.viewItemId) != entry.resume.serverRevision ||
+            progressFor(finalProgress, entry.itemId)?.watchedState() == true) return null
+        return movie.copy(libraryId = entry.libraryId, viewItemId = entry.viewItemId, isSpoiler = entry.isSpoiler,
+            resumeMs = entry.resume.positionMs, durationMs = duration, watched = false,
+            playbackPartId = entry.resume.partId, watchState = MediaWatchState.IN_PROGRESS, localResumeOnly = true,
+            displaySubtitle = "이 기기에서 이어보기")
+    }
+
     /** The EOF handoff has a deadline and does not need to resolve toolbar file navigation. */
     suspend fun continuousPlaybackNeighbors(spec: PlaybackSpec): PlaybackNeighbors = playbackNeighbors(spec, episodeOnly = true)
 
@@ -2865,7 +2942,7 @@ class ShyniClient(
             else "/stream-ticket/$selectedPart?$contextParameters"
         // The decision authorizes these account/View-scoped reads independently of ticket issuance.
         // Recovery has already validated its exact-file ticket before reaching this scope.
-        val (ticket, subs, progress) = withContext(Dispatchers.Default) { coroutineScope {
+        val (ticket, subs, progressObservation) = withContext(Dispatchers.Default) { coroutineScope {
             // Enqueue the mandatory media ticket first on this same dispatcher. Two slow metadata
             // reads must not occupy both playback slots while their required ticket stays queued.
             val mediaTicket = async(start = CoroutineStart.UNDISPATCHED) {
@@ -2892,15 +2969,16 @@ class ShyniClient(
                         // hold an already authorized stream behind the API's 45s read timeout.
                         // Include dispatcher queueing and cancel the real HTTP call at expiry.
                         withTimeout(PLAYBACK_PROGRESS_BUDGET_MS) {
-                            progressFor(request("/playback/progress?item_ids=${item.id}&library_view_id=$viewId", spoiler = item.isSpoiler,
+                            val response = request("/playback/progress?item_ids=${item.id}&library_view_id=$viewId", spoiler = item.isSpoiler,
                                 lane = ShyniRequestLane.PLAYBACK, singleAttempt = true,
-                                expectedToken = accountToken, failFastAuthorization = true), item.id)
+                                expectedToken = accountToken, failFastAuthorization = true)
+                            progressFor(response, item.id) to multipartProgressRevision(response, item.id, viewId, viewItemId)
                         }
                     } catch (_: TimeoutCancellationException) {
                         // An outer cancellation, changed account or revoked private grant
                         // must not become a successful fallback to the card's saved state.
                         requireCurrentAuthorization()
-                        null
+                        null to null
                     } catch (cancel: CancellationException) {
                         throw cancel
                     } catch (error: ApiException) {
@@ -2911,11 +2989,11 @@ class ShyniClient(
                         val transient = error.status in setOf(408, 429, 500, 502, 503, 504) ||
                             (error.status == 0 && error.cause is IOException && error.cause !is javax.net.ssl.SSLException)
                         if (!error.isEpisodeIdentityFailure() && !transient) throw error
-                        null
+                        null to null
                     } catch (error: IOException) {
                         requireCurrentAuthorization()
                         if (error is javax.net.ssl.SSLException) throw error
-                        null
+                        null to null
                     }
                 }
             }
@@ -2930,6 +3008,7 @@ class ShyniClient(
             }
             Triple(authorizedTicket, subtitles, playbackProgress.await())
         } }
+        val progress = progressObservation.first
         val streamUrl = if (mode != null) {
             val parameters = mutableListOf("ticket=${encode(ticket)}", "mode=${encode(mode)}")
             transcode?.intOrNull("max_height")?.let { parameters += "max_height=$it" }
@@ -2940,7 +3019,12 @@ class ShyniClient(
         val duration = selected?.optLong("duration_ms")?.takeIf { it > 0 }
             ?: selected?.optDouble("duration_sec", 0.0)?.times(1000)?.toLong()?.takeIf { it > 0 }
             ?: progress?.optLong("duration_ms")?.takeIf { it > 0 } ?: item.durationMs
-        val resume = progress?.optLong("position_ms")?.coerceAtLeast(0) ?: item.resumeMs
+        // Progress is for a physical part, not just a shared movie/episode identity.
+        // Never apply CD2's saved time to CD1 (or vice versa).
+        val historyPart = progress?.intOrNull("part_id") ?: item.playbackPartId
+        val invalidHistoryPart = progress?.let { !it.isNull("part_id") && it.intOrNull("part_id")?.takeIf { id -> id > 0 } == null } == true
+        val resume = if (invalidHistoryPart || (historyPart != null && historyPart != selectedPart)) 0L
+            else progress?.optLong("position_ms")?.coerceAtLeast(0) ?: item.resumeMs
         val effectiveResume = if ((progress?.watchedState() ?: item.watched) || (duration > 0 && resume >= duration)) 0L else resume
         return PlaybackSpec(item.title, streamUrl, emptyMap(), item.id, viewId, selectedPart,
             effectiveResume,
@@ -2956,7 +3040,7 @@ class ShyniClient(
             conversionHeight = if (mode == "video") transcode?.intOrNull("max_height") else null,
             streamStartPositionMs = 0,
             sourceItem = item.copy(libraryId = viewId, viewItemId = viewItemId, durationMs = duration,
-                resumeMs = effectiveResume, markers = emptyList(),
+                resumeMs = effectiveResume, watched = progress?.watchedState() ?: item.watched, markers = emptyList(),
                 navigationPartId = requestedPart, playbackPartId = when {
                     recovered != null -> selectedPart
                     viewId == item.libraryId && viewItemId == item.viewItemId -> item.playbackPartId
@@ -2965,7 +3049,9 @@ class ShyniClient(
             markers = PlaybackMarker.parse(JSONArray(item.markers.map { it.asJson() }), duration),
             subtitlesPending = deferSubtitles,
             sourceContainer = selected?.stringOrNull("container"),
-            sourceVideoCodec = selected?.stringOrNull("video_codec"))
+            sourceVideoCodec = selected?.stringOrNull("video_codec"),
+            multipartServerRevision = progressObservation.second,
+            multipartServerPartId = if (progressObservation.second != null) progress?.intOrNull("part_id")?.takeIf { it > 0 } else null)
     }
 
     /** Load subtitles for the exact source already authorized by playback(). */
@@ -3268,12 +3354,19 @@ class ShyniClient(
     }
 
     suspend fun saveProgress(spec: PlaybackSpec, positionMs: Long, durationMs: Long, state: String, watchedMs: Long? = null,
-        completionEligible: Boolean? = null) {
+        completionEligible: Boolean? = null): String? {
         require(state in setOf("playing", "paused", "stopped", "completed", "completed_candidate", "buffering")) { "올바르지 않은 재생 상태입니다." }
         val body = progressBody(spec, positionMs, durationMs, state, watchedMs, completionEligible)
-        request("/playback/progress", body, spoiler = spec.sourceItem?.isSpoiler == true)
+        val response = request("/playback/progress", body, spoiler = spec.sourceItem?.isSpoiler == true)
         // A result cached before playback must not restore its old watch badge.
         actorWorksMemo.clear()
+        // Newer servers return the persisted row. Older servers may return only
+        // {"ok":true}; that is not evidence of the resulting revision.
+        val row = response as? JSONObject ?: return null
+        if (row.exactPositiveInt("part_id") != spec.partId ||
+            (!row.isNull("library_view_id") && row.exactPositiveInt("library_view_id") != spec.libraryId) ||
+            (!row.isNull("view_item_id") && row.exactPositiveInt("view_item_id") != spec.viewItemId)) return null
+        return multipartProgressRevision(JSONObject().put("items", JSONArray().put(row)), spec.itemId, spec.libraryId, spec.viewItemId)
     }
 
     /** Optional same-origin dashboard metadata channel; HTTP progress is unaffected. */

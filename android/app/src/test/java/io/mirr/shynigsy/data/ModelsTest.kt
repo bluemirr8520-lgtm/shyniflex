@@ -2,6 +2,7 @@ package io.mirr.shynigsy.data
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ModelsTest {
@@ -75,6 +76,15 @@ class ModelsTest {
     @Test fun mediaItemRoundtripPreservesSpecialSeasonZeroAndResume() {
         val item = MediaItem(10, 3, "스페셜", "season", seasonNumber = 0, showId = 2, resumeMs = 1234, watched = true)
         assertEquals(item, MediaItem.fromJson(item.toJson()))
+    }
+
+    @Test fun localResumeCardAndProgressRevisionSurvivePlayerIntent() {
+        val item = MediaItem(23, 9, "movie", "movie", viewItemId = 601, localResumeOnly = true)
+        val spec = PlaybackSpec("movie", "https://example.invalid", itemId = 23, libraryId = 9,
+            partId = 90, sourceItem = item, multipartServerRevision = "a".repeat(64),
+            multipartServerPartId = 91, multipartAutoResume = true)
+        assertEquals(spec, PlaybackSpec.fromJson(spec.toJson()))
+        assertTrue(MediaItem.fromJson(item.toJson()).localResumeOnly)
     }
 
     @Test fun olderMediaIntentDefaultsToUnwatched() {

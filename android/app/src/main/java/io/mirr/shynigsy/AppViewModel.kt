@@ -24,6 +24,8 @@ import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import java.util.UUID
 
 data class AppState(
@@ -172,36 +174,43 @@ internal fun withoutStalePrivateHomeContent(state: AppState): AppState = state.c
 class AppViewModel(application: Application) : AndroidViewModel(application) {
     private val settings = application.getSharedPreferences("gsy_settings", Application.MODE_PRIVATE)
     private val sessionStore = SessionStore(application)
+    private val multipartResumeStore = MultipartResumeStore(application)
     private val deviceId = settings.getString("device_id", null) ?: UUID.randomUUID().toString().also {
         settings.edit().putString("device_id", it).apply()
     }
     private val deviceName by lazy { deviceDisplayName(android.os.Build.MANUFACTURER, android.os.Build.MODEL, application.isTelevision()) }
     private val initialState = AppState(server = initialServerAddress(settings.getString("server", null), null))
     private val mutableState = MutableStateFlow(initialState.copy(restoringSession = true))
+    private var client: ShyniClient? = null
+    private val homeDeniedViewIds = mutableSetOf<Int>()
+    private val confirmedPlaybackWatches = linkedMapOf<Long, PlaybackCompletionSignals.ConfirmedWatch>()
+    // Local cards are presentation-only and must never enter the server Home snapshot.
+    private val multipartResumeHome = MutableStateFlow<MultipartResumeHomeSnapshot?>(null)
     // Pending completion is presentation only: persisted Home data still uses mutableState.
     val state: StateFlow<AppState> = combine(mutableState, PlaybackCompletionSignals.presentation,
-        SpoilerAccessRegistry.changes) { base, receipts, grant ->
+        SpoilerAccessRegistry.changes, multipartResumeHome) { base, receipts, grant, local ->
         val active = client
-        val scope = active?.let { PlaybackCompletionSignals.scope(it.server, it.token) }
-        applyLocalPlaybackCompletions(base, receipts) { event ->
+        val scope = active?.takeIf { base.loggedIn }?.let { PlaybackCompletionSignals.scope(it.server, it.token) }
+        val merged = base.copy(continueItems = mergeMultipartResumeHome(base.continueItems, local, scope,
+            base.libraries, base.spoilerUnlocked && active?.spoilerUnlocked == true, grant, homeDeniedViewIds))
+        applyLocalPlaybackCompletions(applyConfirmedPlaybackWatch(merged), receipts) { event ->
             base.loggedIn && isCurrentLocalPlaybackCompletion(event, scope,
                 PlaybackCompletionSignals.isChoiceCurrent(event.scope, event.item, event.choiceRevision),
                 grant, base.spoilerUnlocked && active?.spoilerUnlocked == true)
         }
     }.stateIn(viewModelScope, SharingStarted.Eagerly, mutableState.value)
-    private var client: ShyniClient? = null
     private var requestJob: Job? = null
     private var tvQrLoginJob: Job? = null
     private var tvQrLoginRevision = 0L
     private var tvApprovalJob: Job? = null
     private var tvApprovalRevision = 0L
     private var refreshJob: Job? = null
+    private var multipartResumeHomeJob: Job? = null
     private var revision = 0
     private var homeRefreshRevision = 0
     private val recentRetryJobs = mutableMapOf<Int, Job>()
     private val recentRetryOwners = mutableMapOf<Int, Long>()
     private val recentRetryScopes = mutableMapOf<Int, Library>()
-    private val homeDeniedViewIds = mutableSetOf<Int>()
     private var recentRetryRevision = 0L
     private var continueOwner: HomeContinueOwner? = null
     private var recentOwner: HomeContinueOwner? = null
@@ -235,7 +244,6 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     private val collectionWatch = linkedMapOf<ContinueIdentity, Pair<MediaItem, Boolean>>()
     private var lastPlaybackConfirmation = 0L
     private val reportedCompletionFailures = linkedSetOf<Long>()
-    private val confirmedPlaybackWatches = linkedMapOf<Long, PlaybackCompletionSignals.ConfirmedWatch>()
 
     internal fun applyConfirmedPlaybackWatch(state: AppState): AppState {
         val active = client ?: return state
@@ -300,6 +308,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     private fun enterPrivateHomeScope(active: ShyniClient, grantRevision: Long) {
         val sameAccount = privateHomeScope.belongsTo(active, active.token)
         if (!privateHomeScope.advance(active, active.token, grantRevision)) return
+        multipartResumeHomeJob?.cancel(); multipartResumeHomeJob = null
+        multipartResumeHome.value = multipartResumeHome.value?.let { snapshot ->
+            snapshot.copy(cards = snapshot.cards.filterNot { it.isSpoiler })
+        }
         if (sameAccount) rememberPrivateViews(active, mutableState.value.libraries)
         collectionWatch.entries.removeAll { it.value.first.isSpoiler }
         mutableState.update(::withoutStalePrivateHomeContent)
@@ -411,9 +423,77 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun clearHomeSnapshot() {
+        multipartResumeHomeJob?.cancel(); multipartResumeHomeJob = null
+        multipartResumeHome.value = null
         homeSnapshotOwner = null
         homeSnapshotKey = null
         homeSnapshots.clear()
+    }
+
+    /** Server rows are authoritative; local entries exist only in the presentation state. */
+    private fun visibleHomeContinue(state: AppState): List<MediaItem> {
+        val active = client
+        val scope = active?.takeIf { state.loggedIn }?.let { PlaybackCompletionSignals.scope(it.server, it.token) }
+        return mergeMultipartResumeHome(state.continueItems, multipartResumeHome.value, scope, state.libraries,
+            state.spoilerUnlocked && active?.spoilerUnlocked == true, SpoilerAccessRegistry.changes.value, homeDeniedViewIds)
+    }
+
+    private fun removeLocalHomeCard(item: MediaItem) {
+        multipartResumeHome.value = multipartResumeHome.value?.let { snapshot ->
+            snapshot.copy(cards = snapshot.cards.filterNot {
+                it.libraryId == item.libraryId && it.viewItemId == item.viewItemId &&
+                    it.type == item.type && it.isSpoiler == item.isSpoiler
+            })
+        }
+    }
+
+    /** Hydration is detached from server shelves so a slow local card cannot delay Home. */
+    private fun scheduleMultipartResumeHome(active: ShyniClient, homeRevision: Int, grantRevision: Long,
+        libraries: List<Library>, denied: Set<Int>) {
+        multipartResumeHomeJob?.cancel()
+        multipartResumeHome.value = null
+        val account = active.token?.takeIf { it.isNotBlank() } ?: return
+        val scope = PlaybackCompletionSignals.scope(active.server, account) ?: return
+        val choiceRevision = PlaybackCompletionSignals.choiceRevision()
+        val privateGranted = mutableState.value.spoilerUnlocked && active.spoilerUnlocked &&
+            SpoilerAccessRegistry.changes.value == grantRevision
+        fun current(): Boolean = active === client && active.token == account && mutableState.value.loggedIn &&
+            homeRefreshRevision == homeRevision && SpoilerAccessRegistry.changes.value == grantRevision &&
+            PlaybackCompletionSignals.choiceRevision() == choiceRevision
+        fun allowed(entry: MultipartResumeEntry): Boolean {
+            val currentLibraries = mutableState.value.libraries.filter { it.id == entry.libraryId }
+            return entry.libraryId !in denied && entry.libraryId !in homeDeniedViewIds &&
+                currentLibraries.singleOrNull()?.let { it.type == "movie" && it.isSpoiler == entry.isSpoiler } == true &&
+                libraries.singleOrNull { it.id == entry.libraryId }?.let {
+                    it.type == "movie" && it.isSpoiler == entry.isSpoiler
+                } == true && (!entry.isSpoiler || (privateGranted && mutableState.value.spoilerUnlocked && active.spoilerUnlocked))
+        }
+        multipartResumeHomeJob = viewModelScope.launch {
+            val entries = withContext(Dispatchers.IO) { multipartResumeStore.list(active.server, account, privateGranted) }
+            if (!current()) return@launch
+            val candidates = entries.filter(::allowed).take(30)
+            val gate = Semaphore(2)
+            val cards = linkedMapOf<MultipartResumeEntry, MediaItem>()
+            coroutineScope {
+                candidates.forEach { entry -> launch {
+                    gate.withPermit {
+                        if (!current() || !allowed(entry)) return@withPermit
+                        val card = try { withTimeoutOrNull(8_000L) { active.localResumeHomeItem(entry) } }
+                        catch (cancel: CancellationException) { throw cancel }
+                        catch (_: Exception) { null }
+                        if (card == null || !current() || !allowed(entry)) return@withPermit
+                        val unchanged = withContext(Dispatchers.IO) {
+                            multipartResumeStore.load(active.server, account, entry.libraryId, entry.viewItemId,
+                                entry.itemId, entry.isSpoiler, !entry.isSpoiler || (privateGranted && active.spoilerUnlocked)) == entry.resume
+                        }
+                        if (!unchanged || !current() || !allowed(entry)) return@withPermit
+                        cards[entry] = card
+                        multipartResumeHome.value = MultipartResumeHomeSnapshot(scope, grantRevision,
+                            cards.entries.sortedByDescending { it.key.resume.savedAtMs }.map { it.value })
+                    }
+                } }
+            }
+        }
     }
 
     private fun requireHttps(server: String) {
@@ -769,6 +849,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         val privateRecentDenials = mutableSetOf<Int>()
         var publicRecentComplete = false
         var privateRecentComplete = !active.spoilerUnlocked
+        var localResumeScheduleKey: String? = null
         fun canPublishHome(): Boolean {
             // Opening a library must not discard an independent unlock-time Home fetch.
             if (active !== client || active.token != homeAccountToken ||
@@ -812,12 +893,15 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 privateGrantUnchanged = accessRevision == spoilerRevision && grantRevision == SpoilerAccessRegistry.changes.value,
                 previousOwnerMatches = previousOwnerMatches, deniedViewIds = homeDeniedViewIds)
             val continueError = homeContinueLoadError(publicLoad, privateContinue ?: HomeContinueLoad.Success(emptyList()))
-            if (selectedContinueIdentity != null && continueItems.none { continueIdentity(it) == selectedContinueIdentity }) {
+            val visibleItems = mergeMultipartResumeHome(continueItems, multipartResumeHome.value,
+                PlaybackCompletionSignals.scope(active.server, active.token), homeLibraries(), unlocked,
+                SpoilerAccessRegistry.changes.value, homeDeniedViewIds)
+            if (selectedContinueIdentity != null && visibleItems.none { continueIdentity(it) == selectedContinueIdentity }) {
                 clearContinueSelection(clearCache = false)
             }
             continueOwner = HomeContinueOwner(active, homeAccountToken)
             mutableState.update { state ->
-                val selected = continueItems.firstOrNull { continueIdentity(it) == selectedContinueIdentity }
+                val selected = visibleItems.firstOrNull { continueIdentity(it) == selectedContinueIdentity }
                 reconcile(state.copy(continueItems = continueItems, spoilerUnlocked = unlocked,
                     continueLoading = false, continueError = continueError,
                     continueDetails = selected?.let { row -> state.continueDetails?.let { continueMetadata(row, it) } },
@@ -825,6 +909,13 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                         listOfNotNull(publicRecent?.second, continueError).distinct().joinToString("\n").ifBlank { null } else state.error))
             }
             saveHomeSnapshot()
+            val authorizedLibraries = homeLibraries()
+            val scheduleKey = "$grantRevision:" + authorizedLibraries.sortedWith(compareBy<Library> { it.id }.thenBy { it.isSpoiler })
+                .joinToString("|") { "${it.id}:${it.type}:${it.isSpoiler}" }
+            if (localResumeScheduleKey != scheduleKey) {
+                localResumeScheduleKey = scheduleKey
+                scheduleMultipartResumeHome(active, homeRevision, grantRevision, authorizedLibraries, homeDeniedViewIds.toSet())
+            }
         }
         fun publishRecent() {
             val publicLoad = publicRecent ?: return
@@ -1197,6 +1288,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     /** Drop every private screen/result before a revoked grant can leave stale content visible. */
     private fun clearSpoilerUi() {
+        multipartResumeHomeJob?.cancel(); multipartResumeHomeJob = null
+        multipartResumeHome.value = multipartResumeHome.value?.let { snapshot ->
+            snapshot.copy(cards = snapshot.cards.filterNot { it.isSpoiler })
+        }
         cancelRecentRetries()
         cancelDetailDiscoveryJobs()
         detailVersionsOwner = null
@@ -1493,7 +1588,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         if (!snapshot.loggedIn || !item.playable) return
         if (item.isSpoiler && !active.spoilerUnlocked) { clearSpoilerUi(); return }
         val key = continueIdentity(item)
-        val source = snapshot.continueItems.firstOrNull { continueIdentity(it) == key } ?: return
+        val source = visibleHomeContinue(snapshot).firstOrNull { continueIdentity(it) == key } ?: return
         if (selectedContinueIdentity == key &&
             (continueDetailsJob?.isActive == true || key in continueDetailsCache)) {
             snapshot.continueDetails?.let { details ->
@@ -1519,7 +1614,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 if (source.isSpoiler && (!now.spoilerUnlocked || !active.spoilerUnlocked)) {
                     clearSpoilerUi(); return@launch
                 }
-                val latest = now.continueItems.firstOrNull { continueIdentity(it) == key }
+                val latest = visibleHomeContinue(now).firstOrNull { continueIdentity(it) == key }
                     ?.takeIf { now.loggedIn } ?: return@launch
                 // Detail routes may fill missing optional view IDs, but cannot change the selected work.
                 if (details.id != source.id || details.libraryId != source.libraryId || details.type != source.type ||
@@ -1757,9 +1852,18 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             (snapshot.busy && !snapshot.homeLoading)) return
         if (item.isSpoiler && !active.spoilerUnlocked) { clearSpoilerUi(); return }
         val watchScope = PlaybackCompletionSignals.scope(active.server, active.token)
+        val watchToken = active.token
         PlaybackCompletionSignals.invalidateForManualChoice(watchScope, item)
+        if (item.type == "movie") removeLocalHomeCard(item)
         cancelDetailDiscoveryJobs()
         launchRequest {
+            val view = item.viewItemId?.takeIf { it > 0 }
+            val oldLocal = if (item.type == "movie" && view != null && watchToken != null &&
+                (!item.isSpoiler || active.spoilerUnlocked)) withContext(Dispatchers.IO) {
+                multipartResumeStore.list(active.server, watchToken, active.spoilerUnlocked).filter {
+                    it.libraryId == item.libraryId && it.viewItemId == view && it.isSpoiler == item.isSpoiler
+                }
+            } else emptyList()
             val changed = try {
                 PlaybackCompletionSignals.withWatchMutation {
                     if (client !== active || watchScope != PlaybackCompletionSignals.scope(active.server, active.token) ||
@@ -1786,6 +1890,12 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                             actorItems = frame.actorItems.map(::uncertain)) }) }
                 }
                 throw error
+            }
+            if (oldLocal.isNotEmpty() && view != null && watchToken != null && client === active && active.token == watchToken) {
+                withContext(Dispatchers.IO) {
+                    oldLocal.forEach { entry -> multipartResumeStore.clearIfOwned(active.server, watchToken,
+                        entry.libraryId, entry.viewItemId, entry.itemId, entry.isSpoiler, entry.resume.ownerSessionId) }
+                }
             }
             val previousAggregates = collectionWatch.keys.toSet()
             changed.forEach(::invalidateCollectionWatch)
@@ -1856,7 +1966,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 val choice = PlaybackResolutionChoice(item, versions.filter { it.partId > 0 }.distinctBy { it.partId }, startOver, navigationQuery)
                 pendingResolutionRequest = PendingResolutionRequest(choice, owner, requestRevision, grant, source)
                 mutableState.update { it.copy(playbackResolution = choice) }
-            } else resolveSelectedPlayback(active, item, plan.partId, startOver, navigationQuery, ::current)
+            } else resolveSelectedPlayback(active, item, plan.partId, startOver, navigationQuery,
+                explicitFile = partId != null || item.navigationPartId != null, current = ::current)
         }
     }
 
@@ -1886,19 +1997,139 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         launchRequest {
             val requestRevision = revision
             fun current() = playbackSelectionCurrent(pending.owner, requestRevision, pending.grant, pending.source, choice.item)
-            if (current()) resolveSelectedPlayback(active, choice.item, partId, choice.startOver, choice.navigationQuery, ::current)
+            if (current()) resolveSelectedPlayback(active, choice.item, partId, choice.startOver, choice.navigationQuery,
+                explicitFile = true, current = ::current)
         }
     }
 
     private suspend fun resolveSelectedPlayback(active: ShyniClient, item: MediaItem, partId: Int?, startOver: Boolean,
-        navigationQuery: String, current: () -> Boolean) {
-        val resolved = active.playback(item, partId, deferSubtitles = true)
+        navigationQuery: String, explicitFile: Boolean, current: () -> Boolean) {
+        val account = active.token ?: throw ApiException("로그인이 필요합니다.", 401)
+        val view = item.viewItemId?.takeIf { it > 0 }
+        val privacyConsistent = mutableState.value.libraries.none { it.id == item.libraryId && it.isSpoiler != item.isSpoiler }
+        val canResumeLocal = privacyConsistent && mayRestoreMultipartResume(item, startOver, explicitFile, active.spoilerUnlocked)
+        val canInspectForRestart = privacyConsistent && startOver && !explicitFile && item.type == "movie" &&
+            (!item.isSpoiler || active.spoilerUnlocked)
+        val canInspectForClear = privacyConsistent && (startOver || explicitFile || item.watched) && item.type == "movie" &&
+            (!item.isSpoiler || active.spoilerUnlocked)
+        val saved = if ((canResumeLocal || canInspectForClear) && view != null) withContext(Dispatchers.IO) {
+            multipartResumeStore.load(active.server, account, item.libraryId, view, item.id,
+                item.isSpoiler, active.spoilerUnlocked)
+        } else null
         currentCoroutineContext().ensureActive()
-        if (!current()) return
+        if (!current() || active.token != account) return
+        var resolved = active.playback(item, partId, deferSubtitles = true)
+        currentCoroutineContext().ensureActive()
+        if (!current() || active.token != account) return
         if (partId != null && resolved.partId != partId) {
             throw ApiException("선택한 해상도의 파일이 변경되었습니다. 목록을 다시 불러오세요.", 403)
         }
-        val playback = resolved.copy(sourceItem = resolved.sourceItem ?: item, navigationQuery = navigationQuery)
+        suspend fun moviePartsOrNull(): VerifiedMovieParts? = try {
+            withTimeoutOrNull(5_000L) { active.movieParts(resolved) }
+        } catch (cancel: CancellationException) {
+            throw cancel
+        } catch (error: ApiException) {
+            if (error.status == 401 || error.status == 403) throw error
+            null
+        } catch (_: java.io.IOException) {
+            null
+        }
+        if (canInspectForRestart && (saved != null || resolved.multipartServerPartId != null)) {
+            val verified = moviePartsOrNull()
+            currentCoroutineContext().ensureActive()
+            if (!current() || active.token != account) return
+            if (verified == null && saved != null) {
+                throw ApiException("분할 영상의 처음 파일을 확인하지 못했습니다. 다시 시도해 주세요.")
+            }
+            val first = verified?.takeIf { it.partIds.size > 1 }?.partIds?.firstOrNull()
+            if (first != null && first != resolved.partId) {
+                val restarted = active.playback(item, first, deferSubtitles = true)
+                currentCoroutineContext().ensureActive()
+                if (!current() || active.token != account) return
+                if (restarted.partId != first || restarted.itemId != resolved.itemId ||
+                    restarted.libraryId != resolved.libraryId || restarted.viewItemId != resolved.viewItemId) {
+                    throw ApiException("처음 재생할 파일이 변경되었습니다. 다시 시도해 주세요.")
+                }
+                resolved = restarted
+            }
+        }
+        // A saved local position may be used only after the authenticated server
+        // confirms that the same movie still contains that exact physical part.
+        // A changed server revision means another client has changed progress;
+        // in that case the server's part and position take precedence.
+        val allowAutomaticPart = item.type == "movie" && !startOver && !explicitFile &&
+            item.navigationPartId == null && resolved.sourceItem?.watched != true
+        val record = saved?.takeIf { canResumeLocal && allowAutomaticPart }
+        if (record != null && resolved.multipartServerRevision == null) {
+            throw ApiException("서버의 이어보기 상태를 확인하지 못했습니다. 다시 시도하거나 처음부터 재생해 주세요.")
+        }
+        val useRecord = record?.takeIf { it.serverRevision == resolved.multipartServerRevision }
+        if (record != null && useRecord == null && view != null) {
+            // The authenticated server state changed on another client. Do not
+            // let the stale local snapshot later resurrect its old position.
+            withContext(Dispatchers.IO) {
+                multipartResumeStore.clearIfOwned(active.server, account, item.libraryId, view, item.id,
+                    item.isSpoiler, record.ownerSessionId)
+            }
+            currentCoroutineContext().ensureActive()
+            if (!current() || active.token != account) return
+        }
+        val serverPart = resolved.multipartServerPartId?.takeIf {
+            allowAutomaticPart && resolved.multipartServerRevision != null && it != resolved.partId
+        }
+        val requestedResumePart = useRecord?.partId ?: serverPart
+        if (requestedResumePart != null) {
+            val verified = moviePartsOrNull()
+            currentCoroutineContext().ensureActive()
+            if (!current() || active.token != account) return
+            if (verified == null && useRecord != null) {
+                throw ApiException("분할 영상의 이어보기 정보를 확인하지 못했습니다. 다시 시도하거나 처음부터 재생해 주세요.")
+            }
+            if (verified != null && useRecord != null &&
+                (verified.partIds.isEmpty() || requestedResumePart !in verified.partIds) && view != null) {
+                // The verified catalogue no longer contains the saved part.
+                withContext(Dispatchers.IO) {
+                    multipartResumeStore.clearIfOwned(active.server, account, item.libraryId, view, item.id,
+                        item.isSpoiler, useRecord.ownerSessionId)
+                }
+                currentCoroutineContext().ensureActive()
+                if (!current() || active.token != account) return
+            }
+            if (verified != null && verified.partIds.isNotEmpty() && requestedResumePart in verified.partIds) {
+                if (requestedResumePart != resolved.partId) {
+                    val oldRevision = resolved.multipartServerRevision
+                    val resumed = active.playback(item, requestedResumePart, deferSubtitles = true)
+                    currentCoroutineContext().ensureActive()
+                    if (!current() || active.token != account) return
+                    if (resumed.partId != requestedResumePart || resumed.libraryId != resolved.libraryId ||
+                        resumed.viewItemId != resolved.viewItemId || resumed.itemId != resolved.itemId ||
+                        resumed.multipartServerRevision == null || resumed.multipartServerRevision != oldRevision) {
+                        throw ApiException("서버의 재생 파일 또는 이어보기 기록이 변경되었습니다. 다시 시도해 주세요.")
+                    }
+                    resolved = resumed
+                }
+                if (useRecord != null) {
+                    val position = verifiedMultipartResumePosition(useRecord, verified, resolved.partId,
+                        resolved.durationMs, resolved.multipartServerRevision)
+                        ?: throw ApiException("저장된 이어보기 위치를 확인하지 못했습니다. 처음부터 재생해 주세요.")
+                    resolved = resolved.copy(resumeMs = position,
+                        sourceItem = resolved.sourceItem?.copy(resumeMs = position))
+                }
+            }
+        }
+        // Restarting or explicitly selecting a file intentionally discards the old
+        // local position only after the requested file was successfully authorized.
+        if ((startOver || explicitFile || resolved.sourceItem?.watched == true) && view != null && saved != null) {
+            withContext(Dispatchers.IO) {
+                multipartResumeStore.clearIfOwned(active.server, account, item.libraryId, view, item.id,
+                    item.isSpoiler, saved.ownerSessionId)
+            }
+            currentCoroutineContext().ensureActive()
+            if (!current() || active.token != account) return
+            removeLocalHomeCard(item)
+        }
+        val playback = resolved.copy(sourceItem = resolved.sourceItem ?: item, navigationQuery = navigationQuery,
+            multipartAutoResume = item.type == "movie" && !startOver && !explicitFile && item.navigationPartId == null)
         playbackOwner = HomeContinueOwner(active, active.token)
         playbackGrantRevision = SpoilerAccessRegistry.changes.value
         mutableState.update { it.copy(playback = if (startOver) playback.copy(resumeMs = 0) else playback) }
@@ -2172,7 +2403,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         clearSpoilerUi()
         clearContinueSelection()
         val active = client
-        active?.let { sessionStore.clear(it.server) }
+        active?.let {
+            it.token?.let { token -> multipartResumeStore.clearAccount(it.server, token) }
+            sessionStore.clear(it.server)
+        }
         client = null
         val snapshot = mutableState.value
         mutableState.value = initialState.copy(server = snapshot.server)

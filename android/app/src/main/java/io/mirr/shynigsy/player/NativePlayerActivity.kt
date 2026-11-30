@@ -59,6 +59,9 @@ import io.mirr.shynigsy.data.PlaybackSpec
 import io.mirr.shynigsy.data.PlaybackCodecInfo
 import io.mirr.shynigsy.data.PlaybackNeighbors
 import io.mirr.shynigsy.data.PlaybackMarker
+import io.mirr.shynigsy.data.VerifiedMovieParts
+import io.mirr.shynigsy.data.MultipartResumeStore
+import io.mirr.shynigsy.data.movieProgressLocalOnly
 import io.mirr.shynigsy.data.SpoilerAccessRegistry
 import io.mirr.shynigsy.data.ApiException
 import io.mirr.shynigsy.data.SessionStore
@@ -248,6 +251,20 @@ class NativePlayerActivity : AppCompatActivity() {
     private var neighborsJob: Job? = null
     private var navigationLoading = false
     private var playbackMetadataJob: Job? = null
+    private var moviePartsJob: Job? = null
+    private var moviePartsKey: String? = null
+    private var moviePartsResolved = false
+    private var movieParts: VerifiedMovieParts? = null
+    private var waitingForMoviePartsAtEnd = false
+    private var movieRevisionJob: Job? = null
+    private var movieRevisionKey: String? = null
+    private var waitingForMovieRevisionAtEnd = false
+    private var movieRevisionFirstPassComplete = false
+    private var movieServerConflict = false
+    private var movieAutomaticResumeConfirmed = false
+    // An empty value means the latest successful server write returned no verifiable revision.
+    private val movieServerRevisions = ConcurrentHashMap<String, String>()
+    private val multipartResumeStore by lazy { MultipartResumeStore(this) }
     private val playbackMetadataGate = PlaybackMetadataGate()
     private var pendingAudioPreference: PlaybackTrackPreference? = null
     private var pendingTextPreference: PlaybackTrackPreference? = null
@@ -354,6 +371,9 @@ class NativePlayerActivity : AppCompatActivity() {
     private data class ProgressUpdate(val spec: PlaybackSpec, val position: Long, val duration: Long,
         val state: String, val watched: Long, val acknowledgement: CompletableDeferred<Boolean>? = null,
         val thresholdAttempt: Boolean = false, val completionEligible: Boolean = false,
+        val localOnly: Boolean = false,
+        val writeLocalFirst: Boolean = false,
+        val clearLocalOnServerSuccess: Boolean = false,
         val authenticationEpoch: Long = 0, val accountScope: String? = null,
         val privateGrantRevision: Long? = null, val choiceRevision: Long = 0,
         val localCompletionSequence: Long? = null)
@@ -512,16 +532,67 @@ class NativePlayerActivity : AppCompatActivity() {
                                 update.state in setOf("paused", "stopped", "completed")) PlaybackCompletionSignals.notifyChanged()
                         }) {
                             var committed = true
+                            if (update.writeLocalFirst) {
+                                val source = update.spec.sourceItem
+                                val viewId = update.spec.viewItemId
+                                val token = client.token
+                                val savedLocally = if (source != null && viewId != null && token != null) {
+                                    ensureProgressAuthentication(update)
+                                    val localPosition = update.position.coerceAtLeast(0).let { value ->
+                                        if (update.duration > 0) value.coerceAtMost(update.duration - 1) else value
+                                    }
+                                    val writtenRevision = update.spec.sessionId?.let(movieServerRevisions::get)
+                                    val localRevision = if (writtenRevision != null) writtenRevision.takeIf { it.isNotBlank() }
+                                        else update.spec.multipartServerRevision
+                                    val saved = multipartResumeStore.save(client.server, token, update.spec.libraryId, viewId,
+                                        update.spec.itemId, source.isSpoiler, !source.isSpoiler || client.spoilerUnlocked,
+                                        update.spec.partId, localPosition, update.duration.coerceAtLeast(0),
+                                        localRevision, update.spec.sessionId)
+                                    if (saved && (!playbackAuthentication.isCurrent(update.authenticationEpoch) ||
+                                            !isProgressChoiceCurrent(update) || (source.isSpoiler && !client.spoilerUnlocked))) {
+                                        multipartResumeStore.clearIfOwned(client.server, token, update.spec.libraryId, viewId,
+                                            update.spec.itemId, source.isSpoiler, update.spec.sessionId)
+                                        false
+                                    } else saved
+                                } else false
+                                if (update.localOnly) {
+                                    if (!savedLocally) positionFailed = true
+                                    return@deliverPlaybackProgress savedLocally && playbackAuthentication.isCurrent(update.authenticationEpoch)
+                                }
+                            }
                             try {
-                                retryPlaybackProgress {
+                                val serverRevision = retryPlaybackProgress {
                                     PlaybackCompletionSignals.withWatchMutation {
                                         ensureProgressAuthentication(update)
-                                        client.saveProgress(update.spec, update.position, update.duration, update.state, update.watched,
+                                        val revision = client.saveProgress(update.spec, update.position, update.duration, update.state, update.watched,
                                             completionEligible = update.completionEligible)
+                                        if (update.spec.sourceItem?.type == "movie" && playbackAuthentication.isCurrent(update.authenticationEpoch))
+                                            update.spec.sessionId?.let { movieServerRevisions[it] = revision.orEmpty() }
+                                        revision
+                                    }
+                                }
+                                if (update.spec.sourceItem?.type == "movie" && playbackAuthentication.isCurrent(update.authenticationEpoch)) {
+                                    withContext(Dispatchers.Main.immediate) {
+                                        if (::spec.isInitialized && samePlaybackPresenceSource(update.spec, spec) &&
+                                            playbackAuthentication.isCurrent(update.authenticationEpoch) &&
+                                            update.spec.sessionId?.let(movieServerRevisions::get) == serverRevision.orEmpty()) {
+                                            spec = spec.copy(multipartServerRevision = serverRevision,
+                                                multipartServerPartId = if (serverRevision != null) update.spec.partId else null)
+                                            movieAutomaticResumeConfirmed = true
+                                            if (serverRevision == null) beginMovieRevisionLookup(spec, client.token)
+                                        }
                                     }
                                 }
                                 if (update.state == "completed" && playbackAuthentication.isCurrent(update.authenticationEpoch))
                                     PlaybackCompletionSignals.notifyChanged()
+                                if (update.clearLocalOnServerSuccess) {
+                                    val source = update.spec.sourceItem
+                                    val viewId = update.spec.viewItemId
+                                    val token = client.token
+                                    if (source != null && viewId != null && token != null && playbackAuthentication.isCurrent(update.authenticationEpoch))
+                                        multipartResumeStore.clearIfOwned(client.server, token, update.spec.libraryId, viewId,
+                                            update.spec.itemId, source.isSpoiler, update.spec.sessionId)
+                                }
                             } catch (cancel: kotlinx.coroutines.CancellationException) {
                                 throw cancel
                             } catch (error: Exception) {
@@ -1163,6 +1234,8 @@ class NativePlayerActivity : AppCompatActivity() {
         resumeWhenVisible = autoStart
         val current = spec
         val account = client.token
+        beginMoviePartsLookup(current, account)
+        beginMovieRevisionLookup(current, account)
         val generation = engineGeneration
         val key = "${current.sessionId}:${current.partId}"
         // Keep the current choice across transport retries/conversion. An explicit
@@ -1313,6 +1386,118 @@ class NativePlayerActivity : AppCompatActivity() {
         // with cancellation. Late results are fenced by generation and identity.
         handler.postDelayed(engineSelectionTimeout, 750)
         engineSelectionJob?.start()
+    }
+
+    /** A background lookup must never delay starting playback or cross an account change. */
+    private fun beginMoviePartsLookup(source: PlaybackSpec, account: String?) {
+        val key = "${source.sessionId}:${source.libraryId}:${source.viewItemId}:${source.itemId}:${source.partId}"
+        if (moviePartsKey == key && moviePartsJob?.isActive == true) return
+        if (moviePartsKey == key && moviePartsResolved) return
+        moviePartsJob?.cancel()
+        moviePartsKey = key
+        moviePartsResolved = false
+        movieParts = null
+        movieServerConflict = false
+        waitingForMoviePartsAtEnd = false
+        if (source.sourceItem?.type != "movie") {
+            moviePartsResolved = true
+            return
+        }
+        moviePartsJob = scope.launch {
+            var notified = false
+            while (moviePartsKey == key && client.token == account && !exiting && !isDestroyed) {
+                var resolved: VerifiedMovieParts? = null
+                for (retryDelay in listOf(0L, 1_000L, 3_000L)) {
+                    if (retryDelay > 0) delay(retryDelay)
+                    resolved = try { withTimeout(5_000) { client.movieParts(source) } }
+                        catch (cancelled: kotlinx.coroutines.CancellationException) {
+                            if (cancelled is TimeoutCancellationException) null else throw cancelled
+                        } catch (_: Exception) { null }
+                    if (resolved != null) break
+                }
+                if (moviePartsKey != key || client.token != account || exiting || isDestroyed) return@launch
+                movieParts = resolved
+                moviePartsResolved = true
+                if (waitingForMoviePartsAtEnd) {
+                    waitingForMoviePartsAtEnd = false
+                    finishCompletedPlayback()
+                } else if (resolved != null && prepared && player != null && !refreshing) {
+                    // Flush a normal single-file position after a temporary lookup failure.
+                    enqueueProgress(if (player?.isPlaying == true) "playing" else "paused")
+                }
+                if (resolved != null || exiting || isDestroyed) return@launch
+                if (!notified) {
+                    notified = true
+                    toast("영상 파일 정보를 확인하지 못해 시청 기록을 서버에 저장하지 못할 수 있습니다.")
+                }
+                delay(30_000)
+            }
+        }
+    }
+
+    /** Initial progress is optional for fast playback; retry before relying on local resume. */
+    private fun beginMovieRevisionLookup(source: PlaybackSpec, account: String?) {
+        val key = "${source.sessionId}:${source.libraryId}:${source.viewItemId}:${source.itemId}:${source.partId}"
+        if (movieRevisionKey == key && movieRevisionJob?.isActive == true) return
+        if (movieRevisionKey != key)
+            movieAutomaticResumeConfirmed = !source.multipartAutoResume || source.multipartServerRevision != null
+        movieRevisionJob?.cancel()
+        movieRevisionKey = key
+        movieRevisionFirstPassComplete = false
+        waitingForMovieRevisionAtEnd = false
+        if (source.sourceItem?.type != "movie" || source.multipartServerRevision != null) {
+            movieRevisionFirstPassComplete = true
+            return
+        }
+        movieRevisionJob = scope.launch {
+            while (movieRevisionKey == key && client.token == account && !exiting && !isDestroyed) {
+                var result: io.mirr.shynigsy.data.VerifiedMovieProgress? = null
+                for (retryDelay in listOf(0L, 1_000L, 3_000L)) {
+                    if (retryDelay > 0) delay(retryDelay)
+                    result = try {
+                        withTimeout(5_000) {
+                            PlaybackCompletionSignals.withWatchMutation {
+                                client.movieProgress(source)?.also { observed ->
+                                    source.sessionId?.let { movieServerRevisions[it] = observed.revision }
+                                }
+                            }
+                        }
+                    } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                        if (cancelled is TimeoutCancellationException) null else throw cancelled
+                    } catch (_: Exception) { null }
+                    if (result != null) break
+                }
+                if (movieRevisionKey != key || client.token != account || exiting || isDestroyed) return@launch
+                movieRevisionFirstPassComplete = true
+                val observed = result
+                if (observed != null && samePlaybackPresenceSource(source, spec) &&
+                    source.sessionId?.let(movieServerRevisions::get) == observed.revision) {
+                    if (source.multipartAutoResume && !movieAutomaticResumeConfirmed &&
+                        ((observed.partId != null && observed.partId != source.partId) ||
+                            (observed.watched == true && source.sourceItem?.watched != true))) {
+                        // The initial progress request timed out and defaulted to a
+                        // different file. Do not overwrite another device's resume.
+                        movieServerConflict = true; waitingForMoviePartsAtEnd = false; waitingForMovieRevisionAtEnd = false
+                        resumeWhenVisible = false; player?.pause(); dismissContinuousLoading()
+                        showError("서버의 이어보기 파일이 변경되었습니다.\n목록으로 돌아간 뒤 다시 재생해 주세요.")
+                        errorPanel.getChildAt(1).apply { visibility = View.GONE; isEnabled = false }
+                        if (television) errorPanel.getChildAt(2).requestFocus()
+                        return@launch
+                    }
+                    movieAutomaticResumeConfirmed = true
+                    spec = spec.copy(multipartServerRevision = observed.revision, multipartServerPartId = observed.partId,
+                        sourceItem = spec.sourceItem?.copy(watched = observed.watched ?: spec.sourceItem?.watched ?: false))
+                    if (prepared && player != null && !refreshing)
+                        enqueueProgress(if (player?.isPlaying == true) "playing" else "paused")
+                }
+                if (waitingForMovieRevisionAtEnd) {
+                    waitingForMovieRevisionAtEnd = false
+                    finishCompletedPlayback()
+                }
+                if (observed != null || exiting || isDestroyed) return@launch
+                delay(30_000)
+            }
+        }
     }
 
     private fun startPreparedPlayer(candidate: PlaybackCodecInfo?, useExo: Boolean,
@@ -1694,6 +1879,7 @@ class NativePlayerActivity : AppCompatActivity() {
     private fun finishReplacementAfterFirstFrame(created: Player) {
         if (player !== created || !canFinishPlaybackHandoff(conversionRestore != null,
                 playbackFirstFrameReported, mpvProbePending)) return
+        val priorPart = continuousPrevious?.spec
         val wasContinuousHandoff = continuousPrevious != null
         conversionRestore = null
         continuousPrevious = null
@@ -1707,6 +1893,9 @@ class NativePlayerActivity : AppCompatActivity() {
         if (wasContinuousHandoff && visible && !exiting && !isDestroyed) {
             handler.removeCallbacks(ticker)
             handler.post(ticker)
+            if (priorPart?.sourceItem?.type == "movie" && priorPart.itemId == spec.itemId &&
+                priorPart.libraryId == spec.libraryId && priorPart.viewItemId == spec.viewItemId &&
+                priorPart.partId != spec.partId) enqueueProgress(if (created.isPlaying) "playing" else "paused")
         }
         updatePlaybackButtons()
     }
@@ -4179,15 +4368,29 @@ class NativePlayerActivity : AppCompatActivity() {
     }
 
     private fun submitProgress(update: ProgressUpdate): Boolean {
+        if (movieServerConflict && ::spec.isInitialized && samePlaybackPresenceSource(update.spec, spec)) {
+            update.acknowledgement?.complete(false)
+            return false
+        }
         val epoch = playbackAuthentication.captureProgress() ?: run {
             update.acknowledgement?.complete(false)
             return false
         }
         val key = watchedKey(update.spec)
-        val reached = completionGates[key]?.eligible == true || key in watchedReached
+        val isCurrentMovie = update.spec.sourceItem?.type == "movie" && ::spec.isInitialized &&
+            samePlaybackPresenceSource(update.spec, spec)
+        val confirmedParts = movieParts.takeIf { isCurrentMovie && moviePartsResolved }
+        // Until a movie's part list is verified, do not let an older server decide
+        // that an intermediate file's position means the whole movie is watched.
+        val localOnly = movieProgressLocalOnly(update.spec.sourceItem?.type == "movie", confirmedParts, update.spec.partId,
+            update.spec.multipartAutoResume, isCurrentMovie && movieAutomaticResumeConfirmed)
+        val reached = !localOnly && (completionGates[key]?.eligible == true || key in watchedReached)
         if (reached) watchedReached.add(key)
         val firstThreshold = reached && key !in watchedConfirmed && watchedQueued.add(key)
-        val snapshot = update.copy(thresholdAttempt = firstThreshold, completionEligible = reached,
+        val snapshot = update.copy(thresholdAttempt = firstThreshold, completionEligible = reached, localOnly = localOnly,
+            writeLocalFirst = localOnly || (isCurrentMovie && confirmedParts != null && confirmedParts.partIds.size > 1),
+            clearLocalOnServerSuccess = isCurrentMovie && confirmedParts != null &&
+                confirmedParts.nextAfter(update.spec.partId) == null,
             authenticationEpoch = epoch, accountScope = PlaybackCompletionSignals.scope(client.server, client.token),
             privateGrantRevision = if (update.spec.sourceItem?.isSpoiler == true) SpoilerAccessRegistry.changes.value else null,
             // Activity teardown can enqueue the same EOF after a manual menu choice.
@@ -4216,7 +4419,7 @@ class NativePlayerActivity : AppCompatActivity() {
         } else enqueue(null)
         if (!accepted && firstThreshold) watchedQueued.remove(key)
         // Presence is optional and must never block progress recording or playback.
-        if (accepted && ::spec.isInitialized && samePlaybackPresenceSource(update.spec, spec) &&
+        if (accepted && !localOnly && ::spec.isInitialized && samePlaybackPresenceSource(update.spec, spec) &&
             (!exiting || update.state in setOf("stopped", "completed"))) {
             presenceLifecycle.update(update.spec, update.position, update.duration, update.state)
         }
@@ -4240,12 +4443,36 @@ class NativePlayerActivity : AppCompatActivity() {
     }
 
     private fun finishCompletedPlayback() {
-        if (exiting || endingAfterCompletion || isDestroyed) return
+        if (exiting || endingAfterCompletion || isDestroyed || movieServerConflict) return
         if (player?.let { maybeRepeatStudy(it) } == true) {
             handler.removeCallbacks(ticker); handler.postDelayed(ticker, 50)
             return
         }
         if (continuousPlaybackGate.isActive()) return
+        if (spec.sourceItem?.type == "movie") {
+            if (!moviePartsResolved) {
+                waitingForMoviePartsAtEnd = true
+                showContinuousLoading()
+                return
+            }
+            val parts = movieParts
+            if (parts == null) {
+                // Unknown server metadata must not mark a possible first disc as watched.
+                toast("분할 영상 정보를 확인하지 못해 시청 완료를 저장하지 않았습니다.")
+                finishCompletedPlaybackNow()
+                return
+            }
+            val nextPartId = parts.nextAfter(spec.partId)
+            if (nextPartId != null && visible && activityStarted && player != null && !closeLockedSpoilerPlayback()) {
+                if (spec.multipartServerRevision == null && !movieRevisionFirstPassComplete) {
+                    waitingForMovieRevisionAtEnd = true
+                    showContinuousLoading()
+                    return
+                }
+                if (continuousPlaybackGate.begin()) startNextMoviePart(nextPartId)
+                return
+            }
+        }
         val shouldContinue = getSharedPreferences("gsy_settings", MODE_PRIVATE).getBoolean("continuous_playback", false) &&
             spec.sourceItem?.type == "episode" && visible && activityStarted && player != null && !closeLockedSpoilerPlayback()
         if (shouldContinue && continuousPlaybackGate.begin()) {
@@ -4253,6 +4480,97 @@ class NativePlayerActivity : AppCompatActivity() {
             return
         }
         finishCompletedPlaybackNow()
+    }
+
+    /** A later file of the same verified movie is not a watched-complete event. */
+    private fun startNextMoviePart(nextPartId: Int) {
+        val active = player
+        val epoch = playbackAuthentication.captureProgress()
+        val source = spec.sourceItem?.takeIf { it.type == "movie" && it.id == spec.itemId &&
+            it.libraryId == spec.libraryId && it.viewItemId == spec.viewItemId }
+        if (active == null || epoch == null || source == null || movieParts?.nextAfter(spec.partId) != nextPartId) {
+            continuousPlaybackGate.reset()
+            return
+        }
+        capturePosition(); settleWatchTime(false)
+        completed = true
+        if (lastDuration > 0) lastPosition = lastDuration
+        val previous = ConversionRestore(specWithCurrentSourceAudioCodec(), lastPosition, false,
+            spec.subtitles.firstOrNull { it.id == (embeddedServerSubtitleId ?: externalSubtitleId) },
+            selectedTrackPreference(C.TRACK_TYPE_AUDIO),
+            if (subtitlesEnabled && externalSubtitleId == null && embeddedServerSubtitleId == null && localSubtitleActiveId == null)
+                selectedTrackPreference(C.TRACK_TYPE_TEXT) else null,
+            if (spec.isServerConversion) spec.selectedAudioStreamIndex else active.selectedAudioStreamIndex() ?: spec.selectedAudioStreamIndex,
+            lastDuration, subtitlesEnabled, subtitleManuallySelected, localSubtitleActiveId)
+        continuousPrevious = previous
+        // Preserve the first disc locally. The server treats even a paused 90% progress
+        // report as watched and cannot represent multipart completion safely.
+        val savedPart = CompletableDeferred<Boolean>()
+        if (!submitProgress(ProgressUpdate(previous.spec, lastPosition, lastDuration, "paused", watchedMs, savedPart))) {
+            continuousPrevious = null; continuousPlaybackGate.reset()
+            toast("재생 위치를 저장하지 못해 다음 파일을 재생하지 않았습니다.")
+            finishCompletedPlaybackNow(alreadyQueued = true)
+            return
+        }
+        val account = client.token
+        handler.removeCallbacks(ticker); cancelPlaybackMetadata(); neighborsJob?.cancel()
+        refreshing = true; navigationLoading = true; conversionResumeWhenVisible = true
+        active.pause(); playerView.hideController(); hideLockControl(); hideSegmentActions(); updatePlaybackButtons()
+        showContinuousLoading()
+        neighborsJob = scope.launch {
+            var replaced = false
+            try {
+                if (!withTimeout(8_000) { savedPart.await() }) {
+                    toast("재생 위치를 저장하지 못해 다음 파일을 재생하지 않았습니다.")
+                    return@launch
+                }
+                val target = source.copy(navigationPartId = nextPartId, playbackPartId = nextPartId, markers = emptyList())
+                val next = withTimeout(20_000) {
+                    var preparedNext = client.playback(target, partId = nextPartId, deferSubtitles = true)
+                    if (preparedNext.partId != nextPartId) throw ApiException("다음 파일의 재생 정보가 일치하지 않습니다.")
+                    val writtenRevision = previous.spec.sessionId?.let(movieServerRevisions::get)
+                    val expectedRevision = if (writtenRevision != null) writtenRevision.takeIf { it.isNotBlank() }
+                        else previous.spec.multipartServerRevision
+                    if (expectedRevision == null || preparedNext.multipartServerRevision != expectedRevision ||
+                        (preparedNext.sourceItem?.watched == true && previous.spec.sourceItem?.watched != true)) {
+                        throw ApiException("서버의 시청 기록이 변경되어 다음 파일을 확인할 수 없습니다.")
+                    }
+                    preparedNext = preparedNext.copy(resumeMs = 0, navigationQuery = previous.spec.navigationQuery,
+                        multipartAutoResume = true)
+                    previous.spec.conversionHeight?.let { height -> preparedNext = client.convertPlayback(preparedNext, height, 0) }
+                    preparedNext
+                }
+                if (exiting || isDestroyed || !visible || !activityStarted || player !== active || client.token != account ||
+                    !playbackAuthentication.isCurrent(epoch) || !samePlaybackPresenceSource(previous.spec, spec) ||
+                    closeLockedSpoilerPlayback()) return@launch
+                // The first part's threshold must not carry over to the second part.
+                val completionKey = watchedKey(previous.spec)
+                completionGates.remove(completionKey)
+                watchedReached.remove(completionKey)
+                watchedConfirmed.remove(completionKey)
+                watchedQueued.remove(completionKey)
+                conversionRestore = previous; conversionLoading = true; refreshing = false
+                replaced = true
+                applyConversionPlayback(next, previous.copy(position = 0, playing = true))
+                handler.postDelayed(conversionTimeout, 45_000)
+            } catch (_: TimeoutCancellationException) {
+                if (!exiting && !isDestroyed) toast("서버 응답 시간이 초과되어 다음 파일을 재생하지 못했습니다.")
+            } catch (_: kotlinx.coroutines.CancellationException) {
+                // Account, private grant and player lifecycle changes cancel the handoff.
+            } catch (_: Exception) {
+                if (!exiting && !isDestroyed) {
+                    if (replaced) restoreConversion("다음 파일을 불러오지 못했습니다.")
+                    else toast("다음 파일을 불러오지 못했습니다.")
+                }
+            } finally {
+                navigationLoading = false
+                if (!replaced && !exiting && !isDestroyed && player === active && continuousPrevious === previous) {
+                    continuousPrevious = null; refreshing = false; conversionResumeWhenVisible = null
+                    finishCompletedPlaybackNow(alreadyQueued = true)
+                }
+                if (!isDestroyed) updatePlaybackButtons()
+            }
+        }
     }
 
     private fun finishCompletedPlaybackNow(alreadyQueued: Boolean = false) {
@@ -4381,7 +4699,7 @@ class NativePlayerActivity : AppCompatActivity() {
             importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
         }
         val label = TextView(this).apply {
-            text = "다음 회차를 불러오는 중"
+            text = if (spec.sourceItem?.type == "movie") "다음 파일을 확인하는 중" else "다음 회차를 불러오는 중"
             setTextColor(Color.WHITE)
             textSize = 14f
             setPadding(dp(12), 0, dp(8), 0)
@@ -4389,8 +4707,15 @@ class NativePlayerActivity : AppCompatActivity() {
         val cancel = Button(this).apply {
             tag = "continuous_loading_cancel"
             text = "취소"
-            contentDescription = "연속재생 취소하고 회차 목록으로 돌아가기"
-            setOnClickListener { if (continuousPrevious != null && !exiting) leavePlayer() }
+            contentDescription = if (spec.sourceItem?.type == "movie") "확인을 취소하고 목록으로 돌아가기"
+                else "연속재생 취소하고 회차 목록으로 돌아가기"
+            setOnClickListener {
+                if (!exiting && (waitingForMoviePartsAtEnd || waitingForMovieRevisionAtEnd)) {
+                    waitingForMoviePartsAtEnd = false; waitingForMovieRevisionAtEnd = false
+                    moviePartsJob?.cancel(); movieRevisionJob?.cancel(); moviePartsResolved = true; movieParts = null
+                    finishCompletedPlaybackNow()
+                } else if (continuousPrevious != null && !exiting) leavePlayer()
+            }
             if (television) {
                 applyControlHighlight(this)
                 isFocusable = true

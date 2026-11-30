@@ -80,6 +80,7 @@ data class MediaItem(
     val originalLanguage: String? = null,
     val releaseDate: String? = null,
     val resolutionLabel: String? = null,
+    val localResumeOnly: Boolean = false,
 ) {
     val playable: Boolean get() = type == "movie" || type == "episode"
 
@@ -101,6 +102,7 @@ data class MediaItem(
         put("addedAtMs", addedAtMs)
         put("productionCountries", JSONArray(productionCountries)); put("originalLanguage", originalLanguage)
         put("releaseDate", releaseDate); put("resolutionLabel", resolutionLabel)
+        put("localResumeOnly", localResumeOnly)
     }
 
     companion object {
@@ -126,6 +128,7 @@ data class MediaItem(
             mediaProductionCountries(value),
             mediaOriginalLanguage(value),
             value.stringOrNull("releaseDate"), value.stringOrNull("resolutionLabel"),
+            value.optBoolean("localResumeOnly"),
         )
     }
 }
@@ -223,6 +226,11 @@ data class PlaybackSpec(
     /** Format observations for the exact part selected by playback/decision. */
     val sourceContainer: String? = null,
     val sourceVideoCodec: String? = null,
+    /** Authenticated server progress snapshot; null means the server state is unknown. */
+    val multipartServerRevision: String? = null,
+    val multipartServerPartId: Int? = null,
+    /** True only when the user did not explicitly choose a file or restart. */
+    val multipartAutoResume: Boolean = false,
 ) {
     /** Show the work name in playback controls while keeping the episode's own metadata intact. */
     val controllerTitle: String
@@ -258,6 +266,9 @@ data class PlaybackSpec(
         put("selectedAudioCodec", selectedAudioCodec); put("aacConversionContext", aacConversionContext)
         put("subtitlesPending", subtitlesPending)
         put("sourceContainer", sourceContainer); put("sourceVideoCodec", sourceVideoCodec)
+        put("multipartServerRevision", multipartServerRevision)
+        put("multipartServerPartId", multipartServerPartId)
+        put("multipartAutoResume", multipartAutoResume)
     }.toString()
 
     companion object {
@@ -298,6 +309,9 @@ data class PlaybackSpec(
                 subtitlesPending = json.opt("subtitlesPending") == true,
                 sourceContainer = json.stringOrNull("sourceContainer"),
                 sourceVideoCodec = json.stringOrNull("sourceVideoCodec"),
+                multipartServerRevision = json.stringOrNull("multipartServerRevision"),
+                multipartServerPartId = json.intOrNull("multipartServerPartId"),
+                multipartAutoResume = json.optBoolean("multipartAutoResume"),
             )
         }
     }

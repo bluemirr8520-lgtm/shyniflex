@@ -113,6 +113,26 @@ class PlaybackPreparationTest {
         assertEquals(4, server.requestCount)
     }
 
+    @Test fun progressFromAnotherPartIsNeverAppliedToTheSelectedFile() = runBlocking {
+        authorizedBeforeProgress()
+        respondMetadata("/playback/progress", """{"items":[{"metadata_item_id":24,"part_id":91,
+            "position_ms":7000,"completed":false,"last_played_at":"2026-11-30T00:00:00Z"}]}""")
+        val result = client.playback(item)
+        assertEquals(90, result.partId)
+        assertEquals(0L, result.resumeMs)
+        assertEquals(91, result.multipartServerPartId)
+        assertNotNull(result.multipartServerRevision)
+    }
+
+    @Test fun progressForTheSelectedPartStillRestoresItsPosition() = runBlocking {
+        authorizedBeforeProgress()
+        respondMetadata("/playback/progress", """{"items":[{"metadata_item_id":24,"part_id":90,
+            "position_ms":7000,"completed":false,"last_played_at":"2026-11-30T00:00:00Z"}]}""")
+        val result = client.playback(item)
+        assertEquals(7000L, result.resumeMs)
+        assertEquals(90, result.multipartServerPartId)
+    }
+
     @Test fun decisionIdentityFailureCannotBypassPolicyOrObtainATicket() = runBlocking {
         respondError(404)
         val caught = runCatching { client.playback(item) }.exceptionOrNull()

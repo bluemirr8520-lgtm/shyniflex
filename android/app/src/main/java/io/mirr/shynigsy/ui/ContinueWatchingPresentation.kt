@@ -14,6 +14,7 @@ internal fun continuePlaybackProgress(durationMs: Long, positionMs: Long): Conti
 
 /** The server may already include S/E in its subtitle; do not repeat those prefixes. */
 internal fun continueEpisodeCaption(item: MediaItem): String {
+    if (item.localResumeOnly) return "이 기기에서 이어보기"
     if (item.type != "episode") return continuePlaybackProgress(item.durationMs, item.resumeMs)
         ?.let { "${it.remainingMinutes}분 남음" } ?: "재생"
     val number = listOfNotNull(item.seasonNumber?.let { "S$it" }, item.episodeNumber?.let { "E$it" }).joinToString(" ")

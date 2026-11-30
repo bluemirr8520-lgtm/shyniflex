@@ -551,8 +551,8 @@ internal fun TvMediaCard(item: MediaItem, model: AppViewModel, modifier: Modifie
             fontFamily = if (cinematic && style == CinemaStyle.LOUNGE) FontFamily.Serif else FontFamily.SansSerif,
             fontWeight = if (cinematic && style == CinemaStyle.OTT) FontWeight.Bold else FontWeight.Medium,
             minLines = 1, maxLines = 1, overflow = TextOverflow.Ellipsis)
-        if (item.type == "episode" || (cinematic && item.resumeMs > 0)) Text(
-            if (cinematic) continueEpisodeCaption(item) else episodeLabel(item), style = MaterialTheme.typography.labelSmall,
+        if (item.localResumeOnly || item.type == "episode" || (cinematic && item.resumeMs > 0)) Text(
+            if (cinematic || item.localResumeOnly) continueEpisodeCaption(item) else episodeLabel(item), style = MaterialTheme.typography.labelSmall,
             maxLines = 1, overflow = TextOverflow.Ellipsis, color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
 }
