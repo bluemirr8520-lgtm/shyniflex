@@ -2,6 +2,7 @@ package io.mirr.shynigsy.data
 
 import io.mirr.shynigsy.player.verifiedCreditsNextEpisode
 import io.mirr.shynigsy.player.continuousPlaybackTarget
+import io.mirr.shynigsy.player.PlaybackCompletionGate
 import kotlinx.coroutines.runBlocking
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.mockwebserver.MockResponse
@@ -443,5 +444,188 @@ class PlexClientTest {
         container("Metadata", row)
         assertTrue(runCatching { client.playback(MediaItem(80, 9, "Finale", "episode")) }
             .exceptionOrNull()?.message.orEmpty().contains("구성이 서로 달라"))
+    }
+
+    private fun separateCd(id: Int, index: Int, folder: String = "/movies/Example", stem: String = "Example",
+        codec: String = "aac", duration: Long = 300_000): JSONObject {
+        val streams = JSONArray().put(JSONObject().put("streamType", 1).put("codec", "h264"))
+            .put(JSONObject().put("streamType", 2).put("codec", codec).put("channels", 2).put("languageCode", "eng"))
+        val part = JSONObject().put("id", id).put("key", "/library/parts/$id/video.mkv")
+            .put("file", "$folder/$stem - cd$index.mkv").put("duration", duration).put("Stream", streams)
+        return JSONObject().put("container", "mkv").put("videoCodec", "h264").put("audioCodec", codec)
+            .put("Part", JSONArray().put(part))
+    }
+
+    @Test fun separateMediaCdsBecomeOneVersionAndUseWholePlaybackTimeline() = runBlocking {
+        val row = episode(80, 1, 10)
+        val second = separateCd(4001, 2, duration = 300_000)
+        val first = separateCd(4000, 1, duration = 400_000)
+        val alternate = JSONObject().put("container", "mkv").put("Part", JSONArray().put(
+            JSONObject().put("id", 5000).put("key", "/library/parts/5000/alt.mkv").put("file", "/movies/Example/alternate.mkv")))
+        row.put("Media", JSONArray().put(second).put(first).put(alternate))
+        val item = MediaItem(80, 9, "Finale", "episode")
+        container("Metadata", row)
+        val info = client.itemInfo(item)
+        assertEquals(listOf(4000, 5000), info.versions.map { it.partId })
+        assertEquals(setOf(4000, 4001, 5000), info.files.map { it.partId }.toSet())
+        container("Metadata", row)
+        val spec = client.playback(item)
+        assertEquals(4000, spec.partId)
+        assertEquals(700_000L, spec.durationMs)
+        assertEquals(62_000L, spec.resumeMs)
+        assertEquals(listOf(400_000L, 300_000L), spec.multipartDurationsMs)
+        assertEquals(listOf(server.url("/plex/library/parts/4000/video.mkv").toString(),
+            server.url("/plex/library/parts/4001/video.mkv").toString()), spec.multipartUrls)
+        assertFalse(spec.toJson().contains("/movies/"))
+        val completion = PlaybackCompletionGate(0)
+        completion.observe(400_000, spec.durationMs, playing = true)
+        assertFalse("CD1 ending is not full work completion", completion.eligible)
+        completion.observe(670_000, spec.durationMs, playing = true)
+        assertTrue(completion.eligible)
+        container("Metadata", row)
+        val fromSecondSelection = client.playback(item, selectedPartId = 4001)
+        assertEquals(4000, fromSecondSelection.partId)
+        assertEquals(spec.multipartUrls, fromSecondSelection.multipartUrls)
+        container("Metadata", row)
+        assertEquals(5000, client.playback(item, selectedPartId = 5000).partId)
+        container("Metadata", row)
+        assertTrue(runCatching { client.convertPlayback(spec, 720, 425_000, null, null) }
+            .exceptionOrNull()?.message.orEmpty().contains("원본으로만"))
+        container("Metadata", row)
+        val restored = client.convertPlayback(spec, null, 425_000, null, null)
+        assertEquals(425_000L, restored.resumeMs)
+        assertEquals(spec.multipartUrls, restored.multipartUrls)
+    }
+
+    @Test fun separateMediaWithBareCdNamesAreJoined() = runBlocking {
+        val first = separateCd(4000, 1).also {
+            it.getJSONArray("Part").getJSONObject(0).put("file", "/movies/Example/CD1.mkv")
+        }
+        val second = separateCd(4001, 2).also {
+            it.getJSONArray("Part").getJSONObject(0).put("file", "/movies/Example/CD2.mkv")
+        }
+        container("Metadata", episode(80, 1, 10).put("Media", JSONArray().put(first).put(second)))
+        val spec = client.playback(MediaItem(80, 9, "Finale", "episode"))
+        assertEquals(listOf(300_000L, 300_000L), spec.multipartDurationsMs)
+        assertEquals(600_000L, spec.durationMs)
+    }
+
+    @Test fun separateMediaWithCdImmediatelyAfterTitleAreJoined() = runBlocking {
+        val first = separateCd(4000, 1).also {
+            it.getJSONArray("Part").getJSONObject(0).put("file", "/movies/Example/ExampleCD1.mkv")
+        }
+        val second = separateCd(4001, 2).also {
+            it.getJSONArray("Part").getJSONObject(0).put("file", "/movies/Example/ExampleCD2.mkv")
+        }
+        container("Metadata", episode(80, 1, 10).put("Media", JSONArray().put(first).put(second)))
+        val spec = client.playback(MediaItem(80, 9, "Finale", "episode"))
+        assertEquals(600_000L, spec.durationMs)
+        assertEquals(2, spec.multipartUrls.size)
+    }
+
+    @Test fun separateMediaWithBareCdNamesAtRootAreJoined() = runBlocking {
+        val first = separateCd(4000, 1).also {
+            it.getJSONArray("Part").getJSONObject(0).put("file", "/CD1.mkv")
+        }
+        val second = separateCd(4001, 2).also {
+            it.getJSONArray("Part").getJSONObject(0).put("file", "/CD2.mkv")
+        }
+        container("Metadata", episode(80, 1, 10).put("Media", JSONArray().put(first).put(second)))
+        assertEquals(600_000L, client.playback(MediaItem(80, 9, "Finale", "episode")).durationMs)
+    }
+
+    @Test fun separateMediaRejectConflictingLanguageFlagsAndMissingAudioStreams() = runBlocking {
+        fun mediaWithLanguage(id: Int, cd: Int, language: String): JSONObject = separateCd(id, cd).also {
+            it.getJSONArray("Part").getJSONObject(0).getJSONArray("Stream").getJSONObject(1)
+                .remove("languageCode")
+            it.getJSONArray("Part").getJSONObject(0).getJSONArray("Stream").getJSONObject(1)
+                .put("language", language)
+        }
+        fun mediaWithFlag(id: Int, cd: Int, flag: String): JSONObject = separateCd(id, cd).also {
+            it.getJSONArray("Part").getJSONObject(0).getJSONArray("Stream").put(
+                JSONObject().put("streamType", 3).put("codec", "srt").put("forced", flag))
+        }
+        fun mediaWithoutAudioStream(id: Int, cd: Int): JSONObject = separateCd(id, cd).also {
+            it.getJSONArray("Part").getJSONObject(0).put("Stream", JSONArray()
+                .put(JSONObject().put("streamType", 1).put("codec", "h264")))
+        }
+        val cases = listOf(
+            listOf(mediaWithLanguage(4000, 1, "Korean"), mediaWithLanguage(4001, 2, "English")),
+            listOf(mediaWithFlag(4000, 1, "0"), mediaWithFlag(4001, 2, "1")),
+            listOf(mediaWithFlag(4000, 1, "unexpected"), mediaWithFlag(4001, 2, "unexpected")),
+            listOf(mediaWithoutAudioStream(4000, 1), mediaWithoutAudioStream(4001, 2)),
+        )
+        for (media in cases) {
+            container("Metadata", episode(80, 1, 10).put("Media", JSONArray(media)))
+            assertTrue(runCatching { client.playback(MediaItem(80, 9, "Finale", "episode")) }.isFailure)
+        }
+    }
+
+    @Test fun alreadyStackedPartsAreNotRejectedBySeparateVersionWithSameName() = runBlocking {
+        val first = separateCd(4000, 1)
+        val second = separateCd(4001, 2)
+        first.getJSONArray("Part").put(second.getJSONArray("Part").getJSONObject(0))
+        val alternate = separateCd(5000, 1)
+        container("Metadata", episode(80, 1, 10).put("Media", JSONArray().put(first).put(alternate)))
+        val spec = client.playback(MediaItem(80, 9, "Finale", "episode"))
+        assertEquals(4000, spec.partId)
+        assertEquals(600_000L, spec.durationMs)
+        assertEquals(2, spec.multipartUrls.size)
+    }
+
+    @Test fun separateMediaCdsRejectAmbiguousAndUnplayablePartsInsteadOfCompletingEarly() = runBlocking {
+        val item = MediaItem(80, 9, "Finale", "episode")
+        fun row(vararg media: JSONObject) = episode(80, 1, 10).put("Media", JSONArray(media.toList()))
+        val bad = listOf(
+            row(separateCd(4000, 1), separateCd(4001, 3)),
+            row(separateCd(4000, 1), separateCd(4001, 2, codec = "ac3")),
+            row(separateCd(4000, 1), separateCd(4001, 2, duration = 0)),
+            row(separateCd(4000, 1), separateCd(4001, 2), separateCd(4002, 2)),
+            row(separateCd(4000, 1), separateCd(4001, 2).also {
+                it.getJSONArray("Part").getJSONObject(0).put("key", "https://attacker.example/cd2")
+            }),
+            row(separateCd(4000, 1), separateCd(4001, 2).also {
+                it.getJSONArray("Part").getJSONObject(0).remove("Stream")
+            }),
+            row(separateCd(4000, 1), separateCd(4001, 2).also {
+                it.getJSONArray("Part").getJSONObject(0).put("file", "/movies/Example/Example - cd2.mp4")
+            }),
+            row(*(1..9).map { separateCd(4000 + it, it) }.toTypedArray()),
+        )
+        for (entry in bad) {
+            container("Metadata", entry)
+            assertTrue(runCatching { client.playback(item) }.isFailure)
+        }
+    }
+
+    @Test fun separateMediaRequiresSameFolderStemAndNeverCrossesMetadata() = runBlocking {
+        val item = MediaItem(80, 9, "Finale", "episode")
+        val differentFolder = episode(80, 1, 10).put("Media", JSONArray()
+            .put(separateCd(4000, 1)).put(separateCd(4001, 2, folder = "/other/Example")))
+        container("Metadata", differentFolder)
+        assertTrue(client.playback(item).multipartUrls.isEmpty())
+        val differentStem = episode(80, 1, 10).put("Media", JSONArray()
+            .put(separateCd(4000, 1)).put(separateCd(4001, 2, stem = "Another")))
+        container("Metadata", differentStem)
+        assertTrue(client.playback(item).multipartUrls.isEmpty())
+        val first = episode(80, 1, 10).put("Media", JSONArray().put(separateCd(4000, 1)))
+        container("Metadata", first)
+        assertTrue(client.playback(item).multipartUrls.isEmpty())
+    }
+
+    @Test fun separateMediaCarriesServerResumeAndReportsTheWholeTimeline() = runBlocking {
+        val row = episode(80, 1, 10).put("viewOffset", 425_000)
+            .put("Media", JSONArray().put(separateCd(4000, 1, duration = 400_000))
+                .put(separateCd(4001, 2, duration = 300_000)))
+        container("Metadata", row)
+        val spec = client.playback(MediaItem(80, 9, "Finale", "episode"))
+        assertEquals(425_000L, spec.resumeMs)
+        server.takeRequest()
+        server.enqueue(MockResponse().setResponseCode(200))
+        client.timeline(spec, 425_000, spec.durationMs, "paused")
+        val query = server.takeRequest().requestUrl!!
+        assertEquals("425000", query.queryParameter("time"))
+        assertEquals("700000", query.queryParameter("duration"))
+        assertEquals("80", query.queryParameter("ratingKey"))
     }
 }
