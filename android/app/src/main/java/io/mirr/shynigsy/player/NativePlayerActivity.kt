@@ -1794,6 +1794,9 @@ class NativePlayerActivity : AppCompatActivity() {
             created.onShaderPerformanceModeChanged = { lightweight ->
                 if (player === created) pictureDialog?.setRealtimeShader(lightweight)
             }
+            created.onDirectHostFitChanged = { fit ->
+                if (player === created && !isDestroyed) applyMpvHostResize(fit)
+            }
             created.onLibraryShaderUnavailable = { id ->
                 if (player === created && pictureSettings.libraryShaderId == id) {
                     pictureSettings = pictureSettings.copy(libraryShaderId = null)
@@ -4262,12 +4265,18 @@ class NativePlayerActivity : AppCompatActivity() {
         resizeNotice = Toast.makeText(this, resizeLabel(), Toast.LENGTH_SHORT).also { it.show() }
     }
 
+    private fun applyMpvHostResize(fit: Boolean) {
+        playerView.resizeMode = if (fit && resizeMode == AspectRatioFrameLayout.RESIZE_MODE_FIT && resizeScale == 1f)
+            AspectRatioFrameLayout.RESIZE_MODE_FIT else AspectRatioFrameLayout.RESIZE_MODE_FILL
+    }
+
     private fun applyResizeMode() {
         val exo = player is ExoPlayer
         // Media3 sizes Exo's video surface for fit/crop/stretch. Scale only that
         // surface for 110/125/150%, never the controls or the subtitle overlay.
         // SurfaceView scaling is synchronized on Android N+ (our minimum is O).
-        playerView.resizeMode = if (exo) resizeMode else AspectRatioFrameLayout.RESIZE_MODE_FILL
+        if (exo) playerView.resizeMode = resizeMode
+        else applyMpvHostResize((player as? MpvPlayer)?.wantsDirectHostFit == true)
         (player as? ExoPlayer)?.let(::applyExoPictureAspectRatio)
         playerView.findViewById<ViewGroup>(androidx.media3.ui.R.id.exo_content_frame)?.apply {
             // A zoomed video may extend into its former letterbox; the PlayerView

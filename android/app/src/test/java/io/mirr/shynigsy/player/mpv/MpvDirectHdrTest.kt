@@ -4,10 +4,21 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class MpvDirectHdrTest {
-    @Test fun directSurfaceMustAlreadyMatchDisplayAspect() {
-        assertTrue(MpvDirectHdr.fitsSurface(3840, 2160, 1920, 1080))
-        assertFalse(MpvDirectHdr.fitsSurface(3840, 1608, 1920, 1080))
-        assertFalse(MpvDirectHdr.fitsSurface(0, 0, 1920, 1080))
+    @Test fun fitWaitsForTheMeasuredSurfaceRatherThanStretchingTheVideo() {
+        assertEquals(MpvDirectHdr.Layout.WAIT_FOR_FIT, MpvDirectHdr.layout(true, 3840, 1608, 1920, 1080))
+        assertEquals(MpvDirectHdr.Layout.DIRECT, MpvDirectHdr.layout(true, 3840, 1608, 1920, 804))
+        assertEquals(MpvDirectHdr.Layout.WAIT_FOR_FIT, MpvDirectHdr.layout(true, 1920, 1080, 2400, 1080))
+        assertEquals(MpvDirectHdr.Layout.DIRECT, MpvDirectHdr.layout(true, 1920, 1080, 1920, 1080))
+        assertEquals(MpvDirectHdr.Layout.WAIT_FOR_FIT, MpvDirectHdr.layout(true, 1920, 1080, 1080, 1920))
+        assertEquals(MpvDirectHdr.Layout.DIRECT, MpvDirectHdr.layout(true, 1920, 1080, 1080, 607))
+        assertEquals(MpvDirectHdr.Layout.WAIT_FOR_FIT, MpvDirectHdr.layout(true, 1920, 1080, 0, 0))
+        assertEquals(MpvDirectHdr.Layout.GPU, MpvDirectHdr.layout(true, 0, 0, 1920, 1080))
+    }
+
+    @Test fun hostFitIsReleasedForIneligibleSourcesAndAcceptsMedia3Rounding() {
+        assertEquals(MpvDirectHdr.Layout.GPU, MpvDirectHdr.layout(false, 3840, 1608, 1920, 804))
+        assertEquals(MpvDirectHdr.Layout.DIRECT, MpvDirectHdr.layout(true, 3840, 1608, 1280, 536))
+        assertEquals(MpvDirectHdr.Layout.DIRECT, MpvDirectHdr.layout(true, 1920, 1080, 1934, 1080))
     }
 
     @Test fun nativeOrUnknownSubtitleNeedsGpuCompositing() {
