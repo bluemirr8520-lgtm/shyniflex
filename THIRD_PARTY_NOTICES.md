@@ -28,10 +28,12 @@ for this backdrop.
 
 ## Native playback runtime
 
-[`android/setup-mpv.ps1`](android/setup-mpv.ps1) fetches the official
-[mpv-android 2026-09-17 release](https://github.com/mpv-android/mpv-android/releases/tag/2026-09-17)
-and its matching tagged source archive. Both downloads are pinned by SHA-256 in
-the script. The unmodified ARM64, ARMv7 and x86_64 libraries are extracted into
+[`android/setup-mpv.ps1`](android/setup-mpv.ps1) restores the released native
+libraries and checks each SHA-256 against the committed manifest. The JNI bridge
+and C++ runtime come from the official mpv-android 2026-09-17 APK. MPV and FFmpeg
+are built from the pinned source tree with Plezy's Android EGL PQ patch applied
+to MPV. [Patch and attribution](experiments/mpv-hdr/README.md).
+The ARM64, ARMv7 and x86_64 libraries are extracted into
 `android/app/src/main/jniLibs/`; archives, build recipes and generated digests are
 retained locally under `android/runtime-source/`. The tagged mpv-android archive
 contains wrapper/application sources and build recipes; it is not a complete

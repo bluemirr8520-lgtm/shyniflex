@@ -1,10 +1,10 @@
 # 네이티브 대응 소스
 
-shyniflex 1.0.123는 1.0.74부터 사용한 공식 mpv-android **2026-09-17**의 ARM64·ARMv7·x86_64 네이티브 라이브러리를 수정하지 않고 사용합니다. 전체 대응 소스는 APK와 함께 제공하는 `shyniflex-corresponding-source.zip`이며, 그 안의 `app-source.zip`이 해당 빌드의 앱 소스입니다.
+shyniflex 1.0.124는 1.0.74부터 사용한 공식 mpv-android **2026-09-17**의 ARM64·ARMv7·x86_64 소스를 바탕으로 Plezy의 Android EGL PQ 패치를 적용해 빌드한 MPV 및 FFmpeg 라이브러리를 사용합니다. JNI와 C++ 런타임은 공식 APK에서 가져옵니다. 전체 대응 소스는 APK와 함께 제공하는 `shyniflex-corresponding-source.zip`이며, 그 안의 `app-source.zip`이 해당 빌드의 앱 소스입니다.
 
-- [통합 APK](https://github.com/bluemirr8520-lgtm/shyniflex/releases/tag/v1.0.123-renewed)
-- [전체 대응 소스 ZIP](https://github.com/bluemirr8520-lgtm/shyniflex/releases/download/v1.0.123-renewed/shyniflex-corresponding-source.zip)
-- [앱 소스 태그 v1.0.123-renewed](https://github.com/bluemirr8520-lgtm/shyniflex/tree/v1.0.123-renewed)
+- [통합 APK](https://github.com/bluemirr8520-lgtm/shyniflex/releases/tag/v1.0.124-renewed)
+- [전체 대응 소스 ZIP](https://github.com/bluemirr8520-lgtm/shyniflex/releases/download/v1.0.124-renewed/shyniflex-corresponding-source.zip)
+- [앱 소스 태그 v1.0.124-renewed](https://github.com/bluemirr8520-lgtm/shyniflex/tree/v1.0.124-renewed)
 
 이 배포의 통합 APK와 대응 소스 ZIP은 세 CPU의 네이티브 런타임과 전체 네이티브 소스를 함께 제공합니다.
 
@@ -22,13 +22,14 @@ shyniflex 1.0.123는 1.0.74부터 사용한 공식 mpv-android **2026-09-17**의
 
 ```sh
 python restore-native-sources.py --destination /path/to/new-native-tree
+git -C /path/to/new-native-tree/mpv-android-2026-09-17/buildscripts/deps/mpv apply /absolute/path/to/plezy-hdr-egl.patch
 ```
 
 복원 스크립트는 모든 네이티브 아카이브의 SHA-256을 검사한 뒤 원본 래퍼와 `buildscripts/deps/`의 의존성·하위 모듈을 복원합니다. 소스 수집 결과의 체크섬 검증이며, 재컴파일한 바이너리가 공식 배포본과 바이트 단위로 같다는 검증은 아닙니다.
 
 ## 네이티브 빌드 환경
 
-원본 [mpv-android 빌드 안내](https://github.com/mpv-android/mpv-android/blob/2026-09-17/buildscripts/README.md)는 Linux와 macOS를 지원하며 Windows·WSL은 지원하지 않습니다. 일반 shyniflex 앱 빌드는 README의 PowerShell 절차로 공식 바이너리를 재사용할 수 있습니다.
+원본 [mpv-android 빌드 안내](https://github.com/mpv-android/mpv-android/blob/2026-09-17/buildscripts/README.md)는 Linux와 macOS를 지원하며 Windows·WSL은 지원하지 않습니다. 일반 shyniflex 앱 빌드는 README의 PowerShell 절차로 이 릴리스에 기록된 해시로 바이너리를 검증해 재사용할 수 있습니다.
 
 네이티브 빌드에 기록된 환경은 Android NDK **r30 / 30.0.16248370**, SDK 플랫폼 **36**, Build Tools **36.0.0**, JDK 17과 Meson·Ninja·make·autoconf·pkg-config·libtool·gperf·nasm 등입니다. 도구 설치는 원본 안내를 따르되, 소스는 먼저 위 스크립트로 고정 버전을 복원합니다.
 
@@ -61,3 +62,5 @@ python restore-native-sources.py --destination /path/to/new-native-tree
 | 기타 주요 의존성 | Mbed TLS 3.6.7, libxml2 2.15.4, fontconfig 2.18.3, FriBidi 1.0.16, HarfBuzz 14.4.0, libunibreak 8.0, Lua 5.2.4, curl 8.21.0 |
 
 FFmpeg는 GPL과 version3 옵션을 켠 구성입니다. 전체 앱의 GPL-3.0-or-later와 각 구성 요소의 원본 라이선스·저작권 고지를 함께 보존합니다. CA 번들은 Mozilla 데이터의 MPL-2.0 고지를, NDK의 `libc++_shared.so`는 해당 런타임의 고지를 유지합니다. 자세한 출처는 [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md)와 소스 묶음의 라이선스 파일을 참고하세요.
+
+HDR 빌드는 Meson 1.11.0을 사용합니다. APK의 네이티브 명세에는 각 ABI의 빌드 작업, 사용한 패치와 라이브러리 해시가 기록되어 있습니다. 해당 작업의 Linux 빌드 절차를 사용해 각 ABI를 재빌드할 수 있습니다.

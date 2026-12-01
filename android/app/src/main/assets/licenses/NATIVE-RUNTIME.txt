@@ -5,14 +5,14 @@ Official asset: app-default-universal-release.apk
 SHA256: c3b505e45b919b767b9867e7f0d16fd823d77bc7c9a6e6b181b80ea60c018a70
 Verified against the GitHub release asset digest before extraction.
 
-Extracted lib/<ABI>/*.so without modification for arm64-v8a, armeabi-v7a and x86_64.
+libplayer.so and libc++_shared.so are from the official APK. For all three ABIs, MPV and the FFmpeg libraries were built from the pinned sources with the Android EGL BT.2020 PQ surface patch from Plezy. See the hdr_build field and per-library SHA256 values in NATIVE-SOURCE-MANIFEST.json.
 The matching Kotlin JNI declarations retain the required is.xyz.mpv.MPVLib name.
 The official CA bundle was extracted from assets/cacert.pem.
 
 mpv-android JNI wrapper license: MIT, included as licenses/mpv-android-MIT.txt.
 Matching wrapper sources: https://github.com/mpv-android/mpv-android/tree/2026-09-17
 
-Corresponding source for shyniflex renewed 1.0.123:
+Corresponding source for shyniflex renewed 1.0.124:
 shyniflex-corresponding-source.zip, supplied alongside this APK.
 The complete application sources for this build are in app-source.zip inside
 that bundle. Application repository: https://github.com/bluemirr8520-lgtm/shyniflex
@@ -23,8 +23,7 @@ and seven pinned recursive submodule source archives. Its manifests record
 archive SHA256 digests and extraction paths. restore-native-sources.py verifies
 all native archive hashes before restoring the complete native source tree.
 The wrapper ZIP cached by setup-mpv.ps1 alone is not the full native source set.
-Native compilation and a byte-identical native rebuild were not performed as
-part of assembling this source distribution.
+The EGL patch, build recipes, and build run references are included with the corresponding source.
 
 The libmpv and FFmpeg builds contain GPL components. Bundled native libraries
 retain their upstream licenses; the Android application must be distributed

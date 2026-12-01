@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "status": "All 14 primary and 7 recursive native source archives collected and SHA-256 verified.",
-  "application_release": "1.0.123-renewed",
+  "application_release": "1.0.124-renewed",
   "runtime_release": "2026-09-17",
   "evidence": [
     "android/runtime-source/release.json: body Full set of build dependencies",
@@ -31,7 +31,7 @@
       "armeabi-v7a",
       "x86_64"
     ],
-    "changes": "Libraries copied unmodified from the pinned APK. Do not include the upstream APK in a corresponding-source archive."
+    "changes": "The original APK provides the JNI bridge, C++ runtime and CA bundle. The other eight libraries per ABI were rebuilt from the pinned sources with the Android EGL patch."
   },
   "dependencies": [
     {
@@ -381,29 +381,29 @@
   ],
   "application_source": {
     "repository": "https://github.com/bluemirr8520-lgtm/shyniflex",
-    "source_asset": "shyniflex-1.0.30-corresponding-source.zip",
-    "branch": "codex/watch-completion-duration"
+    "source_asset": "shyniflex-corresponding-source.zip",
+    "branch": "v1.0.124-renewed"
   },
   "native_library_hashes": [
     {
       "path": "jniLibs/arm64-v8a/libavcodec.so",
-      "sha256": "403df40505a0d43ec6fb160e08ec21785f0da3ce5bb802b536ce790038598a57"
+      "sha256": "ea8a739839bccde9b34e78b3fc09635690c8c1b4ff03847f7ace510639c41be9"
     },
     {
       "path": "jniLibs/arm64-v8a/libavdevice.so",
-      "sha256": "4f4593ea81ae39ee71d71ed08d1e76c8c5961eb93f05fa21f7c625116da6b68b"
+      "sha256": "c8ff14a3c3d497db0bafb60537737a64e679750188358eb5878a212fb90f39dc"
     },
     {
       "path": "jniLibs/arm64-v8a/libavfilter.so",
-      "sha256": "38aa94839ed4183b24165174d1de4ee2cda607973e25466e923170395b35b9b8"
+      "sha256": "a6f7e46ac2c8b0f3ef60ed416605b145e8b48b6010fa5a9ff2e579df94027ed9"
     },
     {
       "path": "jniLibs/arm64-v8a/libavformat.so",
-      "sha256": "28812d328fcf7d1833c4df18bd46a67517ccb74d0dd8369f45d4b2aab2959d88"
+      "sha256": "f8122187cf059b81a36c41cb0937ecf0d3e69076c424ce8cb60d6abc46f1207b"
     },
     {
       "path": "jniLibs/arm64-v8a/libavutil.so",
-      "sha256": "7089c47b942828b58d76ed88366eef87a8a4b0956821e4a4d6eb176198921771"
+      "sha256": "586d64a3bc4b9554f06dbb6b6f62931773e0c85e9b1365b2fecf337355fd478d"
     },
     {
       "path": "jniLibs/arm64-v8a/libc++_shared.so",
@@ -411,7 +411,7 @@
     },
     {
       "path": "jniLibs/arm64-v8a/libmpv.so",
-      "sha256": "03d2d02db0451cebf4da2648188df7b2502005c6409fad1841b1d2b91ca8a814"
+      "sha256": "80c880139cdc11c41921dc6364ff46f2dcd938fea2912aec26ef04b551703da0"
     },
     {
       "path": "jniLibs/arm64-v8a/libplayer.so",
@@ -419,31 +419,31 @@
     },
     {
       "path": "jniLibs/arm64-v8a/libswresample.so",
-      "sha256": "31c8d864c63d8f50632b654bffe8cb570100bfb98b2af6d0012faab2a1914759"
+      "sha256": "8e605192865bec04d059c95ecdf39096795bd7cb36962d27d66b8f180dd1775c"
     },
     {
       "path": "jniLibs/arm64-v8a/libswscale.so",
-      "sha256": "702b612f848bbc58a7f60071778e6a2ca32b73e5d51b4c7885529e9ca7f3704d"
+      "sha256": "e777b0f0d81d7b8d4e0b013b13718a4df055f3ab314cebd7c693609255974f53"
     },
     {
       "path": "jniLibs/armeabi-v7a/libavcodec.so",
-      "sha256": "018eb15aa54b13f2ec01ade5771ceb3a2634abeb1416ea3a25a700fe3b95156f"
+      "sha256": "c0a457af2ec0f40b8b9ec47a2786a0306a14c283abf3d1cd8d024d5487692644"
     },
     {
       "path": "jniLibs/armeabi-v7a/libavdevice.so",
-      "sha256": "0be89605120c354842aecdc056ca2e944d53fdcc831a1771a4e35ad58d81efce"
+      "sha256": "a0937ad15dd64c061c6c0df92405394844088a4568a1785ea4f90b38658c6d20"
     },
     {
       "path": "jniLibs/armeabi-v7a/libavfilter.so",
-      "sha256": "54be4201a98d2f0ce6546db66c4028e3ed13e135f9f9b30e29f3714627ccf9b3"
+      "sha256": "66bec4efe51fe8e913d21bf1cb3409bbfaedb66658af96215dc5928c69b96b47"
     },
     {
       "path": "jniLibs/armeabi-v7a/libavformat.so",
-      "sha256": "8e3c6da7dbbe00bcc8702d9fda948d4fe508a31ee8066cbe0bff9c798b68f993"
+      "sha256": "13bb0529a1ab217168fd2c38db43878c5d77ce1d59b9cff1387c30e60bb4316a"
     },
     {
       "path": "jniLibs/armeabi-v7a/libavutil.so",
-      "sha256": "eec03260515de0d2afd8861027ee7b0052ef8280b4fd072a3cc6f1429c0b6f4b"
+      "sha256": "be091a306b84754fae2fd04b9a01a063c6cdf4b8bec3d804b157c0d5e000e0dc"
     },
     {
       "path": "jniLibs/armeabi-v7a/libc++_shared.so",
@@ -451,7 +451,7 @@
     },
     {
       "path": "jniLibs/armeabi-v7a/libmpv.so",
-      "sha256": "433381171115bce0d02b53b1402943815678a852fa5eee9a6c38873b25bf5c26"
+      "sha256": "0567aa22e6fa214db24d76c268541d72e7ba128ce17dba735136d8a4a1a293f1"
     },
     {
       "path": "jniLibs/armeabi-v7a/libplayer.so",
@@ -459,31 +459,31 @@
     },
     {
       "path": "jniLibs/armeabi-v7a/libswresample.so",
-      "sha256": "2e78cdcfc623ad8d18cb6b710c295933bf32aca286f11ca6ddd11258fd195ab8"
+      "sha256": "ad0caed8814bdd30174e2b89620f17de2f7125670f66ef0085ef42ae4b1f8788"
     },
     {
       "path": "jniLibs/armeabi-v7a/libswscale.so",
-      "sha256": "0b432f812b83e24691b0e99b471e5a68d395bffbf1017371d0f6745c6d6c44d7"
+      "sha256": "757a981fd2436d312b324ab659e2606d436861e1cfe713a9312ce805bfafff62"
     },
     {
       "path": "jniLibs/x86_64/libavcodec.so",
-      "sha256": "79b444748d22ecf0541e3867a8e06888ba0f3d4684b2b5b069bdc79b282cc6b6"
+      "sha256": "3ca6dbf09cbe13796c18bf36d0a55d9c3d9232b43eadd8ef792d4fb10fb24ca1"
     },
     {
       "path": "jniLibs/x86_64/libavdevice.so",
-      "sha256": "eef390360374e2941a44a8e00d1f64f710c80faa3e58ed8f60884bf476eb73e8"
+      "sha256": "e05e97c4612590e39ccdb11d6f74480161bc0b00ae8488a829f0b47b62e2d60c"
     },
     {
       "path": "jniLibs/x86_64/libavfilter.so",
-      "sha256": "c566b75ef9f4af1268ce75ecf1da530bea890f742f9c17252d58485946962572"
+      "sha256": "52b88d4fde8d0932e48829ad2671f6b0bc6778e8432c070b7c57cc6cfa76fa84"
     },
     {
       "path": "jniLibs/x86_64/libavformat.so",
-      "sha256": "b3833dd4986c8b094cd2944bb172c5239af56dcf310aebf58db4d749de660e93"
+      "sha256": "4eff32464c95419cfbc0bbe13e3f76759676f71c69184129bdec700b7ecd3d5e"
     },
     {
       "path": "jniLibs/x86_64/libavutil.so",
-      "sha256": "6bf80ed2d0faa682703818a3aa2bed98f09eb5b0c1b9cfd8ea7ee84f81f59684"
+      "sha256": "5df6812dc3eb07833c0d233e43ad71eac2f591d731ed2bb5ee2c36f1c137ad42"
     },
     {
       "path": "jniLibs/x86_64/libc++_shared.so",
@@ -491,7 +491,7 @@
     },
     {
       "path": "jniLibs/x86_64/libmpv.so",
-      "sha256": "97f0621d8f6e236ed5491a89565c2ed526f5450074ec58df560ada5f5f1bc5f8"
+      "sha256": "f934f7beaf48b7a7eb00981e4dd86630f6e38736ed00cb56402c2a7c6b5ce327"
     },
     {
       "path": "jniLibs/x86_64/libplayer.so",
@@ -499,11 +499,22 @@
     },
     {
       "path": "jniLibs/x86_64/libswresample.so",
-      "sha256": "30d548d3391fbef2fe34ca1841c41b3009f21e092bd8b5b2c373ceb18f2812b4"
+      "sha256": "74446e3f3daf492edfc48610e54fca71e26da7c8fb37dec87ff10b88636775ad"
     },
     {
       "path": "jniLibs/x86_64/libswscale.so",
-      "sha256": "08bae96ccfb332c319a2dd5bf90bae0d2ed0caaf5ed1c89322812a14baa0e1ab"
+      "sha256": "9432e3320e1d287d638686c05273cf51e6358f2ac278058010a23ec0813b51f8"
     }
-  ]
+  ],
+  "hdr_build": {
+    "apk_url": "https://github.com/bluemirr8520-lgtm/shyniflex/releases/download/v1.0.124-renewed/shyniflex-new.apk",
+    "builds": [
+      "https://github.com/bluemirr8520-lgtm/shyniflex/actions/runs/46722611079",
+      "https://github.com/bluemirr8520-lgtm/shyniflex/actions/runs/46731349793"
+    ],
+    "patch": "experiments/mpv-hdr/plezy-hdr-egl.patch",
+    "patch_sha256": "d1a64e4ad5fd33037b47bc0abab5b9170b41f5e40f90578c142c0118bdbc9fd0",
+    "patch_source": "https://github.com/edde746/mpv-build/blob/43324582df6c1413c8ea2094563f5e3517317eef/patches/mpv/pool/0134-egl-android-bt2020-pq-surface.patch",
+    "meson": "1.11.0"
+  }
 }

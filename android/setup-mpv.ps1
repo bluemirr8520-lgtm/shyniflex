@@ -1,5 +1,5 @@
 [CmdletBinding()]
-param([switch]$Offline)
+param([switch]$Offline, [string]$RuntimeApk)
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
@@ -46,7 +46,26 @@ function Get-VerifiedMpvArtifact {
 
 $mpvApkPath = Join-Path $mpvSourceDir "mpv-android-$mpvTag.apk"
 $mpvSourcesPath = Join-Path $mpvSourceDir "mpv-android-$mpvTag-source.zip"
-Get-VerifiedMpvArtifact -Url $mpvApkUrl -Destination $mpvApkPath -Sha256 $mpvApkSha256
+$sourceManifest = Get-Content -Raw -LiteralPath (Join-Path $mpvLicenseDir 'NATIVE-SOURCE-MANIFEST.json') | ConvertFrom-Json
+if ($sourceManifest.hdr_build) {
+    # The APK embeds this manifest, so pin the distributed native entries individually.
+    $mpvApkUrl = $sourceManifest.hdr_build.apk_url
+    $mpvApkPath = if ($RuntimeApk) { (Resolve-Path -LiteralPath $RuntimeApk).Path }
+        else { Join-Path $mpvSourceDir ("shyniflex-" + $sourceManifest.application_release + ".apk") }
+    if (!(Test-Path -LiteralPath $mpvApkPath -PathType Leaf)) {
+        if ($Offline) { throw 'Supply the matching release APK with -RuntimeApk.' }
+        $download = $mpvApkPath + '.download'
+        try {
+            Invoke-WebRequest -Uri $mpvApkUrl -OutFile $download -UseBasicParsing -TimeoutSec 180
+            Move-Item -LiteralPath $download -Destination $mpvApkPath -Force
+        } finally {
+            if (Test-Path -LiteralPath $download -PathType Leaf) { Remove-Item -LiteralPath $download }
+        }
+    }
+    $mpvApkSha256 = (Get-FileHash -LiteralPath $mpvApkPath -Algorithm SHA256).Hash.ToLowerInvariant()
+} else {
+    Get-VerifiedMpvArtifact -Url $mpvApkUrl -Destination $mpvApkPath -Sha256 $mpvApkSha256
+}
 Get-VerifiedMpvArtifact -Url $mpvSourceUrl -Destination $mpvSourcesPath -Sha256 $mpvSourceSha256
 
 Add-Type -AssemblyName System.IO.Compression.FileSystem
@@ -56,8 +75,35 @@ $mpvLibraries = @(
     'libc++_shared.so', 'libmpv.so', 'libplayer.so', 'libswresample.so', 'libswscale.so'
 )
 $mpvNativeHashes = @()
-$mpvApkArchive = [IO.Compression.ZipFile]::OpenRead($mpvApkPath)
+$mpvApkArchive = $null
+$verified = $false
 try {
+    $mpvApkArchive = [IO.Compression.ZipFile]::OpenRead($mpvApkPath)
+    # Validate every entry before replacing any part of the local runtime.
+    $expectedPaths = foreach ($abi in $mpvAbis) {
+        foreach ($lib in $mpvLibraries) { "jniLibs/$abi/$lib" }
+    }
+    if (Compare-Object $expectedPaths @($sourceManifest.native_library_hashes.path)) {
+        throw 'The native source manifest does not match the supported ABI set.'
+    }
+    foreach ($library in $sourceManifest.native_library_hashes) {
+        $name = $library.path.Replace('jniLibs/', 'lib/')
+        $entry = $mpvApkArchive.GetEntry($name)
+        if (!$entry) { throw "Missing $name" }
+        $stream = $entry.Open()
+        $hash = [Security.Cryptography.SHA256]::Create()
+        try { $digest = [BitConverter]::ToString($hash.ComputeHash($stream)).Replace('-','') }
+        finally { $stream.Dispose(); $hash.Dispose() }
+        if ($digest -ne $library.sha256) { throw "Native runtime hash mismatch: $name" }
+    }
+    $ca = $mpvApkArchive.GetEntry('assets/cacert.pem')
+    if (!$ca) { throw 'Missing CA bundle' }
+    $stream = $ca.Open()
+    $hash = [Security.Cryptography.SHA256]::Create()
+    try { $digest = [BitConverter]::ToString($hash.ComputeHash($stream)).Replace('-','') }
+    finally { $stream.Dispose(); $hash.Dispose() }
+    if ($digest -ne 'f66dff1bdf8f96060b8177976f8b7d9254bc89bc4db933d769f7384d28480bc9') { throw 'CA bundle mismatch' }
+    $verified = $true
     foreach ($mpvAbi in $mpvAbis) {
         $mpvAbiDir = Join-Path $mpvNativeDir $mpvAbi
         New-Item -ItemType Directory -Path $mpvAbiDir -Force | Out-Null
@@ -78,7 +124,12 @@ try {
     if ($null -eq $mpvCaEntry) { throw 'Pinned APK is missing assets/cacert.pem' }
     [IO.Compression.ZipFileExtensions]::ExtractToFile($mpvCaEntry, (Join-Path $mpvAssetDir 'cacert.pem'), $true)
 }
-finally { $mpvApkArchive.Dispose() }
+finally {
+    if ($mpvApkArchive) { $mpvApkArchive.Dispose() }
+    if (!$verified -and $sourceManifest.hdr_build -and !$RuntimeApk -and !$Offline) {
+        Remove-Item -LiteralPath $mpvApkPath -ErrorAction SilentlyContinue
+    }
+}
 
 # Preserve the unmodified source archive, JNI declarations and MIT wrapper license.
 $mpvSourceArchive = [IO.Compression.ZipFile]::OpenRead($mpvSourcesPath)
@@ -133,5 +184,9 @@ FFmpeg sources: https://github.com/FFmpeg/FFmpeg
 Build recipes: https://github.com/mpv-android/mpv-android/tree/$mpvTag/buildscripts
 "@
 [IO.File]::WriteAllText((Join-Path $mpvSourceDir 'NATIVE-RUNTIME.txt'), $mpvNotice, [Text.UTF8Encoding]::new($false))
-[IO.File]::WriteAllText((Join-Path $mpvLicenseDir 'NATIVE-RUNTIME.txt'), $mpvNotice, [Text.UTF8Encoding]::new($false))
+if ($sourceManifest.hdr_build) {
+    Copy-Item -LiteralPath (Join-Path $mpvLicenseDir 'NATIVE-RUNTIME.txt') -Destination (Join-Path $mpvSourceDir 'NATIVE-RUNTIME.txt') -Force
+} else {
+    [IO.File]::WriteAllText((Join-Path $mpvLicenseDir 'NATIVE-RUNTIME.txt'), $mpvNotice, [Text.UTF8Encoding]::new($false))
+}
 Write-Output "Installed verified mpv-android ${mpvTag}: $($mpvLibraries.Count) libraries for each of $($mpvAbis.Count) ABIs, CA bundle and license notices."
