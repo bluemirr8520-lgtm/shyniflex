@@ -2,15 +2,28 @@ name: Experimental MPV HDR native build
 
 on:
   push:
-    branches: [codex/mpv-hdr-native-prototype]
+    branches: [codex/mpv-hdr-native-abis]
   workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
-  build-arm64:
-    if: github.ref == 'refs/heads/codex/mpv-hdr-native-prototype'
+  build:
+    if: github.ref == 'refs/heads/codex/mpv-hdr-native-abis'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: armv7l
+            abi: armeabi-v7a
+            triple: armv7a-linux-androideabi
+          - arch: x86_64
+            abi: x86_64
+            triple: x86_64-linux-android
+    env:
+      ARCH: ${{ matrix.arch }}
+      TRIPLE: ${{ matrix.triple }}
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
@@ -41,7 +54,7 @@ jobs:
           set +o pipefail
           yes | "$sdkmanager" --licenses >/dev/null
           yes | "$sdkmanager" --install 'ndk;30.0.16248370' 'platforms;android-36' 'build-tools;36.0.0'
-          test -x "$ANDROID_HOME/ndk/30.0.16248370/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android23-clang"
+          test -x "$ANDROID_HOME/ndk/30.0.16248370/toolchains/llvm/prebuilt/linux-x86_64/bin/${TRIPLE}23-clang"
       - name: Restore and patch pinned corresponding sources
         shell: bash
         run: |
@@ -57,19 +70,19 @@ jobs:
           mkdir -p "$src/buildscripts/sdk"
           ln -s "$ANDROID_HOME" "$src/buildscripts/sdk/android-sdk-linux"
           ln -s "$ANDROID_HOME/ndk/30.0.16248370" "$src/buildscripts/sdk/android-ndk-r30"
-      - name: Build experimental arm64 native libraries
+      - name: Build experimental native libraries
         shell: bash
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP/mpv-restored/mpv-android-2026-09-17/buildscripts"
           export cores=2
-          ./buildall.sh --arch arm64 mpv
-          test -f prefix/arm64/lib/libmpv.so
+          ./buildall.sh --arch "$ARCH" mpv
+          test -f "prefix/$ARCH/lib/libmpv.so"
       - name: Package experimental artifacts
         shell: bash
         run: |
           set -euo pipefail
-          src="$RUNNER_TEMP/mpv-restored/mpv-android-2026-09-17/buildscripts/prefix/arm64/lib"
+          src="$RUNNER_TEMP/mpv-restored/mpv-android-2026-09-17/buildscripts/prefix/$ARCH/lib"
           mkdir -p "$RUNNER_TEMP/mpv-hdr-artifact/lib"
           cp -L "$src"/*.so* "$RUNNER_TEMP/mpv-hdr-artifact/lib/"
           cp "$GITHUB_WORKSPACE/experiments/mpv-hdr/plezy-hdr-egl.patch" "$RUNNER_TEMP/mpv-hdr-artifact/"
@@ -77,10 +90,10 @@ jobs:
           cp "$RUNNER_TEMP/mpv-bundle/native-source-manifest.json" "$RUNNER_TEMP/mpv-hdr-artifact/"
           cp -r "$RUNNER_TEMP/mpv-bundle/LICENSES/native" "$RUNNER_TEMP/mpv-hdr-artifact/"
           cp "$GITHUB_WORKSPACE/experiments/mpv-hdr/README.md" "$RUNNER_TEMP/mpv-hdr-artifact/"
-          (cd "$RUNNER_TEMP/mpv-hdr-artifact" && find . -type f -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS.txt)
+          (cd "$RUNNER_TEMP/mpv-hdr-artifact" && find . -type f ! -name SHA256SUMS.txt -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS.txt && sha256sum -c SHA256SUMS.txt)
       - uses: actions/upload-artifact@v4
         with:
-          name: experimental-mpv-hdr-arm64
+          name: experimental-mpv-hdr-${{ matrix.abi }}
           path: ${{ runner.temp }}/mpv-hdr-artifact/
           if-no-files-found: error
           retention-days: 7
