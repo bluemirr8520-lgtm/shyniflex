@@ -464,6 +464,7 @@ class NativePlayerActivity : AppCompatActivity() {
         }
         savedInstanceState?.getStringArrayList("watchedReached")?.let { watchedReached.addAll(it) }
         val settings = getSharedPreferences("gsy_settings", MODE_PRIVATE)
+        pictureStore.applyPlezyDefaultsOnce()
         pictureSettings = pictureStore.readCurrent()
         if (pictureSettings.libraryShaderId?.let { BundledShaderCatalog.from(this).find(it) == null } == true) {
             pictureSettings = pictureSettings.copy(libraryShaderId = null)

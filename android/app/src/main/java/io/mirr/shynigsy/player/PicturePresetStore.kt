@@ -5,6 +5,21 @@ import java.util.UUID
 
 /** Device-local video preferences. No media identity, playback engine or subtitle settings are stored here. */
 internal class PicturePresetStore(private val preferences: SharedPreferences) {
+    /** Only migrate exact previous defaults, once; preserve explicit presets and all other settings. */
+    fun applyPlezyDefaultsOnce() = synchronized(lock) {
+        if (preferences.getBoolean(PLEZY_DEFAULT_MIGRATION_KEY, false)) return@synchronized
+        val stored = preferences.all[CURRENT_KEY] as? String
+        val previous = stored?.let(::decodePictureSettings)
+        val oldDefaults = setOf(PictureSettings(balanced = true),
+            PictureSettings(brightness = 8, redTone = -8, darkNoise = 1))
+        preferences.edit().apply {
+            if (previous != null && previous in oldDefaults && !preferences.contains(SELECTED_KEY)) {
+                putString(CURRENT_KEY, encodePictureSettings(defaultAndroidPicture))
+            }
+            putBoolean(PLEZY_DEFAULT_MIGRATION_KEY, true)
+        }.apply()
+    }
+
     fun readCurrent(): PictureSettings {
         val stored = preferences.all[CURRENT_KEY]
         return if (stored == null) defaultAndroidPicture else decodePictureSettings(stored as? String)
@@ -20,15 +35,15 @@ internal class PicturePresetStore(private val preferences: SharedPreferences) {
 
     /** Identity distinguishes neutral LG modes from Original without changing the color values. */
     fun currentPreset(value: PictureSettings = readCurrent()): PicturePreset? = synchronized(lock) {
-        val colors = value.normalized().colorsOnly()
-        selectedPreset(colors) ?: builtInPicturePresets().firstOrNull { it.settings == colors }
+        val colors = presetColors(value)
+        selectedPreset(value) ?: builtInPicturePresets().firstOrNull { presetColors(it.settings) == colors }
     }
 
     fun selectAppliedPreset(id: String, value: PictureSettings): Boolean = synchronized(lock) {
         val normalized = value.normalized()
-        val colors = normalized.colorsOnly()
-        val found = availablePresets().firstOrNull { it.id == id && it.settings == colors }
-        if (found == null || readCurrent() != normalized) return@synchronized false
+        val colors = presetColors(normalized)
+        val found = availablePresets().firstOrNull { it.id == id && presetColors(it.settings) == colors }
+        if (found == null || readCurrent().copy(redTone = 0) != normalized.copy(redTone = 0)) return@synchronized false
         preferences.edit().putString(SELECTED_KEY, found.id).apply()
         true
     }
@@ -37,10 +52,13 @@ internal class PicturePresetStore(private val preferences: SharedPreferences) {
 
     private fun availablePresets() = builtInPicturePresets() + lgInspiredPicturePresets() + list()
 
+    // Compare the visible color look without altering the serialized legacy value.
+    private fun presetColors(value: PictureSettings) = value.normalized().colorsOnly().copy(redTone = 0)
+
     private fun selectedPreset(value: PictureSettings): PicturePreset? {
         val id = preferences.all[SELECTED_KEY] as? String ?: return null
-        val colors = value.colorsOnly()
-        return availablePresets().firstOrNull { it.id == id && it.settings == colors }
+        val colors = presetColors(value)
+        return availablePresets().firstOrNull { it.id == id && presetColors(it.settings) == colors }
     }
 
     fun list(): List<PicturePreset> = synchronized(lock) {
@@ -65,6 +83,7 @@ internal class PicturePresetStore(private val preferences: SharedPreferences) {
         const val CURRENT_KEY = "picture_settings_v1"
         const val PRESETS_KEY = "picture_presets_v1"
         const val SELECTED_KEY = "picture_selected_preset_v1"
+        const val PLEZY_DEFAULT_MIGRATION_KEY = "picture_plezy_default_migrated_v1"
         val lock = Any()
     }
 }

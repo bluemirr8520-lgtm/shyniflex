@@ -5,6 +5,66 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class PicturePresetStoreTest {
+    @Test fun presetIdentityIgnoresLegacyRedWithoutChangingSavedPresetData() {
+        val preferences = MemoryPreferences()
+        val store = PicturePresetStore(preferences)
+        val saved = store.save("기존 설정", PictureSettings(4, 3, -2, redTone = -8))
+        val savedJson = preferences.getString("picture_presets_v1", null)
+        val active = PictureSettings(4, 3, -2, libraryShaderId = "plezy/nvscaler", redTone = 9)
+        store.writeCurrent(active)
+        assertTrue(store.selectAppliedPreset(saved.id, active))
+        assertEquals(saved, PicturePresetStore(preferences).currentPreset())
+        store.writeCurrent(active.copy(redTone = 12))
+        assertEquals(saved, PicturePresetStore(preferences).currentPreset())
+        assertEquals(savedJson, preferences.getString("picture_presets_v1", null))
+        assertEquals(-8, store.list().single().settings.redTone)
+        store.writeCurrent(active.copy(brightness = 5))
+        assertNull(store.currentPreset())
+    }
+
+    @Test fun builtinIdentityIgnoresLegacyRedButStillChecksOtherAxes() {
+        val store = PicturePresetStore(MemoryPreferences())
+        assertEquals("builtin_original", store.currentPreset(PictureSettings(redTone = -8))?.id)
+        assertNull(store.currentPreset(PictureSettings(brightness = 1, redTone = -8)))
+    }
+
+    @Test fun migrationChangesOnlyOldUnselectedDefaultsOnceAndKeepsPresets() {
+        for (old in listOf(PictureSettings(balanced = true),
+                PictureSettings(brightness = 8, redTone = -8, darkNoise = 1))) {
+            val preferences = MemoryPreferences()
+            val store = PicturePresetStore(preferences)
+            val saved = store.save("보관", PictureSettings(4, 3, -2, redTone = 9))
+            store.writeCurrent(old)
+            store.applyPlezyDefaultsOnce()
+            assertEquals(PictureSettings(), store.readCurrent())
+            assertEquals(listOf(saved), store.list())
+            store.writeCurrent(old)
+            PicturePresetStore(preferences).applyPlezyDefaultsOnce()
+            assertEquals(old, store.readCurrent())
+        }
+    }
+
+    @Test fun migrationPreservesExplicitPresetAndOtherUserSettings() {
+        val preferences = MemoryPreferences()
+        val store = PicturePresetStore(preferences)
+        val old = PictureSettings(balanced = true)
+        val saved = store.save("선택", old)
+        store.writeCurrent(old)
+        assertTrue(store.selectAppliedPreset(saved.id, old))
+        store.applyPlezyDefaultsOnce()
+        assertEquals(old, store.readCurrent())
+        assertEquals(saved, store.currentPreset())
+
+        for (custom in listOf(PictureSettings(4, 3, -2, redTone = -8),
+                PictureSettings(balanced = true, darkNoise = 2),
+                PictureSettings(balanced = true, libraryShaderId = "plezy/nvscaler"))) {
+            val other = PicturePresetStore(MemoryPreferences())
+            other.writeCurrent(custom)
+            other.applyPlezyDefaultsOnce()
+            assertEquals(custom, other.readCurrent())
+        }
+    }
+
     @Test fun originalShaderModeSurvivesReopenWithoutChangingColorPresetIdentity() {
         val preferences = MemoryPreferences()
         val store = PicturePresetStore(preferences)
@@ -23,7 +83,7 @@ class PicturePresetStoreTest {
     @Test fun onlyFreshStorageUsesBalancedDefaultsWithoutWritingPreferences() {
         val preferences = MemoryPreferences()
         val store = PicturePresetStore(preferences)
-        assertEquals(PictureSettings(balanced = true), store.readCurrent())
+        assertEquals(PictureSettings(), store.readCurrent())
         assertTrue(preferences.all.isEmpty())
         assertEquals(0, store.readCurrent().darkNoise)
     }
@@ -92,7 +152,7 @@ class PicturePresetStoreTest {
         val saved = store.save("보관할 설정", PictureSettings(-4, 5, 6, balanced = true))
         store.writeCurrent(PictureSettings(20, 10, 30, libraryShaderId = "plezy/nvscaler", darkNoise = 2))
         store.writeCurrent(defaultAndroidPicture)
-        assertEquals(PictureSettings(balanced = true), store.readCurrent())
+        assertEquals(PictureSettings(), store.readCurrent())
         store.writeCurrent(PictureSettings())
         assertEquals(PictureSettings(), store.readCurrent())
         assertEquals("builtin_original", store.currentPreset()?.id)

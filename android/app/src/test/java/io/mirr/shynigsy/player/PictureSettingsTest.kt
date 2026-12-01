@@ -73,7 +73,8 @@ class PictureSettingsTest {
     @Test fun neutralAndBoundedAdjustmentsRetainIndependentAxes() {
         assertTrue(PictureSettings().isNeutral)
         assertFalse(PictureSettings(saturation = -1).isNeutral)
-        assertFalse(PictureSettings(redTone = -8).isNeutral)
+        assertTrue(PictureSettings(redTone = -8).isNeutral)
+        assertFalse(PictureSettings(redTone = -8).requiresExoPictureHandling)
         assertEquals(30, PictureSettings(redTone = 99).normalized().redTone)
         val tinted = PictureSettings(8, 2, 3, redTone = -8)
         assertEquals(tinted, decodePictureSettings(encodePictureSettings(tinted)))

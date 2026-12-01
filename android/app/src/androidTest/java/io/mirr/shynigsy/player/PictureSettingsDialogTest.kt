@@ -99,16 +99,10 @@ class PictureSettingsDialogTest {
         }
         click("picture-optimized-default")
         scenario.onActivity {
-            assertEquals(PictureSettings(balanced = true), current)
+            assertEquals(PictureSettings(), current)
             assertEquals(defaultAndroidPicture, store.readCurrent())
             assertEquals(listOf(saved), store.list())
             assertTrue(view("picture-optimized-default").hasFocus())
-        }
-        click("picture-reset")
-        scenario.onActivity {
-            assertEquals(PictureSettings(), current)
-            assertEquals("builtin_original", store.currentPreset()?.id)
-            assertEquals(listOf(saved), store.list())
         }
     }
 
@@ -165,6 +159,10 @@ class PictureSettingsDialogTest {
         show()
         val originalWindow = helper.dialog.window
         val originalRow = onMainView("picture-brightness")
+        scenario.onActivity {
+            assertNull(originalWindow!!.decorView.findViewWithTag<View>("picture-red-tone"))
+            assertNull(originalWindow.decorView.findViewWithTag<View>("picture-reset"))
+        }
         press(KeyEvent.KEYCODE_DPAD_RIGHT)
         scenario.onActivity {
             assertEquals(PictureSettings(1, 0, 0), current)
@@ -181,10 +179,6 @@ class PictureSettingsDialogTest {
         press(KeyEvent.KEYCODE_DPAD_DOWN)
         scenario.onActivity { assertTrue(view("picture-saturation").hasFocus()) }
         press(KeyEvent.KEYCODE_DPAD_DOWN)
-        scenario.onActivity { assertTrue(view("picture-red-tone").hasFocus()) }
-        press(KeyEvent.KEYCODE_DPAD_LEFT)
-        scenario.onActivity { assertEquals(-1, current.redTone) }
-        press(KeyEvent.KEYCODE_DPAD_DOWN)
         scenario.onActivity { assertTrue(view("picture-library").hasFocus()) }
         press(KeyEvent.KEYCODE_DPAD_DOWN)
         scenario.onActivity { assertTrue(view("picture-shader-realtime").hasFocus()) }
@@ -193,7 +187,7 @@ class PictureSettingsDialogTest {
         press(KeyEvent.KEYCODE_DPAD_DOWN)
         scenario.onActivity { assertTrue(view("picture-optimized-default").hasFocus()) }
         press(KeyEvent.KEYCODE_DPAD_DOWN)
-        scenario.onActivity { assertTrue(view("picture-reset").hasFocus()) }
+        scenario.onActivity { assertTrue(view("picture-presets").hasFocus()) }
     }
 
     @Test fun darkNoiseSelectionPreservesTheExistingShaderAndCanBeTurnedOff() {
@@ -239,6 +233,8 @@ class PictureSettingsDialogTest {
         scenario.onActivity {
             assertTrue(helper.dialog.window!!.decorView.isInTouchMode)
             assertEquals(Gravity.BOTTOM, helper.dialog.window!!.attributes.gravity)
+            assertNull(helper.dialog.window!!.decorView.findViewWithTag<View>("picture-red-tone"))
+            assertNull(helper.dialog.window!!.decorView.findViewWithTag<View>("picture-reset"))
         }
 
         tap("picture-library")
@@ -266,7 +262,7 @@ class PictureSettingsDialogTest {
         }
     }
 
-    @Test fun colorPresetsPreserveTheSelectedPlezyShaderAndOriginalResetClearsIt() {
+    @Test fun colorPresetsPreserveTheSelectedPlezyShader() {
         current = PictureSettings(libraryShaderId = "plezy/artcnn_c4f16_dn")
         show()
         click("picture-presets")
@@ -276,8 +272,7 @@ class PictureSettingsDialogTest {
             assertEquals(vivid.settings.copy(libraryShaderId = "plezy/artcnn_c4f16_dn"), current)
             assertEquals(vivid, store.currentPreset())
         }
-        click("picture-reset")
-        scenario.onActivity { assertEquals(PictureSettings(), store.readCurrent()) }
+        scenario.onActivity { assertNull(helper.dialog.window!!.decorView.findViewWithTag<View>("picture-reset")) }
     }
 
     @Test fun staleOpeningConfirmAndPresetFocusNeverApplyAnImageChange() {
@@ -334,7 +329,8 @@ class PictureSettingsDialogTest {
             assertEquals("현재 프리셋 · 필름메이커", (view("picture-selected-preset") as TextView).text.toString())
             assertEquals(listOf(saved), store.list())
         }
-        click("picture-reset")
+        click("picture-presets")
+        click("picture-builtin-builtin_original")
         scenario.onActivity {
             assertEquals(PictureSettings(), current)
             assertEquals("builtin_original", store.currentPreset()?.id)
