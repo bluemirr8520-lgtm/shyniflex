@@ -198,8 +198,30 @@ class MpvShaderChainTest {
         } finally { chain.close() }
     }
 
-    @Test fun measuredShieldPolicyMatchesTheActualUpscalerConditionsAndAcceptsCroppedFhd() {
-        val flow = MpvShaderPerformance(shieldTegra = true)
+    @Test fun lightweightStartupNeverReadsHeavyAssetsAndRepeatedSelectionsDoNotReapply() {
+        val ids = listOf(PLEZY_NVSCALER_ID, "plezy/artcnn_c4f32_dn", "plezy/anime4k_hq_modeA")
+        var opened = 0
+        val chain = MpvShaderChain(folder.root, { if (it in ids) listOf(first, second) else emptyList() },
+            { opened++; assets.getValue(it).byteInputStream() }, { MpvShaderGpu() },
+            { posted.add(it) }, { applied.add(it) }, { failed.add(it) })
+        try {
+            for (id in ids) {
+                chain.select(id, useRealtime = true); next().invoke()
+                assertTrue(applied.last().single().readText().contains("Android realtime luminance detail"))
+                val count = applied.size
+                repeat(10) { chain.select(id, useRealtime = true) }
+                assertEquals(count, applied.size)
+                assertNull(posted.poll())
+            }
+            assertEquals(0, opened)
+            chain.select(ids.last(), useRealtime = false); next().invoke()
+            assertEquals(2, opened)
+            assertEquals(listOf("first", "second"), applied.last().map { it.readText() })
+            assertTrue(failed.isEmpty())
+        } finally { chain.close() }
+    }
+
+    @Test fun realtimePolicyKeepsInactiveUpscalersOffAndAcceptsCroppedFhd() {
         val native = ShaderFrameSize(1920, 1080, 1920, 1080)
         val up = native.copy(outputWidth = 3840, outputHeight = 2160)
         assertTrue(native.allPassesInactive("plezy/artcnn_c4f32_dn", mayCropOrZoom = false))
@@ -208,36 +230,26 @@ class MpvShaderChainTest {
         assertFalse(up.allPassesInactive("plezy/nvscaler", mayCropOrZoom = false))
         val upscale = listOf("plezy/nvscaler", "plezy/artcnn_c4f32_ds", "plezy/anime4k_hq_modeC")
         for (id in upscale) {
-            assertFalse(flow.select(id, native, 0))
-            assertTrue(flow.select(id, up, 0))
+            assertEquals(id.startsWith("plezy/anime4k_"), shouldUseRealtimeShader(id, native, true))
+            assertTrue(shouldUseRealtimeShader(id, up, true))
+            assertTrue(shouldUseRealtimeShader(id, native, true, mayCropOrZoom = true))
         }
-        assertTrue(flow.select("plezy/anime4k_fast_modeAA", native.copy(height=800), 0))
-        assertFalse(flow.select("plezy/anime4k_fast_modeAA", ShaderFrameSize(640,480,1280,720), 0))
-        assertFalse(flow.select(null, up, 0))
-        assertFalse(flow.needsSamples)
+        assertTrue(shouldUseRealtimeShader("plezy/anime4k_fast_modeAA", native.copy(height=800), true))
+        assertTrue(shouldUseRealtimeShader("plezy/anime4k_fast_modeAA", ShaderFrameSize(640,480,1280,720), true))
+        assertFalse(shouldUseRealtimeShader(null, up, true))
+        assertFalse(shouldUseRealtimeShader("unknown", up, true))
+        assertFalse(shouldUseRealtimeShader(PLEZY_NVSCALER_ID, ShaderFrameSize(0, 0, 2400, 1080), true))
     }
 
-    @Test fun otherGpusKeepTheFullPresetUntilTwoPlayingWindowsDropFrames() {
-        val flow = MpvShaderPerformance(shieldTegra = false)
-        val id = "plezy/anime4k_hq_modeA"
-        val native = ShaderFrameSize(1920, 1080, 1920, 1080)
-        assertFalse(flow.select(id, native, 0))
-        assertTrue(flow.needsSamples)
-        assertFalse(flow.observe(2000, 10, 30.0)) // ignore compile/startup
-        assertFalse(flow.observe(4000, 45, 30.0))
-        flow.restartSample(4500) // seek/rebuffer
-        assertFalse(flow.observe(6500, 60, 30.0))
-        assertFalse(flow.observe(8500, 75, 30.0))
-        assertFalse(flow.observe(10500, 77, 30.0)) // recovered in the next window
-        assertFalse(flow.observe(12500, 89, 30.0))
-        assertTrue(flow.observe(14500, 103, 30.0))
-        assertTrue(flow.select(id, native, 15000))
-        assertFalse(flow.needsSamples)
-        assertFalse(flow.select(id, native.copy(outputWidth=1280), 16000))
-        assertTrue(flow.select(id, native, 17000))
-        flow.rejectRealtimePath()
-        assertFalse(flow.select(id, native, 18000))
-        assertFalse(flow.needsSamples)
+    @Test fun everyShaderStartsLightAt480And720AndExplicitOriginalNeverChangesMode() {
+        val shaders = listOf(PLEZY_NVSCALER_ID, "plezy/artcnn_c4f32_dn", "plezy/artcnn_c4f16_ds",
+            "plezy/anime4k_hq_modeA", "plezy/anime4k_hq_modeC")
+        val geometries = listOf(ShaderFrameSize(854, 480, 2400, 1080), ShaderFrameSize(1280, 720, 1920, 1080),
+            ShaderFrameSize(854, 480, 1080, 2400), ShaderFrameSize(1920, 1080, 3840, 2160))
+        for (id in shaders) for (size in geometries) repeat(3) {
+            assertTrue(shouldUseRealtimeShader(id, size, enabled = true))
+            assertFalse(shouldUseRealtimeShader(id, size, enabled = false))
+        }
     }
 
     @Test fun redBalanceChangesOnlyKnownSdrAndResumesWhenTheStreamChangesBack() {

@@ -155,6 +155,12 @@ internal class PictureSettingsDialog(
         adjustment("붉은색", "picture-red-tone", RED_TONE_RANGE, { it.redTone }) { next, amount -> next.copy(redTone = amount) }
         val selected = value.libraryShaderId?.let { shaderCatalog.find(it) }
         action(selected?.let { shaderLabel(it, "셰이더 · ${it.label}") } ?: "셰이더 · 끔", "picture-library") { showShaderLibrary() }
+        action("실시간 최적화 · ${if (value.shaderRealtime) "켬" else "끔 (원본 셰이더)"}", "picture-shader-realtime") {
+            apply(value.copy(shaderRealtime = !value.shaderRealtime), store.currentPreset(value)?.id)
+            showControls("picture-shader-realtime")
+        }
+        content.addView(text("켜면 선택한 셰이더를 가벼운 보정으로 재생합니다. 끄면 원본 셰이더를 적용하며 로딩이나 끊김이 생길 수 있습니다.",
+            12f, secondary = true), matchWrap())
         action("어두운 화면 노이즈 · ${listOf("끔", "약하게", "강하게")[value.darkNoise]}", "picture-dark-noise") { showDarkNoise() }
         action("최적화 기본값 적용", "picture-optimized-default") {
             apply(defaultAndroidPicture); showControls("picture-optimized-default")
@@ -354,7 +360,8 @@ internal class PictureSettingsDialog(
     }
 
     private fun applyColorPreset(preset: PicturePreset) {
-        apply(preset.settings.copy(libraryShaderId = value.libraryShaderId, darkNoise = value.darkNoise), preset.id)
+        apply(preset.settings.copy(libraryShaderId = value.libraryShaderId, darkNoise = value.darkNoise,
+            shaderRealtime = value.shaderRealtime), preset.id)
         showControls("picture-presets")
     }
 
@@ -378,7 +385,7 @@ internal class PictureSettingsDialog(
     }
 
     private fun addRealtimeLabel() {
-        realtimeLabel = text("현재 영상은 끊김을 줄이기 위해 경량 셰이더로 재생 중입니다.", 12f, secondary = true).apply {
+        realtimeLabel = text("실시간 최적화 적용 중 · 원본 셰이더 대신 경량 보정으로 재생합니다.", 12f, secondary = true).apply {
             tag = "picture-realtime-shader"
             setPadding(dp(4), 0, dp(4), dp(8))
             visibility = if (realtimeShader) View.VISIBLE else View.GONE
