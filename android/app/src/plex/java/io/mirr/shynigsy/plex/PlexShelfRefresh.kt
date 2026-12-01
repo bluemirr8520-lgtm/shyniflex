@@ -2,13 +2,14 @@ package io.mirr.shynigsy.plex
 
 import java.io.IOException
 
-/** PMS may cap page size. Keep the loaded prefix intact until its replacement is complete. */
+/** PMS may cap page size. Refresh only the visible window, including an index jump's starting offset. */
 internal suspend fun refreshPlexShelfPrefix(
     current: PlexPage.Shelf,
     read: suspend (PlexPage.Shelf, Boolean, Int) -> PlexPage.Shelf,
 ): PlexPage.Shelf {
-    val target = current.nextOffset.coerceAtLeast(60)
-    var latest = read(current, false, target)
+    val loadedCount = (current.nextOffset - current.startOffset).coerceAtLeast(60)
+    val target = current.startOffset.toLong().plus(loadedCount).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+    var latest = read(current, false, loadedCount)
     while (latest.hasMore && latest.nextOffset < target) {
         val next = read(latest, true, (target - latest.nextOffset).coerceAtLeast(60))
         if (next.nextOffset <= latest.nextOffset) throw IOException("라이브러리 다음 목록을 확인하지 못했습니다.")

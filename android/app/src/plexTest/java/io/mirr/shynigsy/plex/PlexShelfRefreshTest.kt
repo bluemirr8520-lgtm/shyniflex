@@ -11,6 +11,26 @@ class PlexShelfRefreshTest {
     private val library = Library(1, "Library", "movie")
     private fun rows(start: Int, end: Int) = (start until end).map { MediaItem(it + 1, 1, "Item $it", "movie") }
 
+    @Test fun indexJumpRefreshOnlyReadsItsLoadedWindowAndPreservesTheScrollRevision() = runBlocking {
+        val original = PlexPage.Shelf(library, rows(9_000, 9_120), 9_120, true, 10_000,
+            startOffset = 9_000, indexJumpRevision = 3)
+        val starts = mutableListOf<Int>()
+        val sizes = mutableListOf<Int>()
+        val refreshed = refreshPlexShelfPrefix(original) { shelf, append, requested ->
+            val start = if (append) shelf.nextOffset else shelf.startOffset
+            starts += start
+            sizes += requested
+            val end = start + 60
+            shelf.copy(items = (if (append) shelf.items else emptyList()) + rows(start, end),
+                nextOffset = end, hasMore = true)
+        }
+        assertEquals(listOf(9_000, 9_060), starts)
+        assertEquals(listOf(120, 60), sizes)
+        assertEquals(original.items, refreshed.items)
+        assertEquals(3, refreshed.indexJumpRevision)
+        assertEquals(9_000, refreshed.startOffset)
+    }
+
     @Test fun cappedServerPagesPreserveTheFullScrolledPrefix() = runBlocking {
         val original = PlexPage.Shelf(library, rows(0, 180), 180, true, 300)
         val requests = mutableListOf<Pair<Boolean, Int>>()

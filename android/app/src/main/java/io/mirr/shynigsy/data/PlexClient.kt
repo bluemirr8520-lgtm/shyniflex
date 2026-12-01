@@ -108,7 +108,7 @@ class PlexClient(server: String, token: String, deviceId: String) {
                             val text = if (maximumResponseBytes == null) body?.string().orEmpty() else {
                                 val source = body?.source() ?: throw IOException("Plex 응답을 읽지 못했습니다.")
                                 if (body.contentLength() > maximumResponseBytes || source.request(maximumResponseBytes + 1))
-                                    throw IOException("Plex 배우 목록이 응답 제한을 초과했습니다.")
+                                    throw IOException("Plex 목록이 응답 제한을 초과했습니다.")
                                 source.readUtf8()
                             }
                             JSONObject(text).getJSONObject("MediaContainer").apply {
@@ -147,6 +147,104 @@ class PlexClient(server: String, token: String, deviceId: String) {
         watchFilter: LibraryWatchFilter = LibraryWatchFilter.ALL, title: String = "",
         searchPeople: Boolean = false): PlexLibraryPage {
         require(offset >= 0 && limit > 0)
+        val query = paging(offset, limit).toMutableMap().apply {
+            putAll(libraryQuery(library, contentType, sort, watchFilter, title))
+        }
+        val personSearch = if (searchPeople && title.isNotBlank() &&
+            contentType in setOf(LibraryContentType.MOVIES, LibraryContentType.SHOWS)) libraryPersonSearchPath(library, title.trim()) else null
+        val personPath = personSearch?.path
+        if (personPath != null) query.remove("title")
+        val container = request(personPath ?: "/library/sections/${library.id}/all", query)
+        val rows = container.rows("Metadata")
+        val items = rows.mapNotNull { mediaItem(it, library.id) }
+        val count = container.optInt("size", rows.size)
+        val end = offset + count
+        val total = container.optInt("totalSize", if (count == limit && container.has("offset")) end + 1 else end)
+        return PlexLibraryPage(items, total, end, personSearchIncomplete = personSearch?.incomplete == true)
+    }
+
+    /** PMS supplies counts for the entire authorized catalog, without downloading its media rows. */
+    suspend fun titleIndex(library: Library,
+        contentType: LibraryContentType = LibraryContentType.defaultFor(library),
+        watchFilter: LibraryWatchFilter = LibraryWatchFilter.ALL, title: String = "",
+        searchPeople: Boolean = false): List<LibraryTitleIndexEntry> =
+        titleIndexSnapshot(library, contentType, watchFilter, title, searchPeople).entries
+
+    internal suspend fun titleIndexSnapshot(library: Library,
+        contentType: LibraryContentType = LibraryContentType.defaultFor(library),
+        watchFilter: LibraryWatchFilter = LibraryWatchFilter.ALL, title: String = "",
+        searchPeople: Boolean = false): PlexTitleIndexSnapshot {
+        val query = libraryQuery(library, contentType, LibrarySort.TITLE_ASC, watchFilter, title)
+        val people = if (searchPeople && title.isNotBlank() &&
+            contentType in setOf(LibraryContentType.MOVIES, LibraryContentType.SHOWS))
+            libraryPersonSearchPath(library, title.trim()) else null
+        if (people?.incomplete == true) throw IOException("검색 범위를 확인하지 못했습니다. 다시 시도해 주세요.")
+        val personPath = people?.path
+        if (personPath != null) query.remove("title")
+        fun path(endpoint: String): String {
+            val indexUrl = requireNotNull(resource("/library/sections/${library.id}/$endpoint"))
+            // Retain the title/person OR group, including repeated push/or query parameters.
+            return if (personPath == null) indexUrl.toString() else requireNotNull(resource(personPath))
+                .newBuilder().encodedPath(indexUrl.encodedPath).build().toString()
+        }
+        val container = try {
+            request(path("firstCharacter"), query, maximumResponseBytes = 1_048_576)
+        } catch (failure: PlexRequestException) {
+            if (failure.status != 404) throw failure
+            request(path("firstCharacters"), query, maximumResponseBytes = 1_048_576)
+        }
+        val entries = plexTitleIndexEntries(container)
+        return PlexTitleIndexSnapshot(entries, plexTitleIndexUnknownRanges(container),
+            entries.sumOf { it.count ?: 0 }, path("all"), query.toMap())
+    }
+
+    /** Some PMS locales group Hangul under '#'. Read only that bounded interval's sort titles. */
+    internal suspend fun refineTitleIndex(snapshot: PlexTitleIndexSnapshot): List<LibraryTitleIndexEntry>? {
+        val ranges = snapshot.unknownRanges
+        if (ranges.isEmpty()) return snapshot.entries
+        if (ranges.sumOf { it.count.toLong() } > 1_000L || ranges.sumOf { (it.count + 199) / 200 } > 5)
+            return null
+        val discovered = LinkedHashMap<String, LibraryTitleIndexEntry>()
+        var requests = 0
+        for (range in ranges) {
+            var offset = range.offset
+            val end = range.offset + range.count
+            while (offset < end) {
+                if (++requests > 5) return null
+                val limit = minOf(200, end - offset)
+                val query = snapshot.query + paging(offset, limit) + mapOf(
+                    "includeFields" to "ratingKey,title,titleSort",
+                    "excludeElements" to "Media,Genre,Director,Role,Writer,Country,Collection,Guid,Chapter",
+                )
+                val container = request(snapshot.queryPath, query, maximumResponseBytes = 1_048_576)
+                val rows = container.rows("Metadata")
+                if (rows.isEmpty() || rows.size > limit || container.optInt("size", rows.size) != rows.size ||
+                    container.optInt("offset", offset) != offset ||
+                    container.optInt("totalSize", snapshot.total) != snapshot.total) return null
+                rows.forEachIndexed { index, row ->
+                    val title = row.optString("titleSort").ifBlank { row.optString("title") }
+                    if (title.isBlank()) return null
+                    // PMS titleSort is authoritative here: it may intentionally differ from the visible title.
+                    val label = titleIndexLabel(title)
+                    val previous = discovered[label]
+                    discovered[label] = previous?.copy(count = (previous.count ?: 0) + 1)
+                        ?: LibraryTitleIndexEntry(label, label, offset + index, 1)
+                }
+                offset += rows.size
+            }
+        }
+        // Nothing is published until every unknown interval has been read, so partial results
+        // can never claim that a missing Hangul letter has no titles in the library.
+        snapshot.entries.filter { it.key != "#" }.forEach { known ->
+            val extra = discovered[known.key]
+            discovered[known.key] = if (extra == null) known else known.copy(
+                offset = minOf(known.offset, extra.offset), count = (known.count ?: 0) + (extra.count ?: 0))
+        }
+        return libraryTitleIndexLabels.mapNotNull(discovered::get)
+    }
+
+    private fun libraryQuery(library: Library, contentType: LibraryContentType, sort: LibrarySort,
+        watchFilter: LibraryWatchFilter, title: String): MutableMap<String, String> {
         require(contentType in LibraryContentType.availableFor(library))
         val type = when (contentType) {
             LibraryContentType.MOVIES -> "1"
@@ -165,7 +263,7 @@ class PlexClient(server: String, token: String, deviceId: String) {
             LibrarySort.RATING -> "rating:desc"
             LibrarySort.LATEST_EPISODE -> if (contentType == LibraryContentType.SHOWS) "episode.addedAt:desc" else "addedAt:desc"
         }
-        val query = paging(offset, limit).toMutableMap().apply {
+        return mutableMapOf<String, String>().apply {
             put("type", type)
             put("sort", order)
             put("includeCollections", "0")
@@ -177,17 +275,6 @@ class PlexClient(server: String, token: String, deviceId: String) {
                 LibraryWatchFilter.ALL -> Unit
             }
         }
-        val personSearch = if (searchPeople && title.isNotBlank() &&
-            contentType in setOf(LibraryContentType.MOVIES, LibraryContentType.SHOWS)) libraryPersonSearchPath(library, title.trim()) else null
-        val personPath = personSearch?.path
-        if (personPath != null) query.remove("title")
-        val container = request(personPath ?: "/library/sections/${library.id}/all", query)
-        val rows = container.rows("Metadata")
-        val items = rows.mapNotNull { mediaItem(it, library.id) }
-        val count = container.optInt("size", rows.size)
-        val end = offset + count
-        val total = container.optInt("totalSize", if (count == limit && container.has("offset")) end + 1 else end)
-        return PlexLibraryPage(items, total, end, personSearchIncomplete = personSearch?.incomplete == true)
     }
 
     private suspend fun allChildren(id: Int, libraryId: Int): List<MediaItem> {

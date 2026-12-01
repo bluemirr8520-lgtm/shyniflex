@@ -49,7 +49,11 @@ internal fun PlexCinemaHome(appName: String, home: PlexPage.Home, model: PlexBro
 @Composable
 internal fun PlexCatalog(shelf: PlexPage.Shelf, model: PlexBrowseModel, onWatch: (MediaItem) -> Unit) {
     val tv = LocalContext.current.isTelevision()
-    val dataset = listOf(shelf.library.id, shelf.sort, shelf.contentType, shelf.watchFilter, shelf.query)
+    val dataset = listOf(shelf.library.id, shelf.sort, shelf.contentType, shelf.watchFilter, shelf.query,
+        shelf.startOffset, shelf.indexJumpRevision)
+    model.libraryIndex?.let { index ->
+        LibraryTitleIndexDialog(index, model::jumpLibraryIndex, model::openLibraryIndex, model::dismissLibraryIndex)
+    }
     key(dataset) {
         val grid = rememberLazyGridState()
         val initial = remember { FocusRequester() }
@@ -62,7 +66,7 @@ internal fun PlexCatalog(shelf: PlexPage.Shelf, model: PlexBrowseModel, onWatch:
                 requested = runCatching { initial.requestFocus() }.getOrDefault(false)
             }
         }
-        LibraryAutoLoad(grid, dataset, shelf.nextOffset, shelf.items.size, shelf.total, model.busy,
+        LibraryAutoLoad(grid, dataset, shelf.nextOffset, shelf.items.size, shelf.total, model.busy || model.libraryIndex != null,
             model.error != null, model::loadMore)
         LazyVerticalGrid(GridCells.Adaptive(if (tv) 152.dp else 114.dp), state = grid,
             contentPadding = PaddingValues(16.dp), horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -72,11 +76,15 @@ internal fun PlexCatalog(shelf: PlexPage.Shelf, model: PlexBrowseModel, onWatch:
                     PlexLibraryToolbar(shelf.library, shelf.sort, shelf.contentType, model.busy, false,
                         onSort = { model.setLibraryOptions(sort = it) },
                         onContentType = { model.setLibraryOptions(contentType = it) },
-                        firstControlModifier = if (target == null) Modifier.focusRequester(initial) else Modifier)
+                        firstControlModifier = if (target == null) Modifier.focusRequester(initial) else Modifier,
+                        onIndex = model::openLibraryIndex)
                     CatalogFilters(shelf, model)
                 }
             }
-            item(span = { GridItemSpan(maxLineSpan) }) { Text("${shelf.total}개", style = MaterialTheme.typography.titleMedium) }
+            item(span = { GridItemSpan(maxLineSpan) }) {
+                Text(if (shelf.startOffset > 0) "총 ${shelf.total}개 · ${shelf.startOffset + 1}번째부터" else "${shelf.total}개",
+                    style = MaterialTheme.typography.titleMedium)
+            }
             if (shelf.personSearchIncomplete) item(span = { GridItemSpan(maxLineSpan) }) {
                 Column {
                     Text("인물 검색을 완료하지 못했습니다. 확인된 결과를 표시합니다.", color = MaterialTheme.colorScheme.onSurfaceVariant)
