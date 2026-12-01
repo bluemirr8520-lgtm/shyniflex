@@ -32,7 +32,7 @@ class ExoPictureEffectsTest {
             apply(PictureSettings(contrast = 50), floatArrayOf(.25f, .5f, .75f)), .00001f)
     }
 
-    @Test fun defaultRedCorrectionReducesARedCastWithoutTintingNeutralHighlights() {
+    @Test fun manualRedCorrectionReducesARedCastWithoutTintingNeutralHighlights() {
         val redOnly = PictureSettings(redTone = -8)
         val lifted = redOnly.copy(brightness = 8)
         val sample = floatArrayOf(.8f, .4f, .2f)
@@ -124,7 +124,7 @@ class ExoPictureEffectsTest {
         }
         assertFalse(shouldCheckExoPictureRoute(noiseOnly, ExoPictureUnsupportedReason.DRM, first, first))
         assertTrue(shouldCheckExoPictureRoute(noiseOnly, ExoPictureUnsupportedReason.DRM, second, first))
-        assertFalse(shouldCheckExoPictureRoute(noiseOnly, ExoPictureUnsupportedReason.HDR, second, first))
+        assertTrue(shouldCheckExoPictureRoute(noiseOnly, ExoPictureUnsupportedReason.HDR, second, first))
         assertTrue(exoPictureEffectsBypassed(first, first))
         assertFalse(exoPictureEffectsBypassed(second, first))
     }
@@ -155,12 +155,17 @@ class ExoPictureEffectsTest {
             assertNull(exoPictureAspectRatio(valid.buildUpon().setPixelWidthHeightRatio(pixelRatio).build()))
         }
     }
-    @Test fun manualHdrBypassKeepsOnlyUnprotectedHdrWithoutLibraryShader() {
-        assertTrue(manualExoMayBypassHdrColor(true, ExoPictureUnsupportedReason.HDR, false))
-        assertFalse(manualExoMayBypassHdrColor(false, ExoPictureUnsupportedReason.HDR, false))
-        assertFalse(manualExoMayBypassHdrColor(true, ExoPictureUnsupportedReason.HDR, true))
-        assertFalse(manualExoMayBypassHdrColor(true, ExoPictureUnsupportedReason.DRM, false))
-        assertFalse(manualExoMayBypassHdrColor(true, ExoPictureUnsupportedReason.DOLBY_VISION, false))
-        assertFalse(manualExoMayBypassHdrColor(true, null, false))
+    @Test fun balancedUsesSpatialPassWithoutChangingColorMatrixAndIsBypassedForHdr() {
+        val balanced = PictureSettings(balanced = true)
+        assertArrayEquals(identity, exoPictureColorMatrix(balanced), 0f)
+        assertFalse(balanced.requiresExoPictureHandling)
+        for (reason in ExoPictureUnsupportedReason.values()) {
+            assertTrue(shouldCheckExoPictureRoute(balanced, reason, "title", null))
+            assertFalse(shouldCheckExoPictureRoute(balanced, reason, "title", "title"))
+        }
+        assertFalse(shouldCheckExoPictureRoute(balanced, null, "title", null))
+        assertFalse(exoNoiseFragmentShader(true).contains("balancedSdr"))
+        assertFalse(exoNoiseFragmentShader(true).contains("uStrength"))
+        assertTrue(exoNoiseFragmentShader(false).contains(BALANCED_SDR_GLSL))
     }
 }

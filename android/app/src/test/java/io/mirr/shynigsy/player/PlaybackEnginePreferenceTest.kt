@@ -44,12 +44,11 @@ class PlaybackEnginePreferenceTest {
         assertFalse(manuallyExtractedTracksSafe(listOf(video, audio, text), false, true))
     }
 
-    @Test fun manualExoIgnoresInBandTextOnlyForExplicitOffOrLoadedOverlay() {
-        assertTrue(manualExoMayIgnoreInBandText(false, true, false))
-        assertTrue(manualExoMayIgnoreInBandText(true, true, true))
-        assertFalse(manualExoMayIgnoreInBandText(false, false, false))
-        assertFalse(manualExoMayIgnoreInBandText(true, true, false))
-        assertTrue(manualExoMayIgnoreInBandText(true, false, true))
+    @Test fun manualExoIgnoresInBandTextOnlyWhenDisabledOrReplacedByLoadedOverlay() {
+        assertTrue(manualExoMayIgnoreInBandText(false, false))
+        assertTrue(manualExoMayIgnoreInBandText(false, true))
+        assertTrue(manualExoMayIgnoreInBandText(true, true))
+        assertFalse(manualExoMayIgnoreInBandText(true, false))
         val video = ExtractedTrack(C.TRACK_TYPE_VIDEO, MimeTypes.VIDEO_H265, true, true)
         val audio = ExtractedTrack(C.TRACK_TYPE_AUDIO, MimeTypes.AUDIO_E_AC3, true, true)
         val bitmap = ExtractedTrack(C.TRACK_TYPE_TEXT, MimeTypes.APPLICATION_PGS, false, false)

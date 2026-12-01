@@ -37,7 +37,6 @@ internal class PictureSettingsDialog(
     private val current: () -> PictureSettings,
     private val onApply: (PictureSettings) -> Unit,
     private val supportNote: () -> String? = { null },
-    private val hdrStyleActive: () -> Boolean = { false },
 ) {
     private val colors = CinemaAppearancePreferences(context).read().let {
         cinemaColorScheme(androidx.compose.ui.graphics.Color(it.backgroundArgb), it.style)
@@ -52,7 +51,6 @@ internal class PictureSettingsDialog(
     private var realtimeLabel: TextView? = null
     private var supportLabel: TextView? = null
     private var selectedPresetLabel: TextView? = null
-    private var controlsVisible = false
     private val focusRows = mutableListOf<View>()
     private val content = LinearLayout(context).apply {
         orientation = LinearLayout.VERTICAL
@@ -101,7 +99,7 @@ internal class PictureSettingsDialog(
             clearFlags(WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM)
             setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
         }
-        focus(if (hdrStyleActive()) "picture-hdr-style" else "picture-brightness")
+        focus("picture-brightness")
     }
 
     fun dismiss() {
@@ -112,7 +110,6 @@ internal class PictureSettingsDialog(
     }
 
     private fun beginPage(title: String? = null, note: String? = null) {
-        controlsVisible = false
         hideKeyboard()
         libraryBack = null
         generation++
@@ -136,7 +133,6 @@ internal class PictureSettingsDialog(
         value = current().normalized()
         beginPage("영상 화면 설정", "밝기·대비·채도·붉은색을 조절하고 셰이더를 선택합니다." +
             if (television) "\n좌우로 조절 · 위아래로 이동" else "\n설정은 기기에 자동 저장합니다.")
-        controlsVisible = true
         supportLabel = text("", 12f, secondary = true).apply {
             tag = "picture-support-note"; setPadding(dp(4), 0, dp(4), dp(8))
             content.addView(this, matchWrap())
@@ -148,25 +144,28 @@ internal class PictureSettingsDialog(
             content.addView(this, matchWrap())
         }
         refreshSelectedPreset()
-        val hdrActive = hdrStyleActive()
-        if (hdrActive) content.addView(text("HDR 스타일 적용 중: 밝기 +5 · 대비 0 · 채도 -15. 아래 값은 기본 설정입니다. 직접 조절하려면 HDR 스타일을 끄세요.", 12f, secondary = true), matchWrap())
-        adjustment("밝기", "picture-brightness", -50..50, { it.brightness }, !hdrActive) { next, amount -> next.copy(brightness = amount) }
-        adjustment("대비 (농도)", "picture-contrast", -50..50, { it.contrast }, !hdrActive) { next, amount -> next.copy(contrast = amount) }
-        adjustment("채도", "picture-saturation", -100..100, { it.saturation }, !hdrActive) { next, amount -> next.copy(saturation = amount) }
-        adjustment("붉은색", "picture-red-tone", RED_TONE_RANGE, { it.redTone }, !hdrActive) { next, amount -> next.copy(redTone = amount) }
-        action("HDR 스타일 · ${if (value.hdrStyle) "켬" else "끔"}", "picture-hdr-style") {
-            apply(value.copy(hdrStyle = !value.hdrStyle), store.currentPreset(value)?.id); showControls("picture-hdr-style")
+        action("균형 보정 · ${if (value.balanced) "켬" else "끔"}", "picture-balanced") {
+            apply(value.copy(balanced = !value.balanced)); showControls("picture-balanced")
         }
+        content.addView(text("균형 보정은 SDR의 중간 밝기와 세부를 약하게 보완하고 자연스러운 색감을 유지합니다. HDR에는 적용하지 않습니다.",
+            12f, secondary = true), matchWrap())
+        adjustment("밝기", "picture-brightness", -50..50, { it.brightness }) { next, amount -> next.copy(brightness = amount) }
+        adjustment("대비 (농도)", "picture-contrast", -50..50, { it.contrast }) { next, amount -> next.copy(contrast = amount) }
+        adjustment("채도", "picture-saturation", -100..100, { it.saturation }) { next, amount -> next.copy(saturation = amount) }
+        adjustment("붉은색", "picture-red-tone", RED_TONE_RANGE, { it.redTone }) { next, amount -> next.copy(redTone = amount) }
         val selected = value.libraryShaderId?.let { shaderCatalog.find(it) }
         action(selected?.let { shaderLabel(it, "셰이더 · ${it.label}") } ?: "셰이더 · 끔", "picture-library") { showShaderLibrary() }
         action("어두운 화면 노이즈 · ${listOf("끔", "약하게", "강하게")[value.darkNoise]}", "picture-dark-noise") { showDarkNoise() }
+        action("최적화 기본값 적용", "picture-optimized-default") {
+            apply(defaultAndroidPicture); showControls("picture-optimized-default")
+        }
         action("원본으로 되돌리기", "picture-reset") {
             apply(PictureSettings(), "builtin_original"); showControls("picture-reset")
         }
         action("프리셋 불러오기·관리", "picture-presets") { showPresets() }
         action("현재 설정 저장", "picture-save-current") { showNameEditor(null, value) }
         action("닫기", "picture-close") { dismiss() }
-        finishPage(if (hdrActive && focusTag in setOf("picture-brightness", "picture-contrast", "picture-saturation", "picture-red-tone")) "picture-hdr-style" else focusTag)
+        finishPage(focusTag)
     }
 
     private fun showDarkNoise() {
@@ -218,10 +217,6 @@ internal class PictureSettingsDialog(
         if (dialog.isShowing && !dismissed) showControls("picture-library")
     }
 
-    fun refreshHdrStyle() {
-        if (dialog.isShowing && !dismissed && controlsVisible) showControls("picture-hdr-style")
-    }
-
     private fun adjustment(label: String, tagName: String, range: IntRange,
         read: (PictureSettings) -> Int, enabled: Boolean = true, change: (PictureSettings, Int) -> PictureSettings) {
         val valueText = text(signed(read(value)), 14f).apply { gravity = Gravity.CENTER; tag = "$tagName-value" }
@@ -235,7 +230,6 @@ internal class PictureSettingsDialog(
         }
         fun updateDescription() { row.contentDescription = "$label, ${signed(read(value))}, 좌우로 조절" }
         fun changeBy(delta: Int) {
-            if (hdrStyleActive()) { showControls("picture-hdr-style"); return }
             val next = (read(value) + delta).coerceIn(range)
             if (next == read(value)) return
             apply(change(value, next))
@@ -360,8 +354,7 @@ internal class PictureSettingsDialog(
     }
 
     private fun applyColorPreset(preset: PicturePreset) {
-        apply(preset.settings.copy(libraryShaderId = value.libraryShaderId, darkNoise = value.darkNoise,
-            hdrStyle = value.hdrStyle && !hdrStyleActive()), preset.id)
+        apply(preset.settings.copy(libraryShaderId = value.libraryShaderId, darkNoise = value.darkNoise), preset.id)
         showControls("picture-presets")
     }
 
@@ -473,7 +466,8 @@ internal class PictureSettingsDialog(
     }
 
     private fun summary(settings: PictureSettings) =
-        "밝기 ${signed(settings.brightness)} · 대비 ${signed(settings.contrast)} · 채도 ${signed(settings.saturation)} · 붉은색 ${signed(settings.redTone)}"
+        "밝기 ${signed(settings.brightness)} · 대비 ${signed(settings.contrast)} · 채도 ${signed(settings.saturation)} · 붉은색 ${signed(settings.redTone)}" +
+            " · 균형 보정 ${if (settings.balanced) "켬" else "끔"}"
     private fun signed(value: Int) = if (value > 0) "+$value" else "$value"
     private fun dp(value: Int) = (value * context.resources.displayMetrics.density).toInt()
     private fun matchWrap() = LinearLayout.LayoutParams(-1, -2)

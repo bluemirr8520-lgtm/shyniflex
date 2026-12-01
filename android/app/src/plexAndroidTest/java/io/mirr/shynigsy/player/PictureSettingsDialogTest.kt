@@ -1,0 +1,451 @@
+package io.mirr.shynigsy.player
+
+import android.content.Context
+import android.content.SharedPreferences
+import android.os.SystemClock
+import android.view.Gravity
+import android.view.InputDevice
+import android.view.KeyCharacterMap
+import android.view.KeyEvent
+import android.view.View
+import android.view.WindowManager
+import android.widget.EditText
+import android.widget.TextView
+import androidx.activity.ComponentActivity
+import androidx.test.core.app.ActivityScenario
+import androidx.test.espresso.Espresso.onView
+import androidx.test.espresso.action.ViewActions.click as touchClick
+import androidx.test.espresso.action.ViewActions.scrollTo
+import androidx.test.espresso.matcher.RootMatchers.isDialog
+import androidx.test.espresso.matcher.ViewMatchers.withTagValue
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
+import org.hamcrest.CoreMatchers.equalTo
+import org.junit.After
+import org.junit.Assert.*
+import org.junit.Before
+import org.junit.Test
+import org.junit.runner.RunWith
+
+/** Real dialog focus and persistence in the isolated QA app, without media or an account. */
+@RunWith(AndroidJUnit4::class)
+class PictureSettingsDialogTest {
+    private lateinit var scenario: ActivityScenario<ComponentActivity>
+    private lateinit var helper: PictureSettingsDialog
+    private lateinit var preferences: SharedPreferences
+    private lateinit var store: PicturePresetStore
+    private var current = PictureSettings()
+    private val applied = mutableListOf<PictureSettings>()
+    private var originalTouchMode = true
+    private var changedInputMode = false
+
+    @Test fun balancedTogglePreservesManualValuesAndSavedPresets() {
+        current = PictureSettings(8, 2, 3, libraryShaderId = "plezy/nvscaler", redTone = -8, darkNoise = 2)
+        val original = current
+        val saved = store.save("보관할 설정", current)
+        store.writeCurrent(current)
+        show()
+        scenario.onActivity {
+            assertNull(helper.dialog.window!!.decorView.findViewWithTag<View>("picture-hdr-style"))
+        }
+        click("picture-balanced")
+        scenario.onActivity {
+            assertEquals(original.copy(balanced = true), current)
+            assertEquals(current, store.readCurrent())
+            assertEquals(listOf(saved), store.list())
+            assertTrue(view("picture-balanced").hasFocus())
+        }
+        click("picture-balanced")
+        scenario.onActivity { assertEquals(original, current) }
+    }
+
+    @Test fun optimizedDefaultAndOriginalResetRequireExplicitActionsAndKeepSavedPresets() {
+        current = PictureSettings(20, -3, 10, libraryShaderId = "plezy/nvscaler", redTone = -8, darkNoise = 2)
+        val original = current
+        val saved = store.save("사용자 설정", current)
+        store.writeCurrent(current)
+        show()
+        scenario.onActivity {
+            assertEquals(original, current)
+            assertTrue(applied.isEmpty())
+        }
+        click("picture-optimized-default")
+        scenario.onActivity {
+            assertEquals(PictureSettings(balanced = true), current)
+            assertEquals(defaultAndroidPicture, store.readCurrent())
+            assertEquals(listOf(saved), store.list())
+            assertTrue(view("picture-optimized-default").hasFocus())
+        }
+        click("picture-reset")
+        scenario.onActivity {
+            assertEquals(PictureSettings(), current)
+            assertEquals("builtin_original", store.currentPreset()?.id)
+            assertEquals(listOf(saved), store.list())
+        }
+    }
+
+    @Test fun applyingSavedBalancedLookRestoresItAfterDialogReopen() {
+        val saved = store.save("균형 설정", PictureSettings(3, 4, -2, balanced = true))
+        show()
+        click("picture-presets")
+        click("picture-custom-${saved.id}")
+        click("picture-apply")
+        scenario.onActivity {
+            assertEquals(saved.settings, current)
+            assertEquals(saved, store.currentPreset())
+            helper.dismiss()
+            current = PicturePresetStore(preferences).readCurrent()
+        }
+        show()
+        scenario.onActivity {
+            assertEquals(saved.settings, current)
+            assertEquals("균형 보정 · 켬", (view("picture-balanced") as TextView).text.toString())
+            assertEquals(saved, PicturePresetStore(preferences).currentPreset())
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    @Before fun launchIsolatedApplication() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val context = instrumentation.targetContext
+        assertTrue("Only an isolated QA application may show picture fixtures", context.packageName in setOf(
+            "io.mirr.shyniflex.spoilerqa", "io.mirr.shyniflex.plex.spoilerqa", "io.mirr.shyniflex.plex.renewed.spoilerqa"))
+        preferences = context.getSharedPreferences("picture-dialog-fixture", Context.MODE_PRIVATE)
+        preferences.edit().clear().commit()
+        store = PicturePresetStore(preferences)
+        scenario = ActivityScenario.launch(ComponentActivity::class.java)
+        scenario.onActivity {
+            it.setTheme(io.mirr.shynigsy.R.style.Theme_ShyniFlix)
+            originalTouchMode = it.window.decorView.isInTouchMode
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    @After fun closeFixture() {
+        try {
+            if (::scenario.isInitialized) {
+                scenario.onActivity { if (::helper.isInitialized) helper.dismiss() }
+                scenario.close()
+            }
+        } finally {
+            if (::preferences.isInitialized) preferences.edit().clear().commit()
+            if (changedInputMode) InstrumentationRegistry.getInstrumentation().setInTouchMode(originalTouchMode)
+        }
+    }
+
+    @Test fun remoteAdjustmentsPreserveFocusAndSupportNoteWhileDownNavigates() {
+        show()
+        val originalWindow = helper.dialog.window
+        val originalRow = onMainView("picture-brightness")
+        press(KeyEvent.KEYCODE_DPAD_RIGHT)
+        scenario.onActivity {
+            assertEquals(PictureSettings(1, 0, 0), current)
+            assertEquals(current, store.readCurrent())
+            assertSame(originalWindow, helper.dialog.window)
+            assertSame(originalRow, view("picture-brightness"))
+            assertTrue(originalRow.hasFocus())
+            assertEquals("적용 값 1", (view("picture-support-note") as TextView).text.toString())
+        }
+        press(KeyEvent.KEYCODE_DPAD_DOWN)
+        scenario.onActivity { assertTrue(view("picture-contrast").hasFocus()) }
+        press(KeyEvent.KEYCODE_DPAD_LEFT)
+        scenario.onActivity { assertEquals(PictureSettings(1, -1, 0), current) }
+        press(KeyEvent.KEYCODE_DPAD_DOWN)
+        scenario.onActivity { assertTrue(view("picture-saturation").hasFocus()) }
+        press(KeyEvent.KEYCODE_DPAD_DOWN)
+        scenario.onActivity { assertTrue(view("picture-red-tone").hasFocus()) }
+        press(KeyEvent.KEYCODE_DPAD_LEFT)
+        scenario.onActivity { assertEquals(-1, current.redTone) }
+        press(KeyEvent.KEYCODE_DPAD_DOWN)
+        scenario.onActivity { assertTrue(view("picture-library").hasFocus()) }
+        press(KeyEvent.KEYCODE_DPAD_DOWN)
+        scenario.onActivity { assertTrue(view("picture-dark-noise").hasFocus()) }
+        press(KeyEvent.KEYCODE_DPAD_DOWN)
+        scenario.onActivity { assertTrue(view("picture-optimized-default").hasFocus()) }
+        press(KeyEvent.KEYCODE_DPAD_DOWN)
+        scenario.onActivity { assertTrue(view("picture-reset").hasFocus()) }
+    }
+
+    @Test fun darkNoiseSelectionPreservesTheExistingShaderAndCanBeTurnedOff() {
+        current = PictureSettings(libraryShaderId = "plezy/nvscaler")
+        show()
+        click("picture-dark-noise")
+        click("picture-dark-noise-1")
+        scenario.onActivity {
+            assertEquals("plezy/nvscaler", current.libraryShaderId)
+            assertEquals(1, store.readCurrent().darkNoise)
+        }
+        click("picture-dark-noise")
+        click("picture-dark-noise-0")
+        scenario.onActivity { assertEquals(PictureSettings(libraryShaderId = "plezy/nvscaler"), current) }
+    }
+
+    @Test fun browsingTheLibraryAppliesOnlyTheConfirmedSelection() {
+        show()
+        click("picture-library")
+        val id = "plezy/anime4k_fast_modeA"
+        scenario.onActivity { assertTrue(applied.isEmpty()) }
+        click(id)
+        scenario.onActivity {
+            assertEquals(id, store.readCurrent().libraryShaderId)
+            assertTrue(view(id).hasFocus())
+            val lines = (view(id) as TextView).text.lines()
+            assertEquals("✓ Anime4K Fast A", lines.first())
+            assertTrue(lines[1].contains("복원"))
+            assertEquals("셰이더", (view("picture-page-title") as TextView).text.toString())
+        }
+        click("shader-off")
+        scenario.onActivity { assertNull(store.readCurrent().libraryShaderId) }
+    }
+
+    @Test fun touchscreenSelectsPlezyPresetsAndRestoresTheSavedSelection() {
+        val baseline = PictureSettings(brightness = 5, saturation = 8)
+        val scaler = "plezy/nvscaler"
+        val denoise = "plezy/artcnn_c4f16_dn"
+        assertEquals(defaultAndroidPicture, store.readCurrent())
+        current = baseline
+        store.writeCurrent(baseline)
+        show(television = false)
+        scenario.onActivity {
+            assertTrue(helper.dialog.window!!.decorView.isInTouchMode)
+            assertEquals(Gravity.BOTTOM, helper.dialog.window!!.attributes.gravity)
+        }
+
+        tap("picture-library")
+        scenario.onActivity { assertTrue(applied.isEmpty()) }
+        tap(scaler)
+        scenario.onActivity { assertEquals(listOf(baseline.copy(libraryShaderId = scaler)), applied) }
+        tap(denoise)
+        scenario.onActivity {
+            assertEquals(baseline.copy(libraryShaderId = denoise), store.readCurrent())
+            helper.dismiss()
+            current = PicturePresetStore(preferences).readCurrent()
+        }
+
+        show(television = false)
+        tap("picture-library")
+        scenario.onActivity {
+            assertTrue((view(denoise) as TextView).text.startsWith("✓"))
+            assertEquals(2, applied.size)
+        }
+        tap("shader-off")
+        scenario.onActivity {
+            assertEquals(baseline, current)
+            assertEquals(baseline, PicturePresetStore(preferences).readCurrent())
+            assertEquals(3, applied.size)
+        }
+    }
+
+    @Test fun colorPresetsPreserveTheSelectedPlezyShaderAndOriginalResetClearsIt() {
+        current = PictureSettings(libraryShaderId = "plezy/artcnn_c4f16_dn")
+        show()
+        click("picture-presets")
+        click("picture-lg-lg_vivid")
+        scenario.onActivity {
+            val vivid = lgInspiredPicturePresets().single { it.id == "lg_vivid" }
+            assertEquals(vivid.settings.copy(libraryShaderId = "plezy/artcnn_c4f16_dn"), current)
+            assertEquals(vivid, store.currentPreset())
+        }
+        click("picture-reset")
+        scenario.onActivity { assertEquals(PictureSettings(), store.readCurrent()) }
+    }
+
+    @Test fun staleOpeningConfirmAndPresetFocusNeverApplyAnImageChange() {
+        val oldDown = SystemClock.uptimeMillis() - 100
+        show()
+        click("picture-presets")
+        val first = visibleBuiltInPicturePresets()[1]
+        scenario.onActivity {
+            assertTrue(view("picture-builtin-${first.id}").requestFocus())
+            for ((action, repeat) in listOf(KeyEvent.ACTION_DOWN to 2, KeyEvent.ACTION_UP to 0)) {
+                assertTrue(helper.dialog.dispatchKeyEvent(KeyEvent(oldDown, SystemClock.uptimeMillis(), action,
+                    KeyEvent.KEYCODE_DPAD_CENTER, repeat, 0, KeyCharacterMap.VIRTUAL_KEYBOARD, 0, 0, InputDevice.SOURCE_DPAD)))
+            }
+            assertTrue(applied.isEmpty())
+            assertTrue(helper.dialog.isShowing)
+        }
+        click("picture-builtin-${first.id}")
+        scenario.onActivity { assertEquals(listOf(first.settings), applied) }
+    }
+
+    @Test fun visibleModesKeepTheirNamesAndRelatedLegacyModesAreHidden() {
+        val saved = store.save("보관할 프리셋", PictureSettings(9, 3, -8))
+        show()
+        click("picture-presets")
+        scenario.onActivity {
+            for (tag in listOf("picture-page-title", "picture-lg-section", "picture-lg-note")) {
+                assertNull(helper.dialog.window!!.decorView.findViewWithTag<View>(tag))
+            }
+            for (tag in listOf("picture-builtin-builtin_bright", "picture-builtin-builtin_cinema",
+                "picture-builtin-builtin_vivid", "picture-lg-lg_standard")) {
+                assertNull(helper.dialog.window!!.decorView.findViewWithTag<View>(tag))
+            }
+            assertTrue(view("picture-lg-lg_game").requestFocus())
+            assertTrue(applied.isEmpty())
+        }
+        press(KeyEvent.KEYCODE_DPAD_DOWN)
+        scenario.onActivity {
+            assertTrue(view("picture-lg-lg_bright_room").hasFocus())
+            assertTrue(applied.isEmpty())
+        }
+        for (preset in visibleLgInspiredPicturePresets()) {
+            click("picture-lg-${preset.id}")
+            scenario.onActivity {
+                assertEquals(preset.settings, current)
+                assertEquals(preset, PicturePresetStore(preferences).currentPreset())
+                assertEquals("현재 프리셋 · ${preset.name}", (view("picture-selected-preset") as TextView).text.toString())
+            }
+            click("picture-presets")
+        }
+        click("picture-back")
+        scenario.onActivity { helper.dismiss() }
+        show()
+        scenario.onActivity {
+            assertEquals("현재 프리셋 · 필름메이커", (view("picture-selected-preset") as TextView).text.toString())
+            assertEquals(listOf(saved), store.list())
+        }
+        click("picture-reset")
+        scenario.onActivity {
+            assertEquals(PictureSettings(), current)
+            assertEquals("builtin_original", store.currentPreset()?.id)
+            assertEquals("현재 프리셋 · 원본", (view("picture-selected-preset") as TextView).text.toString())
+            assertEquals(listOf(saved), store.list())
+        }
+    }
+
+    @Test fun adjustingAnAppliedLgModeChangesTheNameToCustomWithoutChangingSavedPresets() {
+        show()
+        click("picture-presets")
+        click("picture-lg-lg_vivid")
+        scenario.onActivity { assertTrue(view("picture-brightness").requestFocus()) }
+        press(KeyEvent.KEYCODE_DPAD_RIGHT)
+        scenario.onActivity {
+            assertEquals(lgInspiredPicturePresets().first { it.id == "lg_vivid" }.settings.copy(brightness = 4), current)
+            assertNull(store.currentPreset())
+            assertEquals("현재 프리셋 · 사용자 조절", (view("picture-selected-preset") as TextView).text.toString())
+        }
+    }
+
+    @Test fun invalidAndDuplicateNamesKeepTheEditorAndNeverOverwriteTheExistingPreset() {
+        val existing = store.save("기존 설정", PictureSettings(8, 9, 10))
+        current = PictureSettings(3, 4, 5)
+        show()
+        click("picture-save-current")
+        val originalWindow = helper.dialog.window
+        val editor = onMainView("picture-preset-name") as EditText
+        scenario.onActivity {
+            assertEquals(0, helper.dialog.window!!.attributes.flags and WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM)
+            editor.setText(" ")
+        }
+        click("picture-name-save")
+        scenario.onActivity {
+            assertSame(editor, view("picture-preset-name"))
+            assertSame(originalWindow, helper.dialog.window)
+            assertEquals(View.VISIBLE, view("picture-error").visibility)
+            editor.setText("기존 설정")
+        }
+        click("picture-name-save")
+        scenario.onActivity {
+            assertSame(editor, view("picture-preset-name"))
+            assertEquals(listOf(existing), store.list())
+            editor.setText("새 설정")
+        }
+        click("picture-name-save")
+        scenario.onActivity {
+            assertEquals(listOf("기존 설정", "새 설정"), store.list().map { it.name })
+            assertEquals(current, store.list().last().settings)
+            assertEquals(listOf(existing, store.list().last()), PicturePresetStore(preferences).list())
+            assertTrue(applied.isEmpty())
+        }
+    }
+
+    @Test fun savedPresetActionsRequireExplicitConfirmationAndDismissNeverSavesTypedText() {
+        val saved = store.save("내 영상", PictureSettings(7, 8, 9))
+        current = PictureSettings(1, 2, 3)
+        show()
+        click("picture-presets")
+        click("picture-custom-${saved.id}")
+        scenario.onActivity { assertTrue(applied.isEmpty()) }
+        click("picture-overwrite")
+        click("picture-cancel")
+        scenario.onActivity { assertEquals(saved, store.list().single()) }
+        click("picture-custom-${saved.id}")
+        click("picture-overwrite")
+        click("picture-confirm")
+        scenario.onActivity { assertEquals(current, store.list().single().settings) }
+        click("picture-custom-${saved.id}")
+        click("picture-delete")
+        click("picture-cancel")
+        scenario.onActivity { assertEquals(1, store.list().size) }
+        click("picture-custom-${saved.id}")
+        click("picture-delete")
+        click("picture-confirm")
+        scenario.onActivity { assertTrue(store.list().isEmpty()) }
+        click("picture-save-current")
+        scenario.onActivity {
+            (view("picture-preset-name") as EditText).setText("저장하지 않을 이름")
+            helper.dismiss()
+            assertFalse(helper.dialog.isShowing)
+            assertTrue(store.list().isEmpty())
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun show(television: Boolean = true) {
+        // A phone consumes the first DPAD event when leaving touch mode. Set the input mode
+        // before showing each fixture so remote and touchscreen tests exercise their normal paths.
+        InstrumentationRegistry.getInstrumentation().setInTouchMode(!television)
+        changedInputMode = true
+        scenario.onActivity { activity ->
+            helper = PictureSettingsDialog(activity, television, store, { current }, { value ->
+                current = value; applied += value; store.writeCurrent(value)
+            }, supportNote = { "적용 값 ${current.brightness}" })
+            helper.show()
+        }
+        idle()
+        if (television) awaitInitialRemoteFocus()
+    }
+
+    private fun awaitInitialRemoteFocus() {
+        val deadline = SystemClock.elapsedRealtime() + 4_000
+        while (SystemClock.elapsedRealtime() < deadline) {
+            var ready = false
+            scenario.onActivity {
+                val decor = helper.dialog.window!!.decorView
+                ready = helper.dialog.isShowing && decor.hasWindowFocus() && !decor.isInTouchMode &&
+                    view("picture-brightness").hasFocus()
+            }
+            if (ready) return
+            Thread.sleep(25)
+        }
+        scenario.onActivity {
+            val decor = helper.dialog.window!!.decorView
+            assertFalse("The TV fixture must enter remote input mode before dispatching keys", decor.isInTouchMode)
+            assertTrue("The actual dialog window must own input focus", decor.hasWindowFocus())
+            assertTrue("The production dialog must focus brightness without a synthetic key or forced focus",
+                view("picture-brightness").hasFocus())
+        }
+    }
+
+    private fun click(tag: String) {
+        scenario.onActivity { assertTrue(view(tag).performClick()) }
+        idle()
+    }
+
+    private fun tap(tag: String) {
+        onView(withTagValue(equalTo<Any>(tag))).inRoot(isDialog()).perform(scrollTo(), touchClick())
+    }
+
+    private fun press(key: Int) {
+        InstrumentationRegistry.getInstrumentation().sendKeyDownUpSync(key)
+        idle()
+    }
+
+    private fun idle() = InstrumentationRegistry.getInstrumentation().waitForIdleSync()
+    private fun view(tag: String): View = requireNotNull(helper.dialog.window!!.decorView.findViewWithTag<View>(tag))
+    private fun onMainView(tag: String): View {
+        var result: View? = null
+        scenario.onActivity { result = view(tag) }
+        return requireNotNull(result)
+    }
+}

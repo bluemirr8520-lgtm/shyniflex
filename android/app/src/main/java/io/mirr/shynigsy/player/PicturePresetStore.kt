@@ -6,10 +6,8 @@ import java.util.UUID
 /** Device-local video preferences. No media identity, playback engine or subtitle settings are stored here. */
 internal class PicturePresetStore(private val preferences: SharedPreferences) {
     fun readCurrent(): PictureSettings {
-        val saved = preferences.all[CURRENT_KEY]
-        if (saved == null) return defaultAndroidPicture.copy(hdrStyle = true)
-        return decodePictureSettings(saved as? String, upgradeOldDefault = !preferences.contains(SELECTED_KEY),
-            enableNoiseWhenMissing = true)
+        val stored = preferences.all[CURRENT_KEY]
+        return if (stored == null) defaultAndroidPicture else decodePictureSettings(stored as? String)
     }
 
     fun writeCurrent(value: PictureSettings) = synchronized(lock) {

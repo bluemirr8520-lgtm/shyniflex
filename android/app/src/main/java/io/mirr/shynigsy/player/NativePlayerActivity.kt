@@ -56,6 +56,8 @@ import io.mirr.shynigsy.BuildConfig
 import io.mirr.shynigsy.deviceDisplayName
 import io.mirr.shynigsy.isTelevision
 import io.mirr.shynigsy.data.PlaybackSpec
+import io.mirr.shynigsy.data.applyPlaybackNetworkQuality
+import io.mirr.shynigsy.data.currentPlaybackNetwork
 import io.mirr.shynigsy.data.PlaybackCodecInfo
 import io.mirr.shynigsy.data.PlaybackNeighbors
 import io.mirr.shynigsy.data.PlaybackMarker
@@ -193,7 +195,6 @@ class NativePlayerActivity : AppCompatActivity() {
     private var exoPictureRedraw: Runnable? = null
     private var exoPictureFrameTimeout: Runnable? = null
     private var exoPictureBypassContent: String? = null
-    private var manualHdrNoticeContent: String? = null
     private var player: Player? = null
     // Kept outside PlaybackSpec: it is neither a server marker nor reusable across files.
     private var chapterCreditsOwner: Player? = null
@@ -1049,7 +1050,7 @@ class NativePlayerActivity : AppCompatActivity() {
         manualEmbeddedOverlay != null && manualTextStillSafe()
 
     private fun manualTextCanUseOverlay(): Boolean = manualExoMayIgnoreInBandText(
-        subtitlesEnabled, subtitleManuallySelected, manualTextStillSafe())
+        subtitlesEnabled, manualTextStillSafe())
 
     private fun currentTextRequiresMpv(positionMs: Long): Boolean =
         !(manualExoIgnoreText && manualTextStillSafe()) && requiresMpvForEmbeddedTextResume(spec.subtitles, positionMs)
@@ -1150,6 +1151,10 @@ class NativePlayerActivity : AppCompatActivity() {
     }
 
     private fun preparePlayback(autoStart: Boolean) {
+        val previousAudioTracks = player?.currentTracks?.groups.orEmpty().filter { it.type == C.TRACK_TYPE_AUDIO }
+            .flatMap { group -> (0 until group.length).map { index ->
+                group.getTrackFormat(index).let { PlaybackTrackPreference(it.language, it.label) }
+            } }
         ensureSubtitleDefaults()
         ensureLocalSubtitleSource()
         ensureStudySource()
@@ -1194,9 +1199,17 @@ class NativePlayerActivity : AppCompatActivity() {
             return
         }
         if (start == EngineStart.MANUAL_EXO) {
-            // A deliberately disabled subtitle or an already loaded external/local
-            // overlay does not depend on Media3 exposing the in-band tracks.
-            if (manualTextCanUseOverlay()) {
+            // Disabled subtitles and verified external/local overlays do not need
+            // MPV's native metadata. Try the selected engine itself and retain its
+            // real selected video/audio validation and decoder-failure fallback.
+            val textIndependent = manualTextCanUseOverlay()
+            if (manualExoCanStartWithoutNativeProbe(textIndependent,
+                    current.selectedAudioStreamIndex, current.selectedAudioStreamOrdinal,
+                    pendingAudioPreference, previousAudioTracks)) {
+                startPreparedPlayer(null, true, manualExo = true, sourceHasAudio = true, manualIgnoreText = true)
+                return
+            }
+            if (textIndependent) {
                 startPreparedPlayer(null, false, manualProbe = true, manualIgnoreText = true)
                 return
             }
@@ -1350,7 +1363,7 @@ class NativePlayerActivity : AppCompatActivity() {
         val headers = client.playbackHeaders(spec)
         val exoEffectContentKey = subtitlePlaybackContentKey(spec)
         val attemptingExoEffects = useExo &&
-            (pictureSettings.hasBuiltInEffects || pictureSettings.darkNoise != 0) &&
+            (pictureSettings.hasBuiltInEffects || pictureSettings.hasSpatialEffects) &&
             exoPictureBypassContent != exoEffectContentKey
         var initializingExo: ExoPlayer? = null
         val created: Player = try {
@@ -1362,7 +1375,7 @@ class NativePlayerActivity : AppCompatActivity() {
                     .connectTimeout(20, TimeUnit.SECONDS).readTimeout(20, TimeUnit.SECONDS).build()
                 val data = OkHttpDataSource.Factory(http).setDefaultRequestProperties(headers)
                 ExoPlayer.Builder(this).apply {
-                    if ((pictureSettings.hasBuiltInEffects || pictureSettings.darkNoise != 0) && exoPictureBypassContent != subtitlePlaybackContentKey(spec))
+                    if ((pictureSettings.hasBuiltInEffects || pictureSettings.hasSpatialEffects) && exoPictureBypassContent != subtitlePlaybackContentKey(spec))
                         setRenderersFactory(ExoPictureRenderersFactory(this@NativePlayerActivity))
                 }.setMediaSourceFactory(DefaultMediaSourceFactory(data))
                     .setHandleAudioBecomingNoisy(true).build().apply {
@@ -1370,9 +1383,9 @@ class NativePlayerActivity : AppCompatActivity() {
                         setAudioAttributes(AudioAttributes.DEFAULT, true)
                         // A neutral first playback keeps Exo's direct surface. Install a real effect
                         // before prepare only when needed; never activate an empty effects pipeline.
-                        if ((pictureSettings.hasBuiltInEffects || pictureSettings.darkNoise != 0) && exoPictureBypassContent != subtitlePlaybackContentKey(spec)) {
+                        if ((pictureSettings.hasBuiltInEffects || pictureSettings.hasSpatialEffects) && exoPictureBypassContent != subtitlePlaybackContentKey(spec)) {
                             val effect = ExoPictureEffect(pictureSettings)
-                            val noise = ExoDarkNoiseEffect(pictureSettings.darkNoise)
+                            val noise = ExoDarkNoiseEffect(pictureSettings.darkNoise, pictureSettings.balanced)
                             setVideoEffects(listOf(noise, effect))
                             exoPictureEffect = effect; exoPictureOwner = this
                             exoNoiseEffect = noise
@@ -1432,9 +1445,6 @@ class NativePlayerActivity : AppCompatActivity() {
             created.onShaderPerformanceModeChanged = { lightweight ->
                 if (player === created) pictureDialog?.setRealtimeShader(lightweight)
             }
-            created.onHdrStyleChanged = {
-                if (player === created) pictureDialog?.refreshHdrStyle()
-            }
             created.onLibraryShaderUnavailable = { id ->
                 if (player === created && pictureSettings.libraryShaderId == id) {
                     pictureSettings = pictureSettings.copy(libraryShaderId = null)
@@ -1445,8 +1455,8 @@ class NativePlayerActivity : AppCompatActivity() {
                 }
             }
             created.onDarkNoiseUnavailable = {
-                if (player === created && pictureSettings.darkNoise != 0) {
-                    toast("영상 효과 호환성을 확인하는 동안 이 재생에서 노이즈 감소를 일시 중단합니다.")
+                if (player === created && pictureSettings.hasSpatialEffects) {
+                    toast("이 재생에서는 균형 보정과 노이즈 감소를 일시 중단합니다.")
                 }
             }
         }
@@ -1544,9 +1554,15 @@ class NativePlayerActivity : AppCompatActivity() {
                     (0 until group.length).map { index -> group to index }
                 }
                 if (audioTracks.isEmpty()) return
+                if (created is ExoPlayer && manualExoInUse && !manualExoAudioRestoreSafe(
+                        pendingAudioPreference, audioTracks.map { (group, index) -> group.isTrackSupported(index) })) {
+                    fallbackFromExo(created)
+                    return
+                }
                 initialAudioApplied = true
                 val restored = pendingAudioPreference?.let { preference ->
-                    matchingPlaybackTrack(preference, audioTracks.map { (group, index) ->
+                    if (created is ExoPlayer && manualExoInUse) audioTracks.single()
+                    else matchingPlaybackTrack(preference, audioTracks.map { (group, index) ->
                         group.getTrackFormat(index).let { PlaybackTrackPreference(it.language, it.label) }
                     })?.let(audioTracks::get)
                 }
@@ -3282,7 +3298,9 @@ class NativePlayerActivity : AppCompatActivity() {
             var replaced = false
             try {
                 var next = client.playback(target).copy(resumeMs = 0, navigationQuery = previous.spec.navigationQuery)
-                previous.spec.conversionHeight?.let { height -> next = client.convertPlayback(next, height, 0) }
+                next = applyPlaybackNetworkQuality(next, currentPlaybackNetwork(this@NativePlayerActivity), previous.spec) { source, height, position ->
+                    client.convertPlayback(source, height, position)
+                }
                 if (exiting || isDestroyed || closeLockedSpoilerPlayback()) return@launch
                 replaced = true
                 conversionRestore = previous
@@ -3360,7 +3378,10 @@ class NativePlayerActivity : AppCompatActivity() {
             .setSingleChoiceItems(labels.toTypedArray(), selected) { dialog, index ->
                 dialog.dismiss()
                 val height = heights[index]
-                if (height == spec.conversionHeight && (height != null || !spec.isServerConversion)) return@setSingleChoiceItems
+                if (height == spec.conversionHeight && (height != null || !spec.isServerConversion)) {
+                    spec = spec.copy(qualitySelectionExplicit = true)
+                    return@setSingleChoiceItems
+                }
                 switchConversion(height)
             }.setNegativeButton("취소", null).show()
         if (television) dialog.window?.setLayout(dp(360), WindowManager.LayoutParams.WRAP_CONTENT)
@@ -3395,6 +3416,7 @@ class NativePlayerActivity : AppCompatActivity() {
             var replaced = false
             try {
                 val refreshed = client.convertPlayback(snapshot.spec, height, snapshot.position, snapshot.audioIndex, nativeSubtitleIndex)
+                    .copy(qualitySelectionExplicit = true)
                 if (exiting || isDestroyed) return@launch
                 conversionRestore = snapshot
                 replaced = true
@@ -3514,12 +3536,13 @@ class NativePlayerActivity : AppCompatActivity() {
     private fun pictureSettingsLabel(): String {
         val color = pictureStore.currentPreset(pictureSettings)?.name ?: "사용자 조절"
         return listOfNotNull(color,
+            if (pictureSettings.balanced) "균형 보정" else null,
             pictureSettings.libraryShaderId?.let { BundledShaderCatalog.from(this).find(it)?.label },
             if (pictureSettings.darkNoise != 0) "어두운 화면 노이즈 감소" else null).joinToString(" · ")
     }
 
     private fun pictureSupportNote(): String =
-        "밝기·대비·채도는 두 엔진에서 조절합니다. 붉은색 보정은 SDR에 적용됩니다. HDR 스타일은 MPV에서 식별 가능한 HDR에 밝기 +5 · 대비 0 · 채도 -15로 적용하며 Exo에서는 적용되지 않을 수 있습니다. HDR 스타일이 꺼져 있거나 형식을 확인할 수 없으면 기본 설정을 사용합니다. 보호된 영상은 보정을 지원하지 않습니다."
+        "균형 보정은 SDR 영상의 중간 밝기와 윤곽을 조금 보완하며 원래 색감을 유지합니다. HDR·Dolby Vision·보호된 영상은 보정 없이 재생합니다."
 
     private fun showPictureSettings() {
         if (exiting || isFinishing || isDestroyed) return
@@ -3531,8 +3554,7 @@ class NativePlayerActivity : AppCompatActivity() {
                     pictureStore.writeCurrent(pictureSettings)
                     applyPictureToPlayer()
                 }
-            }, supportNote = ::pictureSupportNote,
-            hdrStyleActive = { (player as? MpvPlayer)?.isHdrStyleActive() == true }).also {
+            }, supportNote = ::pictureSupportNote).also {
                 it.setRealtimeShader((player as? MpvPlayer)?.usesRealtimeShader == true)
                 it.show()
             }
@@ -3553,13 +3575,15 @@ class NativePlayerActivity : AppCompatActivity() {
                 if (shouldCheckExoPictureRoute(pictureSettings, exoPictureUnsupportedReason(active.currentTracks),
                         contentKey, exoPictureBypassContent) &&
                     handleUnsupportedExoPicture(active)) return
+                // The route check may have bypassed HDR without an installed effect to restart.
+                if (exoPictureEffectsBypassed(contentKey, exoPictureBypassContent)) return
                 val effect = exoPictureEffect.takeIf { exoPictureOwner === active }
                 if (effect == null) {
-                    if (pictureSettings.hasBuiltInEffects || pictureSettings.darkNoise != 0) scheduleExoPictureRestart(active)
+                    if (pictureSettings.hasBuiltInEffects || pictureSettings.hasSpatialEffects) scheduleExoPictureRestart(active)
                     return
                 }
                 effect.update(pictureSettings)
-                exoNoiseEffect?.update(pictureSettings.darkNoise)
+                exoNoiseEffect?.update(pictureSettings.darkNoise, pictureSettings.balanced)
                 exoPictureRedraw?.let(handler::removeCallbacks)
                 exoPictureRedraw = null
                 // Live picture effects update on the next frame. Paused playback needs the
@@ -3582,29 +3606,18 @@ class NativePlayerActivity : AppCompatActivity() {
     private fun handleUnsupportedExoPicture(active: ExoPlayer): Boolean {
         val tracks = active.currentTracks
         val reason = exoPictureUnsupportedReason(tracks)
-        if (reason == ExoPictureUnsupportedReason.DRM) {
+        if (reason != null) {
             val key = subtitlePlaybackContentKey(spec)
             if (exoPictureBypassContent != key) {
                 exoPictureBypassContent = key
-                toast("보호된 영상은 보정을 적용하지 않고 재생합니다.")
+                toast(if (reason == ExoPictureUnsupportedReason.DRM) "보호된 영상은 보정 없이 재생합니다."
+                    else "HDR 영상은 보정 없이 원래 색상으로 재생합니다.")
             }
             if (exoPictureOwner === active) scheduleExoPictureRestart(active)
             return exoPictureOwner === active
         }
-        if (manualExoMayBypassHdrColor(manualExoInUse, reason, pictureSettings.libraryShaderId != null)) {
-            val key = subtitlePlaybackContentKey(spec)
-            if (manualHdrNoticeContent != key) {
-                manualHdrNoticeContent = key
-                toast("ExoPlayer에서는 HDR 색상 보정을 적용하지 않습니다.")
-            }
-            return false
-        }
-        if (reason == null) {
-            if (pictureSettings.libraryShaderId == null || !tracks.isTypeSelected(C.TRACK_TYPE_VIDEO)) return false
-            schedulePictureMpvFallback(active, "선택한 셰이더를 MPV에서 적용합니다.", requiresLibrary = true)
-            return true
-        }
-        schedulePictureMpvFallback(active, "HDR·Dolby Vision 영상 보정은 MPV에서 적용합니다.")
+        if (pictureSettings.libraryShaderId == null || !tracks.isTypeSelected(C.TRACK_TYPE_VIDEO)) return false
+        schedulePictureMpvFallback(active, "선택한 셰이더를 MPV에서 적용합니다.", requiresLibrary = true)
         return true
     }
 
@@ -3614,9 +3627,13 @@ class NativePlayerActivity : AppCompatActivity() {
         handler.post {
             if (player !== active || exoPictureRestartPending !== active) return@post
             exoPictureRestartPending = null
-            if (exiting || isDestroyed || refreshing || navigationLoading || conversionLoading || closeLockedSpoilerPlayback() ||
-                exoPictureUnsupportedReason(active.currentTracks) == ExoPictureUnsupportedReason.DRM ||
-                (requiresLibrary && pictureSettings.libraryShaderId == null)) return@post
+            if (exiting || isDestroyed || refreshing || navigationLoading || conversionLoading || closeLockedSpoilerPlayback()) return@post
+            // Format metadata can arrive after this fallback was queued. Keep native HDR/DRM playback.
+            if (exoPictureUnsupportedReason(active.currentTracks) != null) {
+                handleUnsupportedExoPicture(active)
+                return@post
+            }
+            if (requiresLibrary && pictureSettings.libraryShaderId == null) return@post
             captureTrackPreferencesForReplacement()
             fallbackFromExoAtPosition(active, null, explainManualFallback = false)
             toast(message)
@@ -4335,7 +4352,9 @@ class NativePlayerActivity : AppCompatActivity() {
                 val next = withTimeout(20_000) {
                     var preparedNext = client.playback(target)
                         .copy(resumeMs = 0, navigationQuery = previous.spec.navigationQuery)
-                    previous.spec.conversionHeight?.let { height -> preparedNext = client.convertPlayback(preparedNext, height, 0) }
+                    preparedNext = applyPlaybackNetworkQuality(preparedNext, currentPlaybackNetwork(this@NativePlayerActivity), previous.spec) { source, height, position ->
+                        client.convertPlayback(source, height, position)
+                    }
                     preparedNext
                 }
                 if (exiting || isDestroyed || !visible || !activityStarted || player !== active || client.token != account ||

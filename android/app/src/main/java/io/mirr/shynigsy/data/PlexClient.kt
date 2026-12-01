@@ -635,7 +635,8 @@ class PlexClient(server: String, token: String, deviceId: String) {
         val media = selectVersion(versions, spec.partId)
         val original = originalPlayback(row, source, media, audioIndex)
         val position = positionMs.coerceIn(0, original.durationMs.takeIf { it > 0 } ?: Long.MAX_VALUE)
-        val current = original.copy(resumeMs = position, sessionId = spec.sessionId ?: original.sessionId)
+        val current = original.copy(resumeMs = position, sessionId = spec.sessionId ?: original.sessionId,
+            qualitySelectionExplicit = spec.qualitySelectionExplicit)
         if (profile == null) return current
 
         // The server's partIndex=-1 only combines Parts of one Media. Separate Media

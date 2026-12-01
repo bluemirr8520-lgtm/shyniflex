@@ -2709,6 +2709,7 @@ class ShyniClient(
             selectedAudioStreamOrdinal = if (mode == null) null else 0,
             sourceItem = current.sourceItem?.copy(libraryId = viewId, viewItemId = viewItemId, resumeMs = position),
             conversionHeight = if (mode == "video") maxHeight else null,
+            qualitySelectionExplicit = current.qualitySelectionExplicit,
             streamStartPositionMs = if (mode == null) 0 else position,
             aacConversionContext = mode == "video" && source.aacConversionContext,
         )

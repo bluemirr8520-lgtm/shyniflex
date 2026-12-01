@@ -6,14 +6,42 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class PictureSettingsTest {
-    @Test fun hdrStyleIsIndependentOfOtherPreferencesAndOldPresets() {
-        val enabled = PictureSettings(4, 3, -8, libraryShaderId = "plezy/nvscaler", darkNoise = 2, hdrStyle = true)
-        assertEquals(enabled, decodePictureSettings(encodePictureSettings(enabled)))
-        assertEquals(PictureSettings(4, 3, -8), enabled.colorsOnly())
-        val old = """{"schema":1,"brightness":4,"contrast":3,"saturation":-8,"redTone":0}"""
-        assertFalse(decodePictureSettings(old).hdrStyle)
-        assertFalse(PictureSettings(hdrStyle = true).requiresExoPictureHandling)
+    @Test fun balancedRoundTripsWithCurrentSettingsAndCustomPresetLooks() {
+        val settings = PictureSettings(4, 3, -8, libraryShaderId = "plezy/nvscaler", darkNoise = 2, balanced = true)
+        assertEquals(settings, decodePictureSettings(encodePictureSettings(settings)))
+        assertEquals(PictureSettings(4, 3, -8, balanced = true), settings.colorsOnly())
+        val saved = listOf(preset(1, settings = settings.colorsOnly()))
+        assertEquals(saved, decodePicturePresets(encodePicturePresets(saved)))
     }
+
+    @Test fun balancedUsesSpatialEffectsWithoutRequestingHdrEngineRouting() {
+        val balanced = PictureSettings(balanced = true)
+        assertTrue(balanced.hasSpatialEffects)
+        assertFalse(balanced.hasBuiltInEffects)
+        assertFalse(balanced.requiresExoPictureHandling)
+        assertFalse(balanced.isNeutral)
+        assertTrue(PictureSettings().isNeutral)
+        assertFalse(PictureSettings().hasSpatialEffects)
+        assertTrue(PictureSettings(darkNoise = 1).hasSpatialEffects)
+    }
+
+    @Test fun legacyCurrentAndPresetJsonHaveNoBalancedCorrectionAndIgnoreRetiredHdrStyle() {
+        val old = """{"schema":1,"brightness":4,"contrast":3,"saturation":-8,"redTone":0,"hdrStyle":true}"""
+        assertEquals(PictureSettings(4, 3, -8), decodePictureSettings(old))
+        assertFalse(JSONObject(encodePictureSettings(decodePictureSettings(old))).has("hdrStyle"))
+        val saved = preset(1)
+        val legacy = JSONObject(encodePicturePresets(listOf(saved)))
+        legacy.getJSONArray("presets").getJSONObject(0).getJSONObject("settings").remove("balanced")
+        assertEquals(listOf(saved), decodePicturePresets(legacy.toString()))
+        assertFalse(decodePicturePresets(legacy.toString()).single().settings.balanced)
+    }
+
+    @Test fun invalidBalancedFlagDoesNotSilentlyEnableCorrection() {
+        val json = JSONObject(encodePictureSettings(PictureSettings(4, 3, 2)))
+        for (invalid in listOf<Any>("true", 1, JSONObject.NULL))
+            assertEquals(PictureSettings(), decodePictureSettings(json.put("balanced", invalid).toString()))
+    }
+
     @Test fun darkNoiseIsOptionalPersistedAndIndependentFromTheShader() {
         val selected = PictureSettings(libraryShaderId = "plezy/nvscaler", darkNoise = 2)
         assertEquals(selected, decodePictureSettings(encodePictureSettings(selected)))

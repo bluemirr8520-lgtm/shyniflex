@@ -32,7 +32,7 @@ internal class ExoPictureEffect(settings: PictureSettings) : RgbMatrix {
     override fun isNoOp(inputWidth: Int, inputHeight: Int): Boolean = false
 }
 
-/** Affine, column-major RGB matrix for Media3's linear BT.709 SDR working space. */
+/** Affine, column-major RGB matrix for Media3's default gamma-encoded SDR working space. */
 internal fun exoPictureColorMatrix(settings: PictureSettings, useHdr: Boolean = false): FloatArray {
     val value = settings.normalized()
     if (useHdr || value.isNeutral) return floatArrayOf(
@@ -60,9 +60,6 @@ internal fun exoPictureColorMatrix(settings: PictureSettings, useHdr: Boolean = 
 }
 
 internal enum class ExoPictureUnsupportedReason { HDR, DOLBY_VISION, DRM }
-
-internal fun manualExoMayBypassHdrColor(manual: Boolean, reason: ExoPictureUnsupportedReason?, libraryShader: Boolean): Boolean =
-    manual && reason == ExoPictureUnsupportedReason.HDR && !libraryShader
 
 /** The effect sink in Media3 1.10.1 suppresses video-size events; keep its workaround intact. */
 internal fun exoPictureAspectRatio(tracks: Tracks): Float? = tracks.groups.firstNotNullOfOrNull { group ->
@@ -123,7 +120,7 @@ internal fun exoPictureEffectsBypassed(contentKey: String, bypassedKey: String?)
 internal fun shouldCheckExoPictureRoute(settings: PictureSettings, reason: ExoPictureUnsupportedReason?,
     contentKey: String, bypassedKey: String?): Boolean =
     !exoPictureEffectsBypassed(contentKey, bypassedKey) &&
-        (settings.requiresExoPictureHandling || (settings.darkNoise != 0 && reason == ExoPictureUnsupportedReason.DRM))
+        (settings.requiresExoPictureHandling || (settings.hasSpatialEffects && reason != null))
 
 /** A failing effect may be bypassed once per content identity, never in a loop. */
 internal fun mayRetryExoWithoutPictureEffects(effectsAttached: Boolean, contentKey: String, bypassedKey: String?): Boolean =

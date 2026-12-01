@@ -12,6 +12,42 @@ import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicBoolean
 
 class PlexResolutionChangeTest {
+    @Test fun mobileDefaultRequests480ResolutionAndBitrateFromPms() = runBlocking {
+        MockWebServer().use { pms ->
+            val decisions = CopyOnWriteArrayList<RecordedRequest>()
+            pms.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse = when (request.requestUrl!!.encodedPath) {
+                    "/plex/library/metadata/7" -> MockResponse().setBody(metadata)
+                    "/plex/video/:/transcode/universal/decision" -> {
+                        decisions.add(request)
+                        MockResponse().setBody("""{"MediaContainer":{"generalDecisionCode":1001,"transcodeDecisionCode":1001}}""")
+                    }
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+            pms.start()
+            val client = PlexClient(pms.url("/plex").toString(), "fixture-token", "fixture-client")
+            val original = client.playback(MediaItem(7, 3, "Fixture", "movie"), selectedPartId = 82)
+                .copy(resumeMs = 42_000)
+            val converted = applyPlaybackNetworkQuality(original, PlaybackNetwork.CELLULAR) { source, height, position ->
+                client.convertPlayback(source, height, position, source.selectedAudioStreamIndex, null)
+            }
+            assertEquals(480, converted.conversionHeight)
+            assertEquals(42_000L, converted.streamStartPositionMs)
+            assertEquals(82, converted.partId)
+            assertEquals(original.sessionId, converted.sessionId)
+            assertFalse(converted.qualitySelectionExplicit)
+            for (url in listOf(converted.url.toHttpUrl(), decisions.single().requestUrl!!)) {
+                assertEquals("854x480", url.queryParameter("videoResolution"))
+                assertEquals("1500", url.queryParameter("maxVideoBitrate"))
+                assertEquals("0", url.queryParameter("directPlay"))
+                assertEquals("0", url.queryParameter("directStream"))
+                assertEquals("1", url.queryParameter("mediaIndex"))
+                assertEquals(42.0, url.queryParameter("offset")!!.toDouble(), 0.001)
+            }
+        }
+    }
+
     @Test fun requestedHeightUsesSelectedMediaVersionAndKeepsPlaybackIdentity() = runBlocking {
         MockWebServer().use { pms ->
             val decisions = CopyOnWriteArrayList<RecordedRequest>()
@@ -37,7 +73,7 @@ class PlexResolutionChangeTest {
             val client = PlexPlayerServer(server, token, "fixture-client")
             val original = PlexClient(server, token, "fixture-client").playback(
                 MediaItem(7, 3, "Fixture", "movie"), selectedPartId = 82)
-            var current = original
+            var current = original.copy(qualitySelectionExplicit = true)
             val conversions = mutableSetOf<String>()
             for ((height, width) in listOf(1080 to 1920, 720 to 1280, 480 to 854)) {
                 current = client.convertPlayback(current, height, 90_500, 2, if (current.isServerConversion) null else 3)
@@ -60,6 +96,7 @@ class PlexResolutionChangeTest {
                 assertFalse(current.toJson().contains(token))
                 assertTrue(current.isServerConversion)
                 assertEquals(height, current.conversionHeight)
+                assertTrue(current.qualitySelectionExplicit)
                 assertEquals(original.sessionId, current.sessionId)
                 assertEquals(82, current.partId)
                 assertEquals(90_500L, current.resumeMs)
@@ -70,6 +107,7 @@ class PlexResolutionChangeTest {
                 runCatching { client.convertPlayback(current, 720, 91_000, 2) }.isFailure)
             val restored = client.convertPlayback(current, null, 95_000, 2)
             assertFalse(restored.isServerConversion)
+            assertTrue(restored.qualitySelectionExplicit)
             assertEquals(original.url, restored.url)
             assertEquals(original.sessionId, restored.sessionId)
             assertEquals(95_000L, restored.resumeMs)

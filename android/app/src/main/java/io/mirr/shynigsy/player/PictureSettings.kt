@@ -8,19 +8,21 @@ import org.json.JSONObject
 /** Video image adjustments only, independent of subtitles, resizing and the source file. */
 internal data class PictureSettings(val brightness: Int = 0, val contrast: Int = 0, val saturation: Int = 0,
     val libraryShaderId: String? = null, val redTone: Int = 0, val darkNoise: Int = 0,
-    val hdrStyle: Boolean = false) {
+    val balanced: Boolean = false) {
     fun normalized() = copy(brightness = brightness.coerceIn(-50, 50),
         contrast = contrast.coerceIn(-50, 50), saturation = saturation.coerceIn(-100, 100),
         redTone = redTone.coerceIn(RED_TONE_RANGE), darkNoise = darkNoise.coerceIn(0, 2))
-    fun colorsOnly() = copy(libraryShaderId = null, darkNoise = 0, hdrStyle = false)
+    /** Preset look: keep balanced correction, excluding independently selected shaders and noise. */
+    fun colorsOnly() = copy(libraryShaderId = null, darkNoise = 0)
     val hasBuiltInEffects: Boolean get() = brightness != 0 || contrast != 0 || saturation != 0 || redTone != 0
-    /** Noise alone does not require the existing color-correction or library-shader MPV fallback. */
+    /** Noise and balanced correction alone do not require the color-correction or library-shader MPV fallback. */
     val requiresExoPictureHandling: Boolean get() = hasBuiltInEffects || libraryShaderId != null
-    val isNeutral: Boolean get() = !hasBuiltInEffects && libraryShaderId == null && darkNoise == 0 && !hdrStyle
+    val hasSpatialEffects: Boolean get() = darkNoise != 0 || balanced
+    val isNeutral: Boolean get() = !hasBuiltInEffects && libraryShaderId == null && !hasSpatialEffects
 }
 
 internal val RED_TONE_RANGE = -30..30
-internal val defaultAndroidPicture = PictureSettings(brightness = 8, redTone = -8, darkNoise = 1)
+internal val defaultAndroidPicture = PictureSettings(balanced = true)
 
 private val libraryIdPattern = Regex("plezy/[A-Za-z0-9_]{1,80}")
 internal fun validLibraryShaderId(id: String): Boolean = libraryIdPattern.matches(id)
@@ -92,22 +94,16 @@ internal fun updatedPicturePresets(previous: List<PicturePreset>, name: String, 
 
 internal fun encodePictureSettings(value: PictureSettings): String =
     value.normalized().toJson().put("schema", 1)
-        .put("libraryShaderId", value.libraryShaderId).put("darkNoise", value.normalized().darkNoise)
-        .put("hdrStyle", value.hdrStyle).toString()
+        .put("libraryShaderId", value.libraryShaderId).put("darkNoise", value.normalized().darkNoise).toString()
 
-internal fun decodePictureSettings(value: String?, upgradeOldDefault: Boolean = false,
-    enableNoiseWhenMissing: Boolean = false): PictureSettings {
+internal fun decodePictureSettings(value: String?): PictureSettings {
     if (value == null || value.length !in 1..512) return PictureSettings()
     return runCatching {
         val root = JSONObject(value)
         require(root.strictInt("schema") == 1)
-        val decoded = root.toPictureSettings().copy(
+        root.toPictureSettings().copy(
             libraryShaderId = (root.opt("libraryShaderId") as? String)?.takeIf(::validLibraryShaderId),
-            darkNoise = if (root.has("darkNoise")) root.strictInt("darkNoise").coerceIn(0, 2) else if (enableNoiseWhenMissing) 1 else 0,
-            hdrStyle = if (root.has("hdrStyle")) root.get("hdrStyle") as? Boolean ?: error("hdrStyle") else false)
-        if (upgradeOldDefault && !root.has("redTone") && decoded.colorsOnly() == PictureSettings(brightness = 5))
-            defaultAndroidPicture.copy(libraryShaderId = decoded.libraryShaderId, darkNoise = decoded.darkNoise)
-        else decoded
+            darkNoise = if (root.has("darkNoise")) root.strictInt("darkNoise").coerceIn(0, 2) else 0)
     }.getOrDefault(PictureSettings())
 }
 
@@ -149,9 +145,10 @@ internal fun decodePicturePresets(value: String?): List<PicturePreset> {
 }
 
 private fun PictureSettings.toJson() = JSONObject().put("brightness", brightness)
-    .put("contrast", contrast).put("saturation", saturation).put("redTone", redTone)
+    .put("contrast", contrast).put("saturation", saturation).put("redTone", redTone).put("balanced", balanced)
 private fun JSONObject.toPictureSettings() = PictureSettings(strictInt("brightness"),
-    strictInt("contrast"), strictInt("saturation"), redTone = if (has("redTone")) strictInt("redTone") else 0).normalized()
+    strictInt("contrast"), strictInt("saturation"), redTone = if (has("redTone")) strictInt("redTone") else 0,
+    balanced = if (has("balanced")) get("balanced") as? Boolean ?: error("balanced") else false).normalized()
 private fun JSONObject.strictInt(key: String): Int {
     val number = get(key) as? Number ?: error("integer")
     val value = number.toLong()

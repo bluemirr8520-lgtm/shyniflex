@@ -1898,10 +1898,16 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         if (partId != null && resolved.partId != partId) {
             throw ApiException("선택한 해상도의 파일이 변경되었습니다. 목록을 다시 불러오세요.", 403)
         }
-        val playback = resolved.copy(sourceItem = resolved.sourceItem ?: item, navigationQuery = navigationQuery)
+        val prepared = resolved.copy(sourceItem = resolved.sourceItem ?: item, navigationQuery = navigationQuery,
+            resumeMs = if (startOver) 0 else resolved.resumeMs)
+        val playback = applyPlaybackNetworkQuality(prepared, currentPlaybackNetwork(getApplication())) { source, height, position ->
+            active.convertPlayback(source, height, position)
+        }
+        currentCoroutineContext().ensureActive()
+        if (!current()) return
         playbackOwner = HomeContinueOwner(active, active.token)
         playbackGrantRevision = SpoilerAccessRegistry.changes.value
-        mutableState.update { it.copy(playback = if (startOver) playback.copy(resumeMs = 0) else playback) }
+        mutableState.update { it.copy(playback = playback) }
     }
 
     fun consumePlayback() { mutableState.update { it.copy(playback = null) } }

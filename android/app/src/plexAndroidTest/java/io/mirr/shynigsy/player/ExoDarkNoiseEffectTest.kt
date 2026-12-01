@@ -8,7 +8,6 @@ import android.opengl.GLES30
 import androidx.media3.common.util.GlUtil
 import androidx.media3.common.util.UnstableApi
 import androidx.test.ext.junit.runners.AndroidJUnit4
-import androidx.test.platform.app.InstrumentationRegistry
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import org.junit.Assert.assertEquals
@@ -21,11 +20,7 @@ import org.junit.runner.RunWith
 @UnstableApi
 @RunWith(AndroidJUnit4::class)
 class ExoDarkNoiseEffectTest {
-    private fun isolated() = assumeTrue("Use the isolated QA app", InstrumentationRegistry.getInstrumentation()
-        .targetContext.packageName.endsWith(".spoilerqa"))
-
     @Test fun sdrDenoisesDarkPixelsPreservesBrightPixelsAndCanBeDisabled() {
-        isolated()
         val display = GlUtil.getDefaultEglDisplay()
         val context = GlUtil.createEglContext(display)
         val surface = GlUtil.createFocusedPlaceholderEglSurface(context, display)
@@ -45,7 +40,7 @@ class ExoDarkNoiseEffectTest {
             output = GlUtil.createTexture(width, height, false)
             fbo = GlUtil.createFboForTexture(output)
             var strength = 0
-            val renderer = ExoDarkNoiseProgram(false) { strength }
+            val renderer = ExoDarkNoiseProgram(false) { SpatialPicture(strength) }
             program = renderer
             renderer.configure(width, height)
             fun render(): ByteArray {
@@ -90,7 +85,6 @@ class ExoDarkNoiseEffectTest {
     }
 
     @Test fun hdrKeepsExtendedRangeBrightPixelsWithoutClipping() {
-        isolated()
         val display = GlUtil.getDefaultEglDisplay()
         val context = GlUtil.createEglContext(EGL14.EGL_NO_CONTEXT, display, 3, GlUtil.EGL_CONFIG_ATTRIBUTES_RGBA_8888)
         val surface = GlUtil.createFocusedPlaceholderEglSurface(context, display)
@@ -111,7 +105,7 @@ class ExoDarkNoiseEffectTest {
             output = GlUtil.createTexture(2, 2, true)
             fbo = GlUtil.createFboForTexture(output)
             GlUtil.focusFramebufferUsingCurrentContext(fbo, 2, 2)
-            val renderer = ExoDarkNoiseProgram(true) { 2 }
+            val renderer = ExoDarkNoiseProgram(true) { SpatialPicture(2, balanced = true) }
             program = renderer
             renderer.configure(2, 2)
             renderer.drawFrame(input, 0)

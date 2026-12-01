@@ -103,8 +103,6 @@ class MpvPlayer(
     var usesRealtimeShader: Boolean = false
         private set
     var onShaderPerformanceModeChanged: ((Boolean) -> Unit)? = null
-    internal var onHdrStyleChanged: ((Boolean) -> Unit)? = null
-    private var lastHdrStyleActive = false
     private val shaderChain = MpvShaderChain(
         directory = File(app.filesDir, "mpv-plezy-shaders"),
         lookup = { BundledShaderCatalog.from(app).find(it)?.assetPaths.orEmpty() },
@@ -452,7 +450,6 @@ class MpvPlayer(
         released = true
         shaderChain.close()
         onShaderPerformanceModeChanged = null
-        onHdrStyleChanged = null
         onLibraryShaderUnavailable = null
         onDarkNoiseUnavailable = null
         onNativeHeadersReady = null
@@ -637,9 +634,9 @@ class MpvPlayer(
             "track-list" -> { nativeTracks = emptyList(); tracks = Tracks.EMPTY }
             "video-params" -> if (loaded) {
                 updateVideoSize()
-                if (isHdrStyleActive() != lastHdrStyleActive) applyPictureSettings()
-                else if (configuredPictureSettings.libraryShaderId != null || configuredPictureSettings.redTone != 0 ||
-                    configuredPictureSettings.darkNoise != 0) applyLibraryShader()
+                // Decoded metadata can arrive after FILE_LOADED, including a transition
+                // between SDR and HDR. Reapply stored SDR values only when eligible.
+                applyPictureSettings()
             }
             "sub-text" -> clearCues()
             "eof-reached" -> reconcileNativeEof()
@@ -806,24 +803,17 @@ class MpvPlayer(
 
     private fun applyPictureSettings() {
         if (!alive || released) return
-        val hdrActive = isHdrStyleActive()
-        val effective = hdrStylePicture(configuredPictureSettings, hdrActive)
+        val eligible = loaded && surfaceAttached && item?.localConfiguration?.drmConfiguration == null
+        val effective = effectiveMpvPictureSettings(configuredPictureSettings, eligible, MPVLib::getPropertyString)
         MPVLib.setPropertyDouble("brightness", effective.brightness.toDouble())
         MPVLib.setPropertyDouble("contrast", effective.contrast.toDouble())
         MPVLib.setPropertyDouble("saturation", effective.saturation.toDouble())
         applyLibraryShader()
-        if (lastHdrStyleActive != hdrActive) {
-            lastHdrStyleActive = hdrActive
-            onHdrStyleChanged?.invoke(hdrActive)
-        }
     }
 
-    internal fun isHdrStyleActive(): Boolean = hdrStyleApplies(configuredPictureSettings,
-        loaded && surfaceAttached && item != null && item?.localConfiguration?.drmConfiguration == null,
-        MPVLib::getPropertyString)
-
     private fun applyLibraryShader() {
-        val eligible = loaded && surfaceAttached && item?.localConfiguration?.drmConfiguration == null
+        val eligible = loaded && surfaceAttached && item?.localConfiguration?.drmConfiguration == null &&
+            !mpvHdrVideo(MPVLib::getPropertyString)
         val requested = configuredPictureSettings.libraryShaderId.takeIf { eligible }
         val id = effectivePlezyShader(requested, MPVLib::getPropertyString)
         val size = if (id == null) ShaderFrameSize(0, 0, 0, 0) else ShaderFrameSize(
@@ -840,9 +830,9 @@ class MpvPlayer(
         }
         shaderChain.select(effective, realtime)
         shaderChain.setRedTone(if (eligible) sdrRedTone(configuredPictureSettings.redTone, MPVLib::getPropertyString) else 0)
-        val noiseTransfer = if (eligible) darkNoiseTransfer(configuredPictureSettings.darkNoise, MPVLib::getPropertyString) else null
-        shaderChain.setDarkNoise(if (noiseTransfer != null) configuredPictureSettings.darkNoise else 0,
-            noiseTransfer ?: DarkNoiseTransfer.SDR)
+        val noise = if (eligible) sdrDarkNoise(configuredPictureSettings.darkNoise, MPVLib::getPropertyString) else 0
+        val balanced = mpvBalancedSdrApplies(configuredPictureSettings.balanced, eligible, MPVLib::getPropertyString)
+        shaderChain.setDarkNoise(noise, balanced)
     }
 
     private fun checkShaderPerformance() {

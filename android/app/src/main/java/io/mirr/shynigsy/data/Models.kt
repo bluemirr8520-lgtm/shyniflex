@@ -207,6 +207,8 @@ data class PlaybackSpec(
     val multipartDurationsMs: List<Long> = emptyList(),
     val multipartExternalSubtitles: Boolean = false,
     val multipartTracksUnverified: Boolean = false,
+    /** A manual quality choice, including original/null, survives player navigation. */
+    val qualitySelectionExplicit: Boolean = false,
 ) {
     /** Show the work name in playback controls while keeping the episode's own metadata intact. */
     val controllerTitle: String
@@ -245,6 +247,7 @@ data class PlaybackSpec(
         put("multipartUrls", JSONArray(multipartUrls)); put("multipartExternalSubtitles", multipartExternalSubtitles)
         put("multipartDurationsMs", JSONArray(multipartDurationsMs))
         put("multipartTracksUnverified", multipartTracksUnverified)
+        put("qualitySelectionExplicit", qualitySelectionExplicit)
     }.toString()
 
     companion object {
@@ -293,6 +296,7 @@ data class PlaybackSpec(
                 }.orEmpty(),
                 multipartExternalSubtitles = json.optBoolean("multipartExternalSubtitles"),
                 multipartTracksUnverified = json.optBoolean("multipartTracksUnverified"),
+                qualitySelectionExplicit = json.opt("qualitySelectionExplicit") == true,
             )
         }
     }
