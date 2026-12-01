@@ -54,6 +54,9 @@ data class AppState(
     val searchFailureCount: Int = 0,
     val searchHydrating: Boolean = false,
     val librarySort: LibrarySort = LibrarySort.TITLE_ASC,
+    val libraryStartOffset: Int = 0,
+    val libraryIndex: LibraryTitleIndexState? = null,
+    val libraryIndexJumpRevision: Long = 0,
     val libraryContentType: LibraryContentType = LibraryContentType.MOVIES,
     val libraryBrowseRevision: Long = 0,
     val detailStack: List<MediaDetails> = emptyList(),
@@ -109,9 +112,10 @@ internal fun initialEpisodeSeason(seasons: List<MediaItem>): MediaItem? {
 }
 
 /** A repeated or empty page ends this snapshot instead of making automatic paging loop. */
-internal fun appendLibraryPage(existing: List<MediaItem>, page: MediaPage): MediaPage {
+internal fun appendLibraryPage(existing: List<MediaItem>, page: MediaPage, startOffset: Int = 0): MediaPage {
     val merged = (existing + page.items).distinctBy { it.id }
-    return page.copy(items = merged, total = if (merged.size <= existing.size) merged.size else maxOf(merged.size, page.total))
+    val end = startOffset.coerceAtLeast(0) + merged.size
+    return page.copy(items = merged, total = if (merged.size <= existing.size) end else maxOf(end, page.total))
 }
 
 /** A version chosen in one detail screen must never select a different item's file. */
@@ -200,6 +204,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         }
     }.stateIn(viewModelScope, SharingStarted.Eagerly, mutableState.value)
     private var requestJob: Job? = null
+    private var libraryIndexJob: Job? = null
+    private var libraryIndexRequest = 0L
     private var tvQrLoginJob: Job? = null
     private var tvQrLoginRevision = 0L
     private var tvApprovalJob: Job? = null
@@ -518,6 +524,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun launchRequest(keepCompletedEpisodePending: Boolean = false, quiet: Boolean = false, block: suspend () -> Unit) {
+        dismissLibraryIndex()
         dismissPlaybackResolution()
         requestJob?.cancel()
         val current = ++revision
@@ -1313,6 +1320,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     /** Drop every private screen/result before a revoked grant can leave stale content visible. */
     private fun clearSpoilerUi() {
+        dismissLibraryIndex()
         multipartResumeHomeJob?.cancel(); multipartResumeHomeJob = null
         multipartResumeHome.value = multipartResumeHome.value?.let { snapshot ->
             snapshot.copy(cards = snapshot.cards.filterNot { it.isSpoiler })
@@ -1334,6 +1342,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun cancelDetailDiscoveryJobs(clear: Boolean = false) {
+        dismissLibraryIndex()
         dismissPlaybackResolution()
         relatedWorksRevision++; actorWorksRevision++
         relatedWorksJob?.cancel(); relatedWorksJob = null
@@ -1695,7 +1704,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 if (active !== client || active.token != account || navigation != revision || !current.loggedIn ||
                     library == null || current.library != library || current.query != owner.query ||
                     current.librarySort != owner.librarySort || current.libraryContentType != owner.libraryContentType ||
-                    current.libraryBrowseRevision != owner.libraryBrowseRevision || current.searchOpen ||
+                    current.libraryBrowseRevision != owner.libraryBrowseRevision ||
+                    current.libraryStartOffset != owner.libraryStartOffset || current.searchOpen ||
                     current.detailStack.isNotEmpty() ||
                     ((library.isSpoiler || page.items.any { it.isSpoiler }) &&
                         (accessRevision != SpoilerAccessRegistry.changes.value ||
@@ -1704,9 +1714,88 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 // Use the original prefix for both stages. Appending the final page to its
                 // preliminary copy would keep unknown badges and incorrectly end pagination.
-                val displayed = if (prefix.isEmpty()) page else appendLibraryPage(prefix, page)
+                val displayed = if (prefix.isEmpty()) page else appendLibraryPage(prefix, page, owner.libraryStartOffset)
                 mutableState.update { reconcile(it.copy(items = displayed.items.map(::collectionWatchState), total = displayed.total)) }
             }
+        }
+    }
+
+    fun openLibraryIndex() {
+        val active = client ?: return
+        val owner = mutableState.value
+        val library = owner.library ?: return
+        if (owner.busy || owner.searchOpen || owner.detailStack.isNotEmpty()) return
+        if (library.isSpoiler && (!owner.spoilerUnlocked || !active.spoilerUnlocked)) { clearSpoilerUi(); return }
+        stopAutomaticSync()
+        dismissLibraryIndex()
+        val request = ++libraryIndexRequest
+        val navigation = revision
+        val account = active.token
+        val grant = SpoilerAccessRegistry.changes.value
+        fun current(): Boolean {
+            val state = mutableState.value
+            return request == libraryIndexRequest && active === client && account == active.token &&
+                navigation == revision && state.loggedIn && state.library == library &&
+                state.libraryContentType == owner.libraryContentType && !state.searchOpen && state.detailStack.isEmpty() &&
+                grant == SpoilerAccessRegistry.changes.value &&
+                (!library.isSpoiler || (state.spoilerUnlocked && active.spoilerUnlocked))
+        }
+        mutableState.update { it.copy(libraryIndex = LibraryTitleIndexState(loading = true)) }
+        libraryIndexJob = viewModelScope.launch {
+            try {
+                val entries = withTimeoutOrNull(15_000L) { active.libraryTitleIndex(library, owner.libraryContentType,
+                    refresh = owner.librarySort != LibrarySort.TITLE_ASC || owner.query.isNotBlank()) }
+                    ?: throw ApiException("인덱스 조회가 지연됩니다. 잠시 후 다시 열어 주세요.")
+                if (current()) mutableState.update { it.copy(libraryIndex = LibraryTitleIndexState(entries = entries)) }
+            } catch (cancel: CancellationException) { throw cancel }
+              catch (error: Exception) {
+                if (current()) {
+                    if (error is ApiException && error.status == 401) expireSession()
+                    else if (error is ApiException && error.status == 403 && library.isSpoiler) clearSpoilerUi()
+                    else mutableState.update { it.copy(libraryIndex = LibraryTitleIndexState(
+                        error = "인덱스를 불러오지 못했습니다. 다시 시도해 주세요.")) }
+                }
+            }
+        }
+    }
+
+    fun dismissLibraryIndex() {
+        libraryIndexRequest++
+        libraryIndexJob?.cancel()
+        libraryIndexJob = null
+        mutableState.update { if (it.libraryIndex == null) it else it.copy(libraryIndex = null) }
+    }
+
+    fun jumpLibraryIndex(entry: LibraryTitleIndexEntry) {
+        val active = client ?: return
+        val snapshot = mutableState.value
+        val library = snapshot.library ?: return
+        if (snapshot.busy || snapshot.searchOpen || snapshot.detailStack.isNotEmpty() ||
+            snapshot.libraryIndex?.entries?.none { it.key == entry.key } != false) return
+        if (library.isSpoiler && (!snapshot.spoilerUnlocked || !active.spoilerUnlocked)) { clearSpoilerUi(); return }
+        dismissLibraryIndex()
+        mutableState.update { it.copy(query = "", librarySort = LibrarySort.TITLE_ASC,
+            items = emptyList(), total = 0, libraryStartOffset = entry.offset,
+            libraryBrowseRevision = it.libraryBrowseRevision + 1,
+            libraryIndexJumpRevision = it.libraryIndexJumpRevision + 1) }
+        val owner = mutableState.value
+        launchRequest {
+            val navigation = revision
+            val account = active.token
+            val grant = SpoilerAccessRegistry.changes.value
+            suspend fun publish(result: IndexedLibraryPage) = withContext(Dispatchers.Main.immediate) {
+                currentCoroutineContext().ensureActive()
+                val state = mutableState.value
+                if (active !== client || account != active.token || navigation != revision ||
+                    !state.loggedIn || state.library != library || state.libraryContentType != owner.libraryContentType ||
+                    state.libraryBrowseRevision != owner.libraryBrowseRevision || state.searchOpen || state.detailStack.isNotEmpty() ||
+                    grant != SpoilerAccessRegistry.changes.value) throw CancellationException("목록 요청이 종료되었습니다.")
+                // A refreshed cache may move the letter's boundary since the dialog opened.
+                mutableState.update { it.copy(libraryStartOffset = result.offset) }
+                libraryPagePublisher(active, owner.copy(libraryStartOffset = result.offset))(result.page)
+            }
+            val page = active.indexedItems(library, entry.key, owner.libraryContentType, onCatalogReady = ::publish)
+            publish(page)
         }
     }
 
@@ -1714,7 +1803,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         val active = client ?: return
         if (library.isSpoiler && !active.spoilerUnlocked) { clearSpoilerUi(); return }
         cancelDetailDiscoveryJobs(clear = true)
-        mutableState.update { it.copy(library = library, items = emptyList(), total = 0,
+        mutableState.update { it.copy(library = library, items = emptyList(), total = 0, libraryStartOffset = 0,
             searchOpen = false, searchQuery = "", searchItems = emptyList(), searchFailureCount = 0,
             query = "", librarySort = LibrarySort.TITLE_ASC,
             libraryContentType = LibraryContentType.defaultFor(library),
@@ -1731,10 +1820,11 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         val snapshot = mutableState.value
         val active = client ?: return
         val library = snapshot.library ?: return
-        if (snapshot.busy || snapshot.detailStack.isNotEmpty() || snapshot.items.size >= snapshot.total) return
+        if (snapshot.busy || snapshot.libraryIndex != null || snapshot.detailStack.isNotEmpty() ||
+            snapshot.libraryStartOffset + snapshot.items.size >= snapshot.total) return
         launchRequest {
             val publish = libraryPagePublisher(active, snapshot, prefix = snapshot.items)
-            val page = active.items(library, offset = snapshot.items.size, query = snapshot.query, sort = snapshot.librarySort,
+            val page = active.items(library, offset = snapshot.libraryStartOffset + snapshot.items.size, query = snapshot.query, sort = snapshot.librarySort,
                 contentType = snapshot.libraryContentType, onCatalogReady = publish)
             publish(page)
         }
@@ -1744,7 +1834,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         val active = client ?: return
         val snapshot = mutableState.value
         val library = snapshot.library ?: return
-        mutableState.update { it.copy(query = query, items = emptyList(), total = 0,
+        mutableState.update { it.copy(query = query, items = emptyList(), total = 0, libraryStartOffset = 0,
             libraryBrowseRevision = it.libraryBrowseRevision + 1) }
         launchRequest {
             val publish = libraryPagePublisher(active, mutableState.value)
@@ -1762,7 +1852,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         if (contentType !in LibraryContentType.availableFor(library)) return
         val selectedSort = if (contentType != snapshot.libraryContentType) LibrarySort.defaultFor(contentType)
             else sort.forContentType(contentType)
-        mutableState.update { it.copy(librarySort = selectedSort, libraryContentType = contentType, items = emptyList(), total = 0,
+        mutableState.update { it.copy(librarySort = selectedSort, libraryContentType = contentType, items = emptyList(), total = 0, libraryStartOffset = 0,
             libraryBrowseRevision = it.libraryBrowseRevision + 1) }
         launchRequest {
             val publish = libraryPagePublisher(active, mutableState.value)
@@ -2268,7 +2358,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         cancelDetailDiscoveryJobs(clear = true)
         requestJob?.cancel(); revision++
         clearContinueSelection(clearCache = false)
-        mutableState.update { it.copy(searchOpen = true, searchHydrating = false, library = null, items = emptyList(), total = 0, query = "",
+        mutableState.update { it.copy(searchOpen = true, searchHydrating = false, library = null, items = emptyList(), total = 0, libraryStartOffset = 0, query = "",
             detailStack = emptyList(), versions = emptyList(), selectedPartId = null, busy = false, error = null,
             homeLoading = false, completedEpisodePending = null) }
     }
@@ -2335,7 +2425,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     fun openHome() {
         cancelDetailDiscoveryJobs(clear = true)
         requestJob?.cancel(); revision++
-        mutableState.update { it.copy(detailStack = emptyList(), library = null, items = emptyList(),
+        mutableState.update { it.copy(detailStack = emptyList(), library = null, items = emptyList(), libraryStartOffset = 0,
             total = 0, query = "", searchOpen = false, searchQuery = "", searchItems = emptyList(), searchFailureCount = 0, searchHydrating = false,
             busy = false, error = null, versions = emptyList(), selectedPartId = null, completedEpisodePending = null) }
         syncIfDue()
@@ -2348,7 +2438,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         mutableState.update {
             if (it.detailStack.isNotEmpty()) it.copy(detailStack = it.detailStack.dropLast(1),
                 busy = false, versions = emptyList(), selectedPartId = null, error = null, searchHydrating = false)
-            else it.copy(library = null, items = emptyList(), total = 0, query = "",
+            else it.copy(library = null, items = emptyList(), total = 0, libraryStartOffset = 0, query = "",
                 searchOpen = false, searchQuery = "", searchItems = emptyList(), searchFailureCount = 0, busy = false, error = null, searchHydrating = false)
         }
         val detail = mutableState.value.detailStack.lastOrNull()
@@ -2395,7 +2485,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     fun syncIfDue() {
         val current = mutableState.value
         if (client == null || !current.loggedIn || current.busy || current.homeLoading || current.spoilerBusy ||
-            current.spoilerPromptOpen || current.playback != null || current.playbackResolution != null ||
+            current.spoilerPromptOpen || current.libraryIndex != null || current.playback != null || current.playbackResolution != null ||
             current.completedEpisodePending != null || requestJob?.isActive == true || refreshJob?.isActive == true ||
             current.tvLoginApproval != null || actorWorksJob?.isActive == true || relatedWorksJob?.isActive == true) return
         val now = android.os.SystemClock.elapsedRealtime()
@@ -2421,6 +2511,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         if (!watchOnly) {
             active.invalidateSeriesCounts()
             mutableState.update { it.copy(seriesCountRevision = it.seriesCountRevision + 1,
+                libraryStartOffset = if (!background && it.library != null && it.detailStack.isEmpty()) 0 else it.libraryStartOffset,
+                libraryIndexJumpRevision = it.libraryIndexJumpRevision +
+                    if (!background && it.library != null && it.detailStack.isEmpty() && it.libraryStartOffset != 0) 1 else 0,
                 libraryBrowseRevision = if (!background && it.library != null && it.detailStack.isEmpty())
                     it.libraryBrowseRevision + 1 else it.libraryBrowseRevision) }
         }
@@ -2458,10 +2551,22 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 } else if (snapshot.searchOpen) loadSearch(active, snapshot.searchQuery, reconcile)
                 else snapshot.library?.let { library ->
-                    val publish = libraryPagePublisher(active, snapshot, reconcile = reconcile)
-                    val page = active.items(library, query = snapshot.query, sort = snapshot.librarySort,
-                        contentType = snapshot.libraryContentType, onCatalogReady = publish)
-                    publish(page)
+                    if (background) {
+                        val page = active.refreshedItemsWindow(library, snapshot.libraryStartOffset, snapshot.items.size,
+                            query = snapshot.query, sort = snapshot.librarySort, contentType = snapshot.libraryContentType)
+                        // Publish once after every visible row has refreshed; an intermediate
+                        // first page would reset scroll/focus near the bottom of this window.
+                        libraryPagePublisher(active, snapshot, reconcile = { state ->
+                            reconcile(state.copy(libraryStartOffset = page.offset,
+                                libraryIndexJumpRevision = state.libraryIndexJumpRevision +
+                                    if (page.offset != snapshot.libraryStartOffset) 1 else 0))
+                        })(page.page)
+                    } else {
+                        val publish = libraryPagePublisher(active, snapshot, reconcile = reconcile)
+                        val page = active.items(library, query = snapshot.query, sort = snapshot.librarySort,
+                            contentType = snapshot.libraryContentType, onCatalogReady = publish)
+                        publish(page)
+                    }
                 }
             }
         }

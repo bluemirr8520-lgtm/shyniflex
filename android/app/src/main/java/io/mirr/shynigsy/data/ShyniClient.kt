@@ -52,6 +52,9 @@ data class RecentArtworkUpdate(
     val deniedViewIds: Set<Int> = emptySet(),
 )
 
+/** The selected title index starts a window into the complete authorized catalog. */
+data class IndexedLibraryPage(val offset: Int, val page: MediaPage)
+
 /** Shyni beta4 public Library View API. Section IDs never substitute for View IDs. */
 class ShyniClient(
     val server: String,
@@ -1507,6 +1510,85 @@ class ShyniClient(
         requireCurrent()
         currentCoroutineContext().ensureActive()
         LibrarySearchResult(enriched.filter { !it.isSpoiler || privateAccessUnchanged() })
+    }
+
+    /** Reuse the full catalog already loaded by browsing; never scan media files for an index. */
+    suspend fun libraryTitleIndex(library: Library,
+        contentType: LibraryContentType = LibraryContentType.defaultFor(library),
+        refresh: Boolean = false): List<LibraryTitleIndexEntry> =
+        withTitleIndexCatalog(library, contentType, refresh) { catalog, validate ->
+            val entries = libraryTitleIndexEntries(catalog)
+            validate()
+            entries
+        }
+
+    /** Resolve the key again against this snapshot rather than trusting a stale dialog offset. */
+    suspend fun indexedItems(library: Library, key: String,
+        contentType: LibraryContentType = LibraryContentType.defaultFor(library),
+        onCatalogReady: (suspend (IndexedLibraryPage) -> Unit)? = null): IndexedLibraryPage =
+        withTitleIndexCatalog(library, contentType) { catalog, validate ->
+            val offset = libraryTitleIndexEntries(catalog).firstOrNull { it.key == key }?.offset
+                ?: throw ApiException("선택한 글자로 시작하는 작품이 없습니다. 인덱스를 다시 열어 주세요.")
+            val visible = catalog.subList(offset, minOf(offset + PAGE_SIZE, catalog.size)).toList()
+            val page = MediaPage(visible, catalog.size)
+            if (onCatalogReady != null) {
+                onCatalogReady(IndexedLibraryPage(offset, page.copy(items = visible.map {
+                    if (it.playable) it.copy(watched = false, resumeMs = 0, watchState = null) else it
+                })))
+                validate()
+            }
+            val enriched = withProgress(visible)
+            validate()
+            IndexedLibraryPage(offset, page.copy(items = enriched))
+        }
+
+    private suspend fun <T> withTitleIndexCatalog(library: Library, contentType: LibraryContentType, refresh: Boolean = false,
+        action: suspend (List<MediaItem>, suspend () -> Unit) -> T): T =
+        withLibraryCatalog(library, contentType, LibrarySort.TITLE_ASC, "", refresh, action)
+
+    /** Refresh the already visible range atomically, without briefly shrinking it to one page. */
+    suspend fun refreshedItemsWindow(library: Library, offset: Int, loadedCount: Int,
+        query: String = "", sort: LibrarySort = LibrarySort.TITLE_ASC,
+        contentType: LibraryContentType = LibraryContentType.defaultFor(library)): IndexedLibraryPage =
+        withLibraryCatalog(library, contentType, sort, query, refresh = true) { catalog, validate ->
+            val start = offset.coerceIn(0, catalog.size)
+            val count = loadedCount.takeIf { it > 0 } ?: PAGE_SIZE
+            val visible = catalog.subList(start, start + minOf(count, catalog.size - start)).toList()
+            val enriched = withProgress(visible)
+            validate()
+            IndexedLibraryPage(start, MediaPage(enriched, catalog.size))
+        }
+
+    private suspend fun <T> withLibraryCatalog(library: Library, contentType: LibraryContentType,
+        sort: LibrarySort, query: String, refresh: Boolean,
+        action: suspend (List<MediaItem>, suspend () -> Unit) -> T): T = withContext(Dispatchers.Default) {
+        if (contentType !in LibraryContentType.availableFor(library)) throw ApiException("이 라이브러리에서 지원하지 않는 표시 종류입니다.")
+        val generation = browseCacheGeneration.get()
+        val account = token
+        val identity = spoilerKey()
+        val grant = spoilerGrant()
+        var privateContent = library.isSpoiler
+        suspend fun validate() {
+            currentCoroutineContext().ensureActive()
+            if (account != token || generation != browseCacheGeneration.get()) throw CancellationException("목록 요청이 종료되었습니다.")
+            if (privateContent && (grant == null || !spoilerUnlocked ||
+                    !SpoilerAccessRegistry.isCurrent(identity, grant))) {
+                throw ApiException("스포일러 표시가 잠겼습니다. PIN으로 다시 열어 주세요.", 403)
+            }
+        }
+        validate()
+        val normalizedQuery = query.trim()
+        val selectedSort = sort.forContentType(contentType)
+        val key = "${library.id}:${library.type}:${library.isSpoiler}:$normalizedQuery:$selectedSort:$contentType:${LibraryWatchFilter.ALL}"
+        val page = browseCache[key]?.takeUnless { refresh } ?: run {
+            val catalog = browseCatalog(library, contentType, selectedSort, normalizedQuery)
+            privateContent = privateContent || catalog.any { it.isSpoiler }
+            validate()
+            cacheBrowsePage(key, generation, CachedItems(System.currentTimeMillis(), catalog, catalog.size))
+        }
+        privateContent = privateContent || page.items.any { it.isSpoiler }
+        validate()
+        action(page.items, ::validate)
     }
 
     /** Movies/shows are full arrays in beta4; paginate them locally, never fake API offsets. */

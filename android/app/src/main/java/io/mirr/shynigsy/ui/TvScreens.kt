@@ -590,17 +590,27 @@ internal fun TvLibrary(state: AppState, model: AppViewModel, onWatchOptions: (Me
         change()
     }
     LibraryAutoLoad(grid, listOf(state.library?.id, state.libraryBrowseRevision, state.query,
-        state.librarySort, state.libraryContentType, state.spoilerUnlocked), state.items.size, visibleItems.size,
-        state.total, state.busy, state.error != null, model::loadMore)
+        state.librarySort, state.libraryContentType, state.spoilerUnlocked, state.libraryStartOffset, state.libraryIndexJumpRevision),
+        state.libraryStartOffset + state.items.size, visibleItems.size,
+        state.total, state.busy || state.libraryIndex != null, state.error != null, model::loadMore)
     val restoreKey = focusedKey?.takeIf { it in visibleItemKeys }
         ?: visibleItems.firstOrNull()?.let(::tvMediaKey)
     val modelIsTelevision = LocalContext.current.isTelevision()
-    LaunchedEffect(state.busy, state.items.isNotEmpty()) {
+    var appliedJump by rememberSaveable(library.id) { mutableLongStateOf(0L) }
+    LaunchedEffect(state.busy, state.items.isNotEmpty(), state.libraryIndexJumpRevision) {
+        if (appliedJump != state.libraryIndexJumpRevision) {
+            focusedKey = null
+            focusRequested = false
+            grid.scrollToItem(0)
+            appliedJump = state.libraryIndexJumpRevision
+        }
         if (modelIsTelevision && !state.busy && !focusRequested) {
             withFrameNanos { }
-            initialFocus.requestFocus()
-            focusRequested = true
+            focusRequested = runCatching { initialFocus.requestFocus() }.getOrDefault(false)
         }
+    }
+    state.libraryIndex?.let { index ->
+        LibraryTitleIndexDialog(index, model::jumpLibraryIndex, model::openLibraryIndex, model::dismissLibraryIndex)
     }
     LazyVerticalGrid(GridCells.Adaptive(if (modelIsTelevision) 152.dp else 114.dp), Modifier.fillMaxSize().testTag("tv-library"),
         state = grid,
@@ -610,11 +620,13 @@ internal fun TvLibrary(state: AppState, model: AppViewModel, onWatchOptions: (Me
             PlexLibraryToolbar(library, state.librarySort, state.libraryContentType, state.busy, state.spoilerUnlocked,
                 onSort = { changeOptions { model.setLibraryOptions(sort = it) } },
                 onContentType = { changeOptions { model.setLibraryOptions(contentType = it) } },
-                firstControlModifier = if (restoreKey == null) Modifier.focusRequester(initialFocus) else Modifier)
+                firstControlModifier = if (restoreKey == null) Modifier.focusRequester(initialFocus) else Modifier,
+                onIndex = model::openLibraryIndex)
         }
         item(span = { GridItemSpan(maxLineSpan) }) {
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                Text("${state.total}개", style = MaterialTheme.typography.titleMedium)
+                Text(if (state.libraryStartOffset > 0 && visibleItems.isNotEmpty()) "총 ${state.total}개 · ${state.libraryStartOffset + 1}번째부터" else "${state.total}개",
+                    style = MaterialTheme.typography.titleMedium)
             }
         }
         if (state.error != null) item(span = { GridItemSpan(maxLineSpan) }) { Text(state.error, color = MaterialTheme.colorScheme.error) }

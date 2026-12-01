@@ -31,4 +31,16 @@ class LibraryPageAppendTest {
         assertEquals(3, result.items.size)
         assertEquals(3, result.total)
     }
+
+    @Test fun anIndexedWindowKeepsAbsolutePaginationWhenTheServerEndsEarly() {
+        val result = appendLibraryPage(listOf(item(71), item(72)), MediaPage(emptyList(), 500), startOffset = 70)
+        assertEquals(72, result.total)
+        assertEquals(listOf(71, 72), result.items.map { it.id })
+    }
+
+    @Test fun anIndexedWindowStillAppendsTheNextAbsolutePage() {
+        val result = appendLibraryPage(listOf(item(71), item(72)), MediaPage(listOf(item(73)), 100), startOffset = 70)
+        assertEquals(100, result.total)
+        assertEquals(listOf(71, 72, 73), result.items.map { it.id })
+    }
 }
