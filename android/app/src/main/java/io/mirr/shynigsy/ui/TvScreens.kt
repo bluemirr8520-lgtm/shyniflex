@@ -592,10 +592,15 @@ internal fun TvLibrary(state: AppState, model: AppViewModel, onWatchOptions: (Me
     LibraryAutoLoad(grid, listOf(state.library?.id, state.libraryBrowseRevision, state.query,
         state.librarySort, state.libraryContentType, state.spoilerUnlocked, state.libraryStartOffset, state.libraryIndexJumpRevision),
         state.libraryStartOffset + state.items.size, visibleItems.size,
-        state.total, state.busy || state.libraryIndex != null, state.error != null, model::loadMore)
+        state.total, state.busy, state.error != null, model::loadMore)
     val restoreKey = focusedKey?.takeIf { it in visibleItemKeys }
         ?: visibleItems.firstOrNull()?.let(::tvMediaKey)
     val modelIsTelevision = LocalContext.current.isTelevision()
+    LaunchedEffect(library, state.libraryContentType, state.libraryIndex == null, state.busy) {
+        // A restored detail screen can return to an already cached library without
+        // making another browse request. First-page publications prepare it sooner.
+        if (!state.busy && state.libraryIndex == null) model.ensureLibraryIndex()
+    }
     var appliedJump by rememberSaveable(library.id) { mutableLongStateOf(0L) }
     LaunchedEffect(state.busy, state.items.isNotEmpty(), state.libraryIndexJumpRevision) {
         if (appliedJump != state.libraryIndexJumpRevision) {
@@ -609,37 +614,42 @@ internal fun TvLibrary(state: AppState, model: AppViewModel, onWatchOptions: (Me
             focusRequested = runCatching { initialFocus.requestFocus() }.getOrDefault(false)
         }
     }
-    state.libraryIndex?.let { index ->
-        LibraryTitleIndexDialog(index, model::jumpLibraryIndex, model::openLibraryIndex, model::dismissLibraryIndex)
-    }
-    LazyVerticalGrid(GridCells.Adaptive(if (modelIsTelevision) 152.dp else 114.dp), Modifier.fillMaxSize().testTag("tv-library"),
-        state = grid,
-        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 16.dp),
-        horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(18.dp)) {
-        item(span = { GridItemSpan(maxLineSpan) }) {
-            PlexLibraryToolbar(library, state.librarySort, state.libraryContentType, state.busy, state.spoilerUnlocked,
-                onSort = { changeOptions { model.setLibraryOptions(sort = it) } },
-                onContentType = { changeOptions { model.setLibraryOptions(contentType = it) } },
-                firstControlModifier = if (restoreKey == null) Modifier.focusRequester(initialFocus) else Modifier,
-                onIndex = model::openLibraryIndex)
-        }
-        item(span = { GridItemSpan(maxLineSpan) }) {
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                Text(if (state.libraryStartOffset > 0 && visibleItems.isNotEmpty()) "총 ${state.total}개 · ${state.libraryStartOffset + 1}번째부터" else "${state.total}개",
-                    style = MaterialTheme.typography.titleMedium)
+    Row(Modifier.fillMaxSize()) {
+        LazyVerticalGrid(GridCells.Adaptive(if (modelIsTelevision) 152.dp else 114.dp), Modifier.weight(1f).fillMaxHeight().testTag("tv-library"),
+            state = grid,
+            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 16.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(18.dp)) {
+            item(span = { GridItemSpan(maxLineSpan) }) {
+                PlexLibraryToolbar(library, state.librarySort, state.libraryContentType, state.busy, state.spoilerUnlocked,
+                    onSort = { changeOptions { model.setLibraryOptions(sort = it) } },
+                    onContentType = { changeOptions { model.setLibraryOptions(contentType = it) } },
+                    firstControlModifier = if (restoreKey == null) Modifier.focusRequester(initialFocus) else Modifier)
+            }
+            item(span = { GridItemSpan(maxLineSpan) }) {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                    Text(if (state.libraryStartOffset > 0 && visibleItems.isNotEmpty()) "총 ${state.total}개 · ${state.libraryStartOffset + 1}번째부터" else "${state.total}개",
+                        style = MaterialTheme.typography.titleMedium)
+                }
+            }
+            if (state.error != null) item(span = { GridItemSpan(maxLineSpan) }) { Text(state.error, color = MaterialTheme.colorScheme.error) }
+            if (state.items.isEmpty()) item(span = { GridItemSpan(maxLineSpan) }) {
+                Text(if (state.busy) "작품을 불러오는 중입니다" else "표시할 작품이 없습니다")
+            }
+            items(visibleItems, key = ::tvMediaKey) { item ->
+                TvMediaCard(item, model, modifier = if (tvMediaKey(item) == restoreKey) Modifier.focusRequester(initialFocus) else Modifier,
+                    onSelect = { focusedKey = tvMediaKey(item) },
+                    onClick = { model.openItem(item) }, onWatchOptions = { onWatchOptions(item) })
+            }
+            if (state.busy && state.items.isNotEmpty() && state.libraryStartOffset + state.items.size < state.total) item(span = { GridItemSpan(maxLineSpan) }) {
+                LinearProgressIndicator(Modifier.fillMaxWidth().padding(vertical = 8.dp))
             }
         }
-        if (state.error != null) item(span = { GridItemSpan(maxLineSpan) }) { Text(state.error, color = MaterialTheme.colorScheme.error) }
-        if (state.items.isEmpty()) item(span = { GridItemSpan(maxLineSpan) }) {
-            Text(if (state.busy) "작품을 불러오는 중입니다" else "표시할 작품이 없습니다")
-        }
-        items(visibleItems, key = ::tvMediaKey) { item ->
-            TvMediaCard(item, model, modifier = if (tvMediaKey(item) == restoreKey) Modifier.focusRequester(initialFocus) else Modifier,
-                onSelect = { focusedKey = tvMediaKey(item) },
-                onClick = { model.openItem(item) }, onWatchOptions = { onWatchOptions(item) })
-        }
-        if (state.busy && state.items.isNotEmpty() && state.items.size < state.total) item(span = { GridItemSpan(maxLineSpan) }) {
-            LinearProgressIndicator(Modifier.fillMaxWidth().padding(vertical = 8.dp))
+        key(state.server, state.userName, library.id, library.type, library.isSpoiler,
+            state.libraryContentType, state.spoilerUnlocked) {
+            LibraryTitleIndexRail(
+                state.libraryIndex.takeIf { !library.isSpoiler || state.spoilerUnlocked }, state.busy,
+                model::jumpLibraryIndex, model::retryLibraryIndex,
+                modifier = Modifier.width(if (modelIsTelevision) 44.dp else 40.dp), contentFocusRequester = initialFocus)
         }
     }
 }

@@ -151,6 +151,8 @@ internal fun withoutSpoilerContent(state: AppState): AppState {
         library = state.library?.takeUnless { it.isSpoiler },
         items = if (privateScreen) emptyList() else state.items.filterNot { it.isSpoiler },
         total = if (privateScreen) 0 else state.total,
+        libraryIndex = null,
+        libraryStartOffset = if (privateScreen) 0 else state.libraryStartOffset,
         detailStack = if (privateScreen) emptyList() else state.detailStack.map { detail ->
             detail.copy(children = detail.children.filterNot { it.isSpoiler }, seasons = detail.seasons.filterNot { it.isSpoiler })
         },
@@ -206,6 +208,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     private var requestJob: Job? = null
     private var libraryIndexJob: Job? = null
     private var libraryIndexRequest = 0L
+    private var libraryIndexNeedsRefresh = false
     private var tvQrLoginJob: Job? = null
     private var tvQrLoginRevision = 0L
     private var tvApprovalJob: Job? = null
@@ -524,7 +527,6 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun launchRequest(keepCompletedEpisodePending: Boolean = false, quiet: Boolean = false, block: suspend () -> Unit) {
-        dismissLibraryIndex()
         dismissPlaybackResolution()
         requestJob?.cancel()
         val current = ++revision
@@ -1320,7 +1322,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     /** Drop every private screen/result before a revoked grant can leave stale content visible. */
     private fun clearSpoilerUi() {
-        dismissLibraryIndex()
+        clearLibraryIndex()
         multipartResumeHomeJob?.cancel(); multipartResumeHomeJob = null
         multipartResumeHome.value = multipartResumeHome.value?.let { snapshot ->
             snapshot.copy(cards = snapshot.cards.filterNot { it.isSpoiler })
@@ -1341,8 +1343,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         saveHomeSnapshot()
     }
 
-    private fun cancelDetailDiscoveryJobs(clear: Boolean = false) {
-        dismissLibraryIndex()
+    private fun cancelDetailDiscoveryJobs(clear: Boolean = false, keepLibraryIndex: Boolean = false) {
+        clearLibraryIndex(keepEntries = keepLibraryIndex)
         dismissPlaybackResolution()
         relatedWorksRevision++; actorWorksRevision++
         relatedWorksJob?.cancel(); relatedWorksJob = null
@@ -1716,54 +1718,67 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 // preliminary copy would keep unknown badges and incorrectly end pagination.
                 val displayed = if (prefix.isEmpty()) page else appendLibraryPage(prefix, page, owner.libraryStartOffset)
                 mutableState.update { reconcile(it.copy(items = displayed.items.map(::collectionWatchState), total = displayed.total)) }
+                // The complete catalog is cached before this first publication. Build the
+                // resident rail once from that snapshot, without another catalog download.
+                ensureLibraryIndex()
             }
         }
     }
 
-    fun openLibraryIndex() {
+    fun ensureLibraryIndex(refresh: Boolean = false) {
         val active = client ?: return
         val owner = mutableState.value
         val library = owner.library ?: return
-        if (owner.busy || owner.searchOpen || owner.detailStack.isNotEmpty()) return
+        if (!owner.loggedIn || (owner.libraryIndex != null && !libraryIndexNeedsRefresh) ||
+            owner.searchOpen || owner.detailStack.isNotEmpty()) return
         if (library.isSpoiler && (!owner.spoilerUnlocked || !active.spoilerUnlocked)) { clearSpoilerUi(); return }
-        stopAutomaticSync()
-        dismissLibraryIndex()
         val request = ++libraryIndexRequest
-        val navigation = revision
+        libraryIndexNeedsRefresh = false
         val account = active.token
         val grant = SpoilerAccessRegistry.changes.value
         fun current(): Boolean {
             val state = mutableState.value
             return request == libraryIndexRequest && active === client && account == active.token &&
-                navigation == revision && state.loggedIn && state.library == library &&
+                state.loggedIn && state.library == library &&
                 state.libraryContentType == owner.libraryContentType && !state.searchOpen && state.detailStack.isEmpty() &&
                 grant == SpoilerAccessRegistry.changes.value &&
                 (!library.isSpoiler || (state.spoilerUnlocked && active.spoilerUnlocked))
         }
-        mutableState.update { it.copy(libraryIndex = LibraryTitleIndexState(loading = true)) }
+        val previousEntries = owner.libraryIndex?.entries.orEmpty()
+        mutableState.update { it.copy(libraryIndex = LibraryTitleIndexState(entries = previousEntries, loading = true)) }
         libraryIndexJob = viewModelScope.launch {
             try {
                 val entries = withTimeoutOrNull(15_000L) { active.libraryTitleIndex(library, owner.libraryContentType,
-                    refresh = owner.librarySort != LibrarySort.TITLE_ASC || owner.query.isNotBlank()) }
-                    ?: throw ApiException("인덱스 조회가 지연됩니다. 잠시 후 다시 열어 주세요.")
+                    refresh = refresh || owner.librarySort != LibrarySort.TITLE_ASC || owner.query.isNotBlank()) }
+                    ?: throw ApiException("인덱스 조회가 지연됩니다. 잠시 후 다시 시도해 주세요.")
                 if (current()) mutableState.update { it.copy(libraryIndex = LibraryTitleIndexState(entries = entries)) }
             } catch (cancel: CancellationException) { throw cancel }
               catch (error: Exception) {
                 if (current()) {
                     if (error is ApiException && error.status == 401) expireSession()
                     else if (error is ApiException && error.status == 403 && library.isSpoiler) clearSpoilerUi()
-                    else mutableState.update { it.copy(libraryIndex = LibraryTitleIndexState(
+                    else mutableState.update { it.copy(libraryIndex = LibraryTitleIndexState(entries = previousEntries,
                         error = "인덱스를 불러오지 못했습니다. 다시 시도해 주세요.")) }
                 }
             }
         }
     }
 
-    fun dismissLibraryIndex() {
+    fun retryLibraryIndex() {
+        if (mutableState.value.busy) return
+        clearLibraryIndex(keepEntries = true)
+        ensureLibraryIndex(refresh = true)
+    }
+
+    private fun clearLibraryIndex(keepEntries: Boolean = false) {
         libraryIndexRequest++
         libraryIndexJob?.cancel()
         libraryIndexJob = null
-        mutableState.update { if (it.libraryIndex == null) it else it.copy(libraryIndex = null) }
+        libraryIndexNeedsRefresh = keepEntries
+        mutableState.update { state ->
+            if (state.libraryIndex == null) state
+            else state.copy(libraryIndex = if (keepEntries) state.libraryIndex.copy(loading = true, error = null) else null)
+        }
     }
 
     fun jumpLibraryIndex(entry: LibraryTitleIndexEntry) {
@@ -1773,9 +1788,14 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         if (snapshot.busy || snapshot.searchOpen || snapshot.detailStack.isNotEmpty() ||
             snapshot.libraryIndex?.entries?.none { it.key == entry.key } != false) return
         if (library.isSpoiler && (!snapshot.spoilerUnlocked || !active.spoilerUnlocked)) { clearSpoilerUi(); return }
-        dismissLibraryIndex()
+        // A rail refresh may still be running when an existing letter is selected.
+        // Do not let its later catalog replace the snapshot used by this jump.
+        libraryIndexRequest++
+        libraryIndexJob?.cancel(); libraryIndexJob = null
+        libraryIndexNeedsRefresh = false
         mutableState.update { it.copy(query = "", librarySort = LibrarySort.TITLE_ASC,
             items = emptyList(), total = 0, libraryStartOffset = entry.offset,
+            libraryIndex = it.libraryIndex?.copy(loading = false, error = null),
             libraryBrowseRevision = it.libraryBrowseRevision + 1,
             libraryIndexJumpRevision = it.libraryIndexJumpRevision + 1) }
         val owner = mutableState.value
@@ -1820,7 +1840,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         val snapshot = mutableState.value
         val active = client ?: return
         val library = snapshot.library ?: return
-        if (snapshot.busy || snapshot.libraryIndex != null || snapshot.detailStack.isNotEmpty() ||
+        if (snapshot.busy || snapshot.detailStack.isNotEmpty() ||
             snapshot.libraryStartOffset + snapshot.items.size >= snapshot.total) return
         launchRequest {
             val publish = libraryPagePublisher(active, snapshot, prefix = snapshot.items)
@@ -1834,6 +1854,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         val active = client ?: return
         val snapshot = mutableState.value
         val library = snapshot.library ?: return
+        clearLibraryIndex(keepEntries = true)
         mutableState.update { it.copy(query = query, items = emptyList(), total = 0, libraryStartOffset = 0,
             libraryBrowseRevision = it.libraryBrowseRevision + 1) }
         launchRequest {
@@ -1852,6 +1873,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         if (contentType !in LibraryContentType.availableFor(library)) return
         val selectedSort = if (contentType != snapshot.libraryContentType) LibrarySort.defaultFor(contentType)
             else sort.forContentType(contentType)
+        clearLibraryIndex(keepEntries = contentType == snapshot.libraryContentType)
         mutableState.update { it.copy(librarySort = selectedSort, libraryContentType = contentType, items = emptyList(), total = 0, libraryStartOffset = 0,
             libraryBrowseRevision = it.libraryBrowseRevision + 1) }
         launchRequest {
@@ -2485,7 +2507,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     fun syncIfDue() {
         val current = mutableState.value
         if (client == null || !current.loggedIn || current.busy || current.homeLoading || current.spoilerBusy ||
-            current.spoilerPromptOpen || current.libraryIndex != null || current.playback != null || current.playbackResolution != null ||
+            current.spoilerPromptOpen || current.playback != null || current.playbackResolution != null ||
             current.completedEpisodePending != null || requestJob?.isActive == true || refreshJob?.isActive == true ||
             current.tvLoginApproval != null || actorWorksJob?.isActive == true || relatedWorksJob?.isActive == true) return
         val now = android.os.SystemClock.elapsedRealtime()
@@ -2507,7 +2529,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     private fun refreshCurrent(reconcile: (AppState) -> AppState = { it },
         allowHomeInteraction: Boolean = true, watchOnly: Boolean = false, background: Boolean = false, automatic: Boolean = false) {
         val active = client ?: return
-        if (!watchOnly) cancelDetailDiscoveryJobs()
+        if (!watchOnly) cancelDetailDiscoveryJobs(keepLibraryIndex = true)
         if (!watchOnly) {
             active.invalidateSeriesCounts()
             mutableState.update { it.copy(seriesCountRevision = it.seriesCountRevision + 1,

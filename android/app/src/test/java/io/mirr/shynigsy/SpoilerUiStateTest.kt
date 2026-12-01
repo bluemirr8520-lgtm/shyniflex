@@ -1,6 +1,8 @@
 package io.mirr.shynigsy
 
 import io.mirr.shynigsy.data.Library
+import io.mirr.shynigsy.data.LibraryTitleIndexEntry
+import io.mirr.shynigsy.data.LibraryTitleIndexState
 import io.mirr.shynigsy.data.MediaDetails
 import io.mirr.shynigsy.data.MediaItem
 import io.mirr.shynigsy.data.MediaVersion
@@ -70,6 +72,17 @@ class SpoilerUiStateTest {
         assertEquals(listOf(publicLibrary), locked.libraries)
         assertEquals(0, locked.searchFailureCount)
         assertFalse(locked.busy)
+    }
+
+    @Test fun revocationRemovesTheResidentPrivateIndexAndItsBrowseOffset() {
+        val state = AppState(loggedIn = true, library = privateLibrary, spoilerUnlocked = true,
+            items = listOf(privateItem), libraryStartOffset = 90, total = 200,
+            libraryIndex = LibraryTitleIndexState(listOf(LibraryTitleIndexEntry("B", "B", 90, 110))))
+        val locked = withoutSpoilerContent(state)
+        assertNull(locked.libraryIndex)
+        assertEquals(0, locked.libraryStartOffset)
+        assertEquals(0, locked.total)
+        assertNull(locked.library)
     }
 
     private fun playback(item: MediaItem) = PlaybackSpec("test", "https://example.invalid/test", itemId = item.id,

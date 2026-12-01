@@ -44,31 +44,32 @@ import org.junit.runner.RunWith
 /** Index navigation uses an isolated account and returns every response before DNS/network. */
 @RunWith(AndroidJUnit4::class)
 class LibraryTitleIndexFlowTest {
-    @Test fun openingPreservesSortAndJumpPagesFromItsAbsoluteOffset() = runBlocking {
+    @Test fun automaticRailStaysVisibleWhilePagingJumpingAndChangingSort() = runBlocking {
         Fixture().use { fixture ->
             fixture.await { !it.restoringSession }
-            val original = listOf(MediaItem(999, 7, "현재 화면", "movie"))
             fixture.main {
                 fixture.state.value = AppState(loggedIn = true, server = "https://example.invalid",
-                    library = fixture.library, items = original, total = 200, librarySort = LibrarySort.RECENT)
-                fixture.model.openLibraryIndex()
+                    libraries = listOf(fixture.library))
+                fixture.model.selectLibrary(fixture.library)
             }
-            fixture.await { it.libraryIndex?.entries?.isNotEmpty() == true }
+            fixture.await { !it.busy && it.libraryIndex?.loading == false && it.libraryIndex?.entries?.isNotEmpty() == true }
+            val entries = fixture.state.value.libraryIndex!!.entries
+            assertEquals(1, fixture.catalogCalls.get())
             fixture.main {
-                val state = fixture.state.value
-                assertEquals(original, state.items)
-                assertEquals(LibrarySort.RECENT, state.librarySort)
-                val calls = fixture.calls.get()
+                fixture.model.ensureLibraryIndex()
                 fixture.model.loadMore()
-                assertEquals(calls, fixture.calls.get())
-                assertNotNull(fixture.state.value.libraryIndex)
-                fixture.model.jumpLibraryIndex(state.libraryIndex!!.entries.single { it.key == "B" })
+            }
+            fixture.await { !it.busy && it.items.size == 120 }
+            assertEquals(1, fixture.catalogCalls.get())
+            assertEquals(entries, fixture.state.value.libraryIndex!!.entries)
+            fixture.main {
+                fixture.model.jumpLibraryIndex(entries.single { it.key == "B" })
             }
             fixture.await { !it.busy && it.libraryStartOffset == 90 && it.items.size == 60 }
             fixture.main {
                 assertEquals(91, fixture.state.value.items.first().id)
                 assertEquals(LibrarySort.TITLE_ASC, fixture.state.value.librarySort)
-                assertNull(fixture.state.value.libraryIndex)
+                assertEquals(entries, fixture.state.value.libraryIndex!!.entries)
                 fixture.model.loadMore()
             }
             fixture.await { !it.busy && it.items.size == 110 }
@@ -81,9 +82,11 @@ class LibraryTitleIndexFlowTest {
                 fixture.model.loadMore()
                 assertEquals(calls, fixture.calls.get())
                 fixture.model.setLibraryOptions(LibrarySort.RECENT)
+                assertEquals(entries, fixture.state.value.libraryIndex!!.entries)
             }
-            fixture.await { !it.busy && it.librarySort == LibrarySort.RECENT && it.items.size == 60 }
+            fixture.await { !it.busy && it.librarySort == LibrarySort.RECENT && it.items.size == 60 && it.libraryIndex?.loading == false }
             assertEquals(0, fixture.state.value.libraryStartOffset)
+            assertEquals(entries, fixture.state.value.libraryIndex!!.entries)
             fixture.main { fixture.model.selectLibrary(fixture.library.copy(id = 8)) }
             fixture.await { !it.busy && it.library?.id == 8 && it.items.size == 60 }
             assertEquals(0, fixture.state.value.libraryStartOffset)
@@ -92,20 +95,20 @@ class LibraryTitleIndexFlowTest {
         }
     }
 
-    @Test fun aLateIndexResponseCannotReopenTheDialogAfterChangingLibraries() = runBlocking {
+    @Test fun aLateIndexResponseCannotReplaceAnotherLibrarysRail() = runBlocking {
         val started = CountDownLatch(1)
         val release = CountDownLatch(1)
-        Fixture(started, release).use { fixture ->
+        Fixture(started, release, library8OnlyZ = true).use { fixture ->
             fixture.await { !it.restoringSession }
             fixture.main {
                 fixture.state.value = AppState(loggedIn = true, server = "https://example.invalid", library = fixture.library)
-                fixture.model.openLibraryIndex()
+                fixture.model.ensureLibraryIndex()
             }
             assertTrue(started.await(5, TimeUnit.SECONDS))
             fixture.main { fixture.model.selectLibrary(fixture.library.copy(id = 8)) }
             release.countDown()
-            fixture.await { !it.busy && it.library?.id == 8 && it.items.size == 60 }
-            assertNull(fixture.state.value.libraryIndex)
+            fixture.await { !it.busy && it.library?.id == 8 && it.items.size == 60 && it.libraryIndex?.loading == false }
+            assertEquals(listOf("Z"), fixture.state.value.libraryIndex!!.entries.map { it.key })
             assertEquals(0, fixture.state.value.libraryStartOffset)
             assertTrue(fixture.state.value.items.all { it.libraryId == 8 })
         }
@@ -141,36 +144,118 @@ class LibraryTitleIndexFlowTest {
         }
     }
 
+    @Test fun failedRailRefreshKeepsExistingLettersAndCanBeRetried() = runBlocking {
+        Fixture().use { fixture ->
+            fixture.await { !it.restoringSession }
+            fixture.main {
+                fixture.state.value = AppState(loggedIn = true, server = "https://example.invalid")
+                fixture.model.selectLibrary(fixture.library)
+            }
+            fixture.await { !it.busy && it.libraryIndex?.loading == false }
+            val entries = fixture.state.value.libraryIndex!!.entries
+            val original = fixture.state.value.items
+            fixture.catalogFailure.set(1)
+            fixture.main {
+                fixture.model.retryLibraryIndex()
+                assertEquals(entries, fixture.state.value.libraryIndex!!.entries)
+                assertTrue(fixture.state.value.libraryIndex!!.loading)
+            }
+            fixture.await { it.libraryIndex?.error != null }
+            assertEquals(entries, fixture.state.value.libraryIndex!!.entries)
+            assertEquals(original, fixture.state.value.items)
+            fixture.main { fixture.model.retryLibraryIndex() }
+            fixture.await { it.libraryIndex?.loading == false && it.libraryIndex?.error == null }
+            assertEquals(entries, fixture.state.value.libraryIndex!!.entries)
+            assertEquals(3, fixture.catalogCalls.get())
+        }
+    }
+
+    @Test fun aFailedLetterJumpKeepsTheRailAvailableForAnotherAttempt() = runBlocking {
+        Fixture().use { fixture ->
+            fixture.await { !it.restoringSession }
+            fixture.main {
+                fixture.state.value = AppState(loggedIn = true, server = "https://example.invalid")
+                fixture.model.selectLibrary(fixture.library)
+            }
+            fixture.await { !it.busy && it.libraryIndex?.loading == false }
+            val entries = fixture.state.value.libraryIndex!!.entries
+            val target = entries.single { it.key == "B" }
+            fixture.progressFailure.set(1)
+            fixture.main { fixture.model.jumpLibraryIndex(target) }
+            fixture.await { !it.busy && it.error != null }
+            assertEquals(entries, fixture.state.value.libraryIndex!!.entries)
+            fixture.main { fixture.model.jumpLibraryIndex(target) }
+            fixture.await { !it.busy && it.error == null && it.items.size == 60 }
+            assertEquals(90, fixture.state.value.libraryStartOffset)
+            assertEquals(91, fixture.state.value.items.first().id)
+            assertEquals(entries, fixture.state.value.libraryIndex!!.entries)
+            assertEquals(1, fixture.catalogCalls.get())
+        }
+    }
+
+    @Test fun aResidentRailDoesNotBlockPeriodicWatchSynchronization() = runBlocking {
+        Fixture().use { fixture ->
+            fixture.await { !it.restoringSession }
+            fixture.main {
+                fixture.state.value = AppState(loggedIn = true, server = "https://example.invalid",
+                    libraries = listOf(fixture.library))
+                fixture.model.selectLibrary(fixture.library)
+            }
+            fixture.await { !it.busy && it.libraryIndex?.loading == false }
+            val entries = fixture.state.value.libraryIndex!!.entries
+            fixture.main { fixture.model.syncIfDue() }
+            withTimeout(10_000L) { while (fixture.continueCalls.get() == 0) delay(10) }
+            assertEquals(entries, fixture.state.value.libraryIndex!!.entries)
+            assertEquals(1, fixture.catalogCalls.get())
+        }
+    }
+
     private class Fixture(private val started: CountDownLatch? = null,
-        private val release: CountDownLatch? = null) : AutoCloseable {
+        private val release: CountDownLatch? = null, private val library8OnlyZ: Boolean = false) : AutoCloseable {
         private val instrumentation = InstrumentationRegistry.getInstrumentation()
         private val application = FixtureApplication(ApplicationProvider.getApplicationContext<Application>())
         private val store = ViewModelStore()
         val library = Library(7, "영화", "movie")
         val calls = AtomicInteger()
+        val catalogCalls = AtomicInteger()
+        val continueCalls = AtomicInteger()
+        val catalogFailure = AtomicInteger()
+        val progressFailure = AtomicInteger()
         val catalogSuffix = AtomicReference("")
         private val transport = OkHttpClient.Builder().dns(object : Dns {
             override fun lookup(hostname: String): List<InetAddress> = throw IOException("Fixture must never use DNS")
         }).addInterceptor { chain ->
             val request = chain.request()
             calls.incrementAndGet()
+            var status = 200
             val body = when (request.url.encodedPath) {
                 "/libraries/7/movies", "/libraries/8/movies" -> {
+                    catalogCalls.incrementAndGet()
                     if (request.url.encodedPath == "/libraries/7/movies" && started != null) {
                         started.countDown()
                         check(release!!.await(5, TimeUnit.SECONDS))
                     }
-                    JSONArray().also { rows -> repeat(200) { index ->
-                        val title = if (index < 90) "A" else if (index < 160) "B" else "가"
+                    if (catalogFailure.compareAndSet(1, 0)) {
+                        status = 503
+                        "{}"
+                    } else JSONArray().also { rows -> repeat(200) { index ->
+                        val title = if (library8OnlyZ && request.url.encodedPath == "/libraries/8/movies") "Z"
+                            else if (index < 90) "A" else if (index < 160) "B" else "가"
                         rows.put(JSONObject().put("id", index + 1).put("title", "$title ${index + 1}${catalogSuffix.get()}"))
                     } }.toString()
                 }
-                "/playback/progress" -> "{}"
+                "/playback/progress" -> {
+                    if (progressFailure.compareAndSet(1, 0)) status = 503
+                    "{}"
+                }
                 "/libraries" -> "[]"
-                "/continue-watching" -> """{"items":[]}"""
+                "/continue-watching" -> {
+                    continueCalls.incrementAndGet()
+                    """{"items":[]}"""
+                }
                 else -> throw IOException("Unexpected fixture route")
             }
-            Response.Builder().request(request).protocol(Protocol.HTTP_1_1).code(200).message("fixture")
+            Response.Builder().request(request).protocol(Protocol.HTTP_1_1).code(status).message("fixture")
                 .body(body.toResponseBody("application/json".toMediaType())).build()
         }.build()
         private val client = ShyniClient("https://example.invalid", "fixture-token", transport, "index-fixture")
