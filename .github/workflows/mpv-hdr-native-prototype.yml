@@ -28,7 +28,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y autoconf automake autopoint gettext pkgconf libtool ninja-build python3-venv gperf nasm
           python3 -m venv "$RUNNER_TEMP/mpv-tools"
-          "$RUNNER_TEMP/mpv-tools/bin/pip" install 'meson==1.7.2'
+          printf '%s\n' 'meson==1.11.0 --hash=sha256:9774eb62bbf2cb8043aa3feb771c09b510d112c0c382221e29aea7453ecce753' > "$RUNNER_TEMP/meson-requirements.txt"
+          "$RUNNER_TEMP/mpv-tools/bin/pip" install --require-hashes --only-binary=:all: -r "$RUNNER_TEMP/meson-requirements.txt"
           echo "$RUNNER_TEMP/mpv-tools/bin" >> "$GITHUB_PATH"
           python3 -m unittest discover -s experiments/mpv-hdr -p 'test_*.py'
       - name: Install pinned Android toolchain

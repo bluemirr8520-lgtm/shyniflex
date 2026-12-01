@@ -6,7 +6,8 @@ signing configuration are untouched.
 
 The build restores the verified 1.0.123 corresponding-source bundle, applies
 Plezy's public Android EGL PQ patch, and builds only arm64 with the pinned NDK
-r30 toolchain. The patch source is:
+r30 toolchain. Fontconfig 2.18.3 requires Meson 1.11 or later, so Meson 1.11.0
+is pinned and its published wheel hash is verified. The patch source is:
 https://github.com/edde746/mpv-build/blob/43324582df6c1413c8ea2094563f5e3517317eef/patches/mpv/pool/0134-egl-android-bt2020-pq-surface.patch
 
 The patch alone does not enable HDR. A future isolated test application must

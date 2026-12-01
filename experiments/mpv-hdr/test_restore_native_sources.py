@@ -15,7 +15,7 @@ class WrapperLinkPolicyTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             link, target = restore.checked_wrapper_link(root, ZipInfo(restore.WRAPPER_LINK), b"libs/")
-            self.assertEqual(link, root / restore.WRAPPER_LINK)
+            self.assertEqual(link, root.resolve() / restore.WRAPPER_LINK)
             self.assertEqual(target, "libs/")
             self.assertTrue((link.parent / target).resolve().is_relative_to(root.resolve()))
 
