@@ -125,7 +125,20 @@ class PlaybackStartupOverlapTest {
                 assertEquals(0L, result.streamStartPositionMs)
                 assertFalse("Automatic original selection must not invent an AAC output proof", result.aacConversionContext)
             }
-            assertEquals(15, requests.size)
+            // This legacy fixture answers HLS with 404. Metadata still overlaps;
+            // each delivery now adds exactly one bounded compatibility probe.
+            val hls = requests.filter { it.requestUrl!!.encodedPath == "/transcode/90/hls" }
+            assertEquals(18, requests.size)
+            assertEquals(15, requests.size - hls.size)
+            assertEquals(listOf("remux", "audio", "video"), hls.map { it.requestUrl!!.queryParameter("mode") })
+            hls.forEach {
+                assertEquals("POST", it.method)
+                assertEquals("65000", it.requestUrl!!.queryParameter("start_ms"))
+                assertEquals("720", it.requestUrl!!.queryParameter("max_height"))
+                assertEquals("video-ticket", it.requestUrl!!.queryParameter("ticket"))
+                assertFalse(it.requestUrl!!.queryParameter("client_session_id").isNullOrBlank())
+                assertNull(it.getHeader("Authorization"))
+            }
         }
     } }
 

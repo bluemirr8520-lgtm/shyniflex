@@ -1741,6 +1741,14 @@ class NativePlayerActivity : AppCompatActivity() {
         playerTransportSpec = spec
         retireUnusedHlsTransports()
         if (created is MpvPlayer) {
+            created.mayRequestHlsSeek = {
+                mayAcceptHlsSeek(currentPlayer = player === created,
+                    closing = exiting || isDestroyed,
+                    ownSeekRunning = hlsSeekJob?.isActive == true,
+                    refreshing = refreshing, conversionLoading = conversionLoading,
+                    navigationLoading = navigationLoading,
+                    spoilerRotating = spoilerPreparing || spoilerRotationJob?.isActive == true)
+            }
             created.onHlsSeekRequested = { target ->
                 if (player === created && !exiting) requestHlsPosition(target,
                     gestures.playWhenReadyBeforeSeek ?: created.playWhenReady)

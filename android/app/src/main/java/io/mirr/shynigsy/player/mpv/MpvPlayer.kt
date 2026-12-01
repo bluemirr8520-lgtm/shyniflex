@@ -61,6 +61,7 @@ class MpvPlayer(
     val isServerConverted: Boolean = serverConversion || hlsStreamStartPositionMs != null
     private val conversionTimeline = if (serverConversion && hlsStreamStartPositionMs == null) ServerConversionTimeline(sourceDurationMs) else null
     private val hlsTimeline = hlsStreamStartPositionMs?.let { ServerHlsTimeline(sourceDurationMs, it) }
+    var mayRequestHlsSeek: (() -> Boolean)? = null
     var onHlsSeekRequested: ((Long) -> Unit)? = null
     private val originalDuration = MpvSourceDuration(sourceDurationMs)
     private val main = Handler(Looper.getMainLooper())
@@ -389,6 +390,9 @@ class MpvPlayer(
     override fun handleSeek(mediaItemIndex: Int, positionMs: Long, seekCommand: Int): ListenableFuture<*> {
         val requested = positionMs.takeUnless { it == C.TIME_UNSET }?.coerceAtLeast(0) ?: 0
         val target = hlsTimeline?.clamp(requested) ?: conversionTimeline?.clamp(requested) ?: requested
+        // A foreign quality/auth/navigation handoff owns this player. Ask before
+        // changing the position, clearing subtitles, reporting EOF, or stopping it.
+        if (hlsTimeline != null && mayRequestHlsSeek?.invoke() != true) return done()
         this.positionMs = target; pendingStartMs = target; positionUpdatedAt = SystemClock.elapsedRealtime()
         resetRebufferWait()
         clearCues()

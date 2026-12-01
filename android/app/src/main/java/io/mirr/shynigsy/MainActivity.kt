@@ -171,6 +171,7 @@ class MainActivity : ComponentActivity() {
         } catch (_: RuntimeException) {
             playbackInFlight.value = false
             playbackOrientation.launchFailed()
+            model.playbackLaunchFailed(spec)
             android.widget.Toast.makeText(this, "재생 화면을 열지 못했습니다. 다시 시도해 주세요.",
                 android.widget.Toast.LENGTH_LONG).show()
         }

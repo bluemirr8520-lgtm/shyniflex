@@ -2291,6 +2291,13 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     fun consumePlayback() { mutableState.update { it.copy(playback = null) } }
 
+    /** The launch failed before a player could take ownership of this exact HLS session. */
+    fun playbackLaunchFailed(spec: PlaybackSpec) {
+        val active = client ?: return
+        if (playbackOwner?.matches(active, active.token) != true) return
+        active.discardHlsPlayback(spec)
+    }
+
     /** Natural episode completion returns to its verified series rather than its episode detail. */
     fun showCompletedEpisodeList(episode: MediaItem) {
         val active = client ?: return
