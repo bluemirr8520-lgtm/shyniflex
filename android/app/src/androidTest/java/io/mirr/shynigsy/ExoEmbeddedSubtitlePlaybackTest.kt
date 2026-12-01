@@ -94,6 +94,20 @@ class ExoEmbeddedSubtitlePlaybackTest {
                 ActivityScenario.launch<NativePlayerActivity>(intent).use { scenario ->
                     scenario.onActivity { it.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) }
                     if (switchFromMpv) {
+                        if (unlisted) {
+                            await(scenario, "MPV must expose both original subtitle tracks") { activity ->
+                                val mpv = field<Player?>(activity, "player") as? MpvPlayer
+                                if (mpv?.playbackState != Player.STATE_READY) return@await false
+                                val options = mpv.currentTracks.groups.filter { it.type == C.TRACK_TYPE_TEXT }
+                                    .flatMap { group -> (0 until group.length).map { group to it } }
+                                if (options.size != 2) return@await false
+                                val (group, index) = options.last()
+                                mpv.trackSelectionParameters = mpv.trackSelectionParameters.buildUpon()
+                                    .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+                                    .setOverrideForType(androidx.media3.common.TrackSelectionOverride(group.mediaTrackGroup, index)).build()
+                                true
+                            }
+                        }
                         // The fixture serves the original MKV and its subtitle metadata, but
                         // returns HTTP 404 for /subtitles/track/{id}.vtt.
                         await(scenario, "The source MPV must display the selected SubRip cue") { activity ->
@@ -358,17 +372,3 @@ class ExoEmbeddedSubtitlePlaybackTest {
         const val EMBEDDED = 7; const val EXTERNAL = 8; const val EXTERNAL_CUE = "External subtitle cue"
     }
 }
-                        if (unlisted) {
-                            await(scenario, "MPV must expose both original subtitle tracks") { activity ->
-                                val mpv = field<Player?>(activity, "player") as? MpvPlayer
-                                if (mpv?.playbackState != Player.STATE_READY) return@await false
-                                val options = mpv.currentTracks.groups.filter { it.type == C.TRACK_TYPE_TEXT }
-                                    .flatMap { group -> (0 until group.length).map { group to it } }
-                                if (options.size != 2) return@await false
-                                val (group, index) = options.last()
-                                mpv.trackSelectionParameters = mpv.trackSelectionParameters.buildUpon()
-                                    .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
-                                    .setOverrideForType(androidx.media3.common.TrackSelectionOverride(group.mediaTrackGroup, index)).build()
-                                true
-                            }
-                        }
