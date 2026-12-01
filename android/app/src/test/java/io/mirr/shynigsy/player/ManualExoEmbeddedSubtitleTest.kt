@@ -25,6 +25,26 @@ class ManualExoEmbeddedSubtitleTest {
         assertFalse(sameSubtitleHandoffSource(start, refreshed.copy(subtitles = emptyList())))
     }
 
+    @Test fun exactMatroskaNumberPreservesTheSecondSubripAcrossDifferentTrackOrder() {
+        val rows = """[{"type":"sub","codec":"subrip","src-id":8,"ff-index":2},
+            {"type":"sub","codec":"srt","src-id":11,"ff-index":3,"selected":true}]"""
+        val selected = selectedLiveSubrip(rows, nativeMkv = true)!!
+        assertEquals(0, selected.resolve(listOf("11", "8")))
+        assertNull(selected.resolve(listOf("8")))
+        assertNull(selected.resolve(listOf("11", "11")))
+        assertNull(selectedLiveSubrip(rows, nativeMkv = false))
+        assertNull(selectedLiveSubrip(rows.replace("11", "8"), nativeMkv = true))
+        assertNull(selectedLiveSubrip(rows.replace("\"selected\":true", "\"selected\":true,\"external\":true"), nativeMkv = true))
+    }
+
+    @Test fun withoutContainerNumberBothPlayersMustSeeOneSubrip() {
+        val rows = """[{"type":"sub","codec":"hdmv_pgs_subtitle"},{"type":"sub","codec":"srt","selected":true}]"""
+        val selected = selectedLiveSubrip(rows, nativeMkv = false)!!
+        assertEquals(0, selected.resolve(listOf("3")))
+        assertNull(selected.resolve(listOf("3", "4")))
+        assertNull(selectedLiveSubrip(rows.replace("\"srt\"", "\"ass\""), nativeMkv = false))
+    }
+
     @Test fun acceptsOnlyOneSelectedSupportedServerTextConversion() {
         for (format in listOf("srt", "subrip", "ass", "ssa", "vtt", "webvtt", "smi", "sami", "ttml", "dfxp", "mov_text", "tx3g")) {
             val track = subtitle.copy(format = format, source = "internal")

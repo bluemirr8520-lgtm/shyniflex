@@ -41,6 +41,7 @@ import io.mirr.shynigsy.player.BundledShaderCatalog
 import io.mirr.shynigsy.player.PictureSettings
 import io.mirr.shynigsy.player.mpvSelectedEmbeddedTextMatches
 import io.mirr.shynigsy.player.LiveSubripHandoff
+import io.mirr.shynigsy.player.selectedLiveSubrip
 import io.mirr.shynigsy.player.subtitles.ManualSubtitleCue
 import java.io.File
 import java.util.Locale
@@ -593,22 +594,23 @@ class MpvPlayer(
 
     /** Snapshot only the currently displayed SubRip caption. Media3 can miss its
      * sample when it seeks straight into a later Matroska cluster. */
-    internal fun liveSubripHandoff(track: SubtitleTrack, audioIndex: Int?, audioOrdinal: Int?): LiveSubripHandoff? {
-        if (!hasFixedTrackHeaders() || exoNativeSubtitleKind(track.format) != "srt") return null
-        val index = track.streamIndex ?: return null
+    internal fun liveSubripHandoff(rejected: (String) -> Unit): LiveSubripHandoff? {
+        fun reject(reason: String): LiveSubripHandoff? { rejected(reason); return null }
+        if (!hasFixedTrackHeaders()) return reject("source_headers")
         val rows = MPVLib.getPropertyString("track-list")
-        if (!mpvSelectedEmbeddedTextMatches(rows, track)) return null
-        val tracks = MpvTrackSnapshot.manualExoEvidence(rows, listOf(index), audioIndex, audioOrdinal)
-            ?.takeIf { it.subtitleCodec == "srt" } ?: return null
+        val identity = selectedLiveSubrip(rows, nativeMkv = MPVLib.getPropertyString("file-format") == "mkv")
+            ?: return reject("native_text_identity")
+        val tracks = MpvTrackSnapshot.manualExoEvidence(rows, emptyList(), selectedAudioStreamIndex(), null,
+            ignoreText = true) ?: return reject("native_av_layout")
         val text = MPVLib.getPropertyString("sub-text").orEmpty()
         val cue = if (text.isEmpty()) null else {
-            val start = MPVLib.getPropertyDouble("sub-start") ?: return null
-            val end = MPVLib.getPropertyDouble("sub-end") ?: return null
+            val start = MPVLib.getPropertyDouble("sub-start") ?: return reject("cue_timing")
+            val end = MPVLib.getPropertyDouble("sub-end") ?: return reject("cue_timing")
             if (!start.isFinite() || !end.isFinite() || end <= start ||
-                MPVLib.getPropertyString("sub-text") != text) return null
+                MPVLib.getPropertyString("sub-text") != text) return reject("cue_timing")
             ManualSubtitleCue((start * 1000).toLong(), (end * 1000).toLong(), text)
         }
-        return LiveSubripHandoff(track.id, tracks.hasAudio, cue)
+        return LiveSubripHandoff(identity, tracks.hasAudio, cue)
     }
 
     /** A finite, seekable header-indexed original; never infer this from its URL suffix. */

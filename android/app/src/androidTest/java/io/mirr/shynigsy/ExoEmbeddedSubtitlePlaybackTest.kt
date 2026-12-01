@@ -57,24 +57,27 @@ class ExoEmbeddedSubtitlePlaybackTest {
     @Test fun subripResumeUsesMpvAndRetainsTheCue() = verify("subrip", "Embedded SubRip cue", resumeMs = 600)
     @Test fun manualSwitchKeepsPlayingSubripWithoutServerVtt() =
         verify("subrip", "Embedded SubRip cue", resumeMs = 600, switchFromMpv = true)
+    @Test fun manualSwitchKeepsSecondNativeSubripWhenServerListsNoSubtitles() =
+        verify("subrip", "Second same-language caption", resumeMs = 600, switchFromMpv = true, unlisted = true)
     @Test fun webmWebvttRetainsMpvAndShowsTheSubtitle() = verify("webvtt", "Embedded WebVTT cue")
     @Test fun mismatchedNativeCodecKeepsMpv() = verify("subrip", "Embedded SubRip cue", reportedFormat = "webvtt")
 
     private fun verify(format: String, cue: String, reportedFormat: String = format, resumeMs: Long = 0,
         seekOnly: Boolean = false, seekWhilePlaying: Boolean = false, seekNearEnd: Boolean = false,
-        switchFromMpv: Boolean = false) {
+        switchFromMpv: Boolean = false, unlisted: Boolean = false) {
         val context = instrumentation.targetContext
         assumeTrue("Only the isolated synthetic QA package may use these fixtures", context.packageName.endsWith(".spoilerqa"))
         assertFalse("Unlock the device before rendering", (context.getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager).isKeyguardLocked)
         assertTrue(NetworkSecurityPolicy.getInstance().isCleartextTrafficPermitted("127.0.0.1"))
-        val bytes = instrumentation.context.assets.open("media3/exo-embedded-$format.mkv").use { it.readBytes() }
+        val asset = if (unlisted) "exo-native-multiple-subrip.mkv" else "exo-embedded-$format.mkv"
+        val bytes = instrumentation.context.assets.open("media3/$asset").use { it.readBytes() }
         val settings = context.getSharedPreferences("gsy_settings", Context.MODE_PRIVATE)
         val keys = listOf("playback_engine", "playback_speed", "resize_mode", "resize_scale", "subtitle_vertical", "picture_settings_v1")
         val old = keys.associateWith { settings.all[it] }
         val encrypted = context.getSharedPreferences("encrypted_sessions", Context.MODE_PRIVATE)
         val oldLast = encrypted.getString("last_server", null)
         val store = SessionStore(context)
-        Fixture(bytes, reportedFormat).use { fixture ->
+        Fixture(bytes, reportedFormat, unlisted).use { fixture ->
             try {
                 settings.edit().putString("playback_engine", if (switchFromMpv) "mpv" else "exo").putFloat("playback_speed", 1f)
                     .putInt("resize_mode", 0).putFloat("resize_scale", 1f).putBoolean("subtitle_vertical", true)
@@ -85,7 +88,7 @@ class ExoEmbeddedSubtitlePlaybackTest {
                 val spec = PlaybackSpec(item.title, "${fixture.origin}/stream/$PART?ticket=fixture",
                     itemId = ITEM, libraryId = VIEW, partId = PART, viewItemId = VIEW_ITEM, resumeMs = resumeMs,
                     durationMs = 20_000, sessionId = "synthetic-exo-session", progressToken = "synthetic-exo-context",
-                    sourceItem = item, selectedSubtitleId = EMBEDDED, subtitlesPending = true)
+                    sourceItem = item, selectedSubtitleId = EMBEDDED.takeUnless { unlisted }, subtitlesPending = true)
                 val intent = Intent(context, NativePlayerActivity::class.java)
                     .putExtra("server", fixture.origin).putExtra("spec", spec.toJson())
                 ActivityScenario.launch<NativePlayerActivity>(intent).use { scenario ->
@@ -96,7 +99,7 @@ class ExoEmbeddedSubtitlePlaybackTest {
                         await(scenario, "The source MPV must display the selected SubRip cue") { activity ->
                             val active = field<Player?>(activity, "player") as? MpvPlayer
                             val selected = active?.playbackState == Player.STATE_READY &&
-                                field<Int?>(activity, "embeddedServerSubtitleId") == EMBEDDED &&
+                                field<Int?>(activity, "embeddedServerSubtitleId") == EMBEDDED.takeUnless { unlisted } &&
                                 field<PlexSubtitleOverlayView>(activity, "subtitleOverlay").subtitleText == cue
                             if (selected) active?.pause()
                             selected
@@ -263,7 +266,8 @@ class ExoEmbeddedSubtitlePlaybackTest {
     private fun <T> field(activity: NativePlayerActivity, name: String): T =
         NativePlayerActivity::class.java.getDeclaredField(name).apply { isAccessible = true }.get(activity) as T
 
-    private class Fixture(private val clip: ByteArray, private val format: String) : AutoCloseable {
+    private class Fixture(private val clip: ByteArray, private val format: String,
+        private val unlisted: Boolean) : AutoCloseable {
         private val listener = ServerSocket(0, 16, InetAddress.getByName("127.0.0.1")).apply { soTimeout = 200 }
         private val workers = Executors.newCachedThreadPool { task -> Thread(task, "exo-caption-http").apply { isDaemon = true } }
         private val sockets = Collections.synchronizedSet(mutableSetOf<Socket>())
@@ -296,7 +300,7 @@ class ExoEmbeddedSubtitlePlaybackTest {
                 check(length in 0..65_536); repeat(length) { check(input.read() >= 0) }
                 when (Uri.parse(request[1]).path) {
                     "/stream/$PART" -> { media = true; video(connection, request[0], headers["range"]) }
-                    "/subtitles/$PART" -> json(connection, JSONArray()
+                    "/subtitles/$PART" -> json(connection, if (unlisted) JSONArray() else JSONArray()
                         .put(JSONObject().put("id", EMBEDDED).put("source", "embedded").put("format", format)
                             .put("stream_index", 2).put("lang_code", "eng").put("label", "Synthetic embedded"))
                         .put(JSONObject().put("id", EXTERNAL).put("source", "external").put("format", "srt")
@@ -354,3 +358,17 @@ class ExoEmbeddedSubtitlePlaybackTest {
         const val EMBEDDED = 7; const val EXTERNAL = 8; const val EXTERNAL_CUE = "External subtitle cue"
     }
 }
+                        if (unlisted) {
+                            await(scenario, "MPV must expose both original subtitle tracks") { activity ->
+                                val mpv = field<Player?>(activity, "player") as? MpvPlayer
+                                if (mpv?.playbackState != Player.STATE_READY) return@await false
+                                val options = mpv.currentTracks.groups.filter { it.type == C.TRACK_TYPE_TEXT }
+                                    .flatMap { group -> (0 until group.length).map { group to it } }
+                                if (options.size != 2) return@await false
+                                val (group, index) = options.last()
+                                mpv.trackSelectionParameters = mpv.trackSelectionParameters.buildUpon()
+                                    .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+                                    .setOverrideForType(androidx.media3.common.TrackSelectionOverride(group.mediaTrackGroup, index)).build()
+                                true
+                            }
+                        }

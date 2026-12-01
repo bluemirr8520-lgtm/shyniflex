@@ -148,6 +148,7 @@ class NativePlayerActivity : AppCompatActivity() {
         val owner: SubtitleOverlayOwner)
     private var manualEmbeddedOverlay: PreparedEmbeddedOverlay? = null
     private var carriedSubripCue: ManualSubtitleCue? = null
+    private var liveSubripIdentity: LiveSubripIdentity? = null
     private val localSubtitleStore by lazy { LocalSubtitleStore(applicationContext) }
     private var localSubtitleOwnerKey: String? = null
     private var localSubtitleRecord: LocalSubtitleRecord? = null
@@ -1135,7 +1136,8 @@ class NativePlayerActivity : AppCompatActivity() {
         subtitlesEnabled, manualTextStillSafe())
 
     private fun currentTextRequiresMpv(positionMs: Long): Boolean =
-        !(manualExoIgnoreText && manualTextStillSafe()) && requiresMpvForEmbeddedTextResume(spec.subtitles, positionMs)
+        (liveSubripIdentity != null && positionMs > 0) ||
+            (!(manualExoIgnoreText && manualTextStillSafe()) && requiresMpvForEmbeddedTextResume(spec.subtitles, positionMs))
 
     /** Apply a remote/touch action to the existing MPV immediately, without a later surprise switch. */
     private fun abandonEnginePreflightForInteraction() {
@@ -1378,7 +1380,7 @@ class NativePlayerActivity : AppCompatActivity() {
         val preference = enginePreferenceForContent
         val start = engineStart(preference, forceMpvSession == key,
             current.isServerConversion, current.sourceItem?.isSpoiler != false, current.preferSoftwareDecode,
-            pendingTextPreference != null, current.sessionId.isNullOrBlank(),
+            pendingTextPreference != null && liveSubrip == null, current.sessionId.isNullOrBlank(),
             nativeFormat = sourceNeedsNativeEngine(current.sourceContainer, current.sourceVideoCodec, current.selectedAudioCodec),
             libraryShaderSelected = pictureSettings.libraryShaderId != null)
         if (start == EngineStart.MPV || start == EngineStart.SAFE_MPV) {
@@ -1387,7 +1389,8 @@ class NativePlayerActivity : AppCompatActivity() {
             return
         }
         if (start == EngineStart.MANUAL_EXO) {
-            if (liveSubrip != null && subtitlesEnabled && liveSubrip.trackId == embeddedServerSubtitleId) {
+            if (liveSubrip != null && subtitlesEnabled) {
+                pendingTextPreference = null
                 startPreparedPlayer(null, true, manualExo = true, sourceHasAudio = liveSubrip.hasAudio,
                     liveSubrip = liveSubrip)
                 return
@@ -1463,7 +1466,13 @@ class NativePlayerActivity : AppCompatActivity() {
                 val savedId = embeddedServerSubtitleId ?: externalSubtitleId
                 if (inspected == null || !inspected.safeForExo || !visible ||
                     (savedId != null && inspected.tracks.none { it.id == savedId })) {
-                    toast("ExoPlayer의 자막을 확인하지 못해 MPV로 재생합니다.")
+                    val detail = when {
+                        inspected == null -> "서버 자막 목록 요청 실패"
+                        !inspected.safeForExo -> "재생 가능한 내장 자막 트랙을 구별할 수 없음"
+                        savedId != null && inspected.tracks.none { it.id == savedId } -> "선택한 자막이 서버 목록에 없음"
+                        else -> "재생 화면이 닫힘"
+                    }
+                    toast("$detail · MPV로 재생합니다.")
                     startPreparedPlayer(null, false)
                     return@launch
                 }
@@ -1736,6 +1745,7 @@ class NativePlayerActivity : AppCompatActivity() {
         manualExoProbePending = manualProbe && created is MpvPlayer
         mpvProbePending = (candidate != null || manualProbe) && created is MpvPlayer
         manualExoInUse = manualExo && created is ExoPlayer
+        liveSubripIdentity = liveSubrip?.identity.takeIf { manualExoInUse }
         manualExoSourceHasAudio = manualExoInUse && sourceHasAudio
         manualExoIgnoreText = manualIgnoreText && (manualExoProbePending || manualExoInUse)
         manualEmbeddedOverlay = preparedEmbedded.takeIf { manualExoIgnoreText }
@@ -1857,6 +1867,8 @@ class NativePlayerActivity : AppCompatActivity() {
                 if (created is ExoPlayer && shouldCheckExoPictureRoute(pictureSettings, exoPictureUnsupportedReason(tracks),
                         subtitlePlaybackContentKey(spec), exoPictureBypassContent) &&
                     handleUnsupportedExoPicture(created)) return
+                if (created is ExoPlayer && liveSubripIdentity != null && !tracks.isEmpty &&
+                    !bindLiveSubrip(created, tracks)) return
                 if (created is ExoPlayer && exoValidated && !exoPlaybackTracksSafe(tracks)) {
                     fallbackFromExo(created)
                     return
@@ -1906,6 +1918,7 @@ class NativePlayerActivity : AppCompatActivity() {
                         return
                     }
                     if (created is ExoPlayer && !exoValidated) {
+                        if (liveSubripIdentity != null && !bindLiveSubrip(created, created.currentTracks)) return
                         if (!exoPlaybackTracksSafe(created.currentTracks)) { fallbackFromExo(created); return }
                         exoValidated = true
                         created.playWhenReady = resumeWhenVisible && visible
@@ -2031,7 +2044,7 @@ class NativePlayerActivity : AppCompatActivity() {
         created.trackSelectionParameters = created.trackSelectionParameters.buildUpon()
             .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, !subtitlesEnabled || externalSubtitleId != null ||
                 localSubtitleActiveId != null || (manualExoInUse && manualEmbeddedOverlay != null)).build()
-        if (subtitlesEnabled && localSubtitleActiveId == null) {
+        if (subtitlesEnabled && localSubtitleActiveId == null && liveSubripIdentity == null) {
             val selectedId = embeddedServerSubtitleId ?: externalSubtitleId
             selectedId?.let { id ->
                 if (!(manualExoIgnoreText && subtitleTimeline != null &&
@@ -2129,6 +2142,12 @@ class NativePlayerActivity : AppCompatActivity() {
     }
 
     private fun exoPlaybackTracksSafe(tracks: androidx.media3.common.Tracks): Boolean {
+        liveSubripIdentity?.let { identity ->
+            val target = liveSubripGroup(tracks, identity) ?: return false
+            val av = androidx.media3.common.Tracks(tracks.groups.filter { it.type != C.TRACK_TYPE_TEXT })
+            return target.first.isTrackSelected(target.second) && target.first.isTrackSupported(target.second) &&
+                manualExoTracksSafe(av, false, manualExoSourceHasAudio, ignoreText = true)
+        }
         val embedded = spec.subtitles.singleOrNull(::exoEmbeddedSubtitle)
         val expected = embedded != null
         return if (manualExoInUse && manualExoIgnoreText)
@@ -2136,6 +2155,46 @@ class NativePlayerActivity : AppCompatActivity() {
         else if (manualExoInUse) manualExoTracksSafe(tracks, expected, manualExoSourceHasAudio, embedded?.format)
         else if (headerExoInUse) exoHeaderTracksSafe(tracks, expected, embedded?.format)
         else exoTracksSafe(tracks, expected, embedded?.format)
+    }
+
+    private fun liveSubripGroup(tracks: androidx.media3.common.Tracks, identity: LiveSubripIdentity):
+        Pair<androidx.media3.common.Tracks.Group, Int>? {
+        val candidates = tracks.groups.filter { it.type == C.TRACK_TYPE_TEXT }.flatMap { group ->
+            (0 until group.length).filter { i ->
+                group.getTrackFormat(i).let { exoSubtitleMimeMatches("srt", it.sampleMimeType, it.codecs) }
+            }.map { group to it }
+        }
+        val index = identity.resolve(candidates.map { (group, i) -> group.getTrackFormat(i).id }) ?: return null
+        return candidates[index]
+    }
+
+    private fun bindLiveSubrip(exo: ExoPlayer, tracks: androidx.media3.common.Tracks): Boolean {
+        val identity = liveSubripIdentity ?: return true
+        val target = liveSubripGroup(tracks, identity)
+        if (target == null || !target.first.isTrackSupported(target.second)) {
+            if (spec.sourceItem?.isSpoiler == false) Log.i("ShyniflexPlayback", "stage=manual_subtitle reason=exo_track_unavailable")
+            fallbackFromExo(exo)
+            return false
+        }
+        val (group, index) = target
+        if (!group.isTrackSelected(index)) {
+            val override = TrackSelectionOverride(group.mediaTrackGroup, listOf(index))
+            if (exo.trackSelectionParameters.overrides[group.mediaTrackGroup] != override) {
+                exo.trackSelectionParameters = exo.trackSelectionParameters.buildUpon()
+                    .clearOverridesOfType(C.TRACK_TYPE_TEXT).setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+                    .addOverride(override).build()
+                handler.postDelayed({
+                    if (player === exo && liveSubripIdentity === identity && !exoValidated) fallbackFromExo(exo)
+                }, 8_000)
+            }
+            return false
+        }
+        if (!exoValidated && exo.playbackState == Player.STATE_READY && exoPlaybackTracksSafe(tracks)) {
+            exoValidated = true
+            exo.playWhenReady = resumeWhenVisible && visible
+            acceptPreparedPlayer(exo)
+        }
+        return true
     }
 
     private fun acceptPreparedPlayer(created: Player) {
@@ -2671,13 +2730,13 @@ class NativePlayerActivity : AppCompatActivity() {
             }
         }
         toast("현재 위치에서 ${next.label} 재생 엔진을 적용합니다.")
-        val selectedText = spec.subtitles.singleOrNull(::exoEmbeddedSubtitle)
         val liveSubrip = if (next == PlaybackEnginePreference.EXO && active is MpvPlayer &&
             playbackFirstFrameReported && playerTransportSpec?.url == spec.url && !spec.isServerConversion &&
             subtitlesEnabled && externalSubtitleId == null && localSubtitleActiveId == null &&
-            pendingEmbeddedSubtitle == null && pendingTextPreference == null && !awaitingEmbeddedSubtitle &&
-            !spec.subtitlesPending && selectedText != null && selectedText.id == embeddedServerSubtitleId)
-            active.liveSubripHandoff(selectedText, spec.selectedAudioStreamIndex, spec.selectedAudioStreamOrdinal)
+            pendingEmbeddedSubtitle == null && pendingTextPreference == null && !awaitingEmbeddedSubtitle)
+            active.liveSubripHandoff { reason ->
+                if (spec.sourceItem?.isSpoiler == false) Log.i("ShyniflexPlayback", "stage=manual_subtitle reason=$reason")
+            }
         else null
         restartPlaybackAtCurrentPosition(liveSubrip)
     }
@@ -2961,6 +3020,8 @@ class NativePlayerActivity : AppCompatActivity() {
                     (!gestures.locked && !playerGestureActive && !refreshing && !conversionLoading &&
                         !navigationLoading && !closeLockedSpoilerPlayback()))) {
                 if (type == C.TRACK_TYPE_TEXT && choices[index].changesSelection) {
+                    liveSubripIdentity = null
+                    carriedSubripCue = null
                     pendingTextPreference = null; deferredSubtitlePreference = null
                     deactivateLocalSubtitle()
                 }
@@ -3604,7 +3665,7 @@ class NativePlayerActivity : AppCompatActivity() {
                 if (!isCurrent() || closeLockedSpoilerPlayback()) return@launch
                 spec = spec.copy(subtitles = tracks, subtitlesPending = false)
                 val savedId = embeddedServerSubtitleId ?: externalSubtitleId
-                val preferred = if (localSubtitleActiveId != null) null else deferredSubtitleSelection(spec, savedId, deferredSubtitlePreference,
+                val preferred = if (localSubtitleActiveId != null || liveSubripIdentity != null) null else deferredSubtitleSelection(spec, savedId, deferredSubtitlePreference,
                     subtitlesEnabled, subtitleManuallySelected, pendingTextPreference != null,
                     subtitleSelectionRevision == selectionRevision || (!subtitleManuallySelected &&
                         subtitleAutomaticRestoreRevision == subtitleSelectionRevision))
@@ -4226,6 +4287,7 @@ class NativePlayerActivity : AppCompatActivity() {
     }
 
     private fun clearExternalSubtitle() {
+        liveSubripIdentity = null
         carriedSubripCue = null
         if (player is ExoPlayer) manualEmbeddedOverlay = null
         pendingEmbeddedSubtitle = null; embeddedServerSubtitleId = null
@@ -5024,6 +5086,7 @@ class NativePlayerActivity : AppCompatActivity() {
         manualExoInUse = false
         manualExoSourceHasAudio = false
         manualExoIgnoreText = false
+        liveSubripIdentity = null
         carriedSubripCue = null
         manualEmbeddedOverlay = null
         headerExoInUse = false
