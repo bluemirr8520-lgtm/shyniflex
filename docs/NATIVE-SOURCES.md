@@ -1,10 +1,10 @@
 # 네이티브 대응 소스
 
-shyniflex 1.0.126는 1.0.74부터 사용한 공식 mpv-android **2026-09-17**의 ARM64·ARMv7·x86_64 소스를 바탕으로 Plezy의 Android EGL PQ 패치를 적용해 빌드한 MPV 및 FFmpeg 라이브러리를 사용합니다. JNI와 C++ 런타임은 공식 APK에서 가져옵니다. 전체 대응 소스는 APK와 함께 제공하는 `shyniflex-corresponding-source.zip`이며, 그 안의 `app-source.zip`이 해당 빌드의 앱 소스입니다.
+shyniflex 1.0.127은 1.0.74부터 사용한 공식 mpv-android **2026-09-17**의 ARM64·ARMv7·x86_64 소스를 바탕으로 Plezy의 Android EGL PQ 패치를 적용해 빌드한 MPV 및 FFmpeg 라이브러리를 사용합니다. JNI와 C++ 런타임은 공식 APK에서 가져옵니다. 전체 대응 소스는 APK와 함께 제공하는 `shyniflex-corresponding-source.zip`이며, 그 안의 `app-source.zip`이 해당 빌드의 앱 소스입니다.
 
-- [통합 APK](https://github.com/bluemirr8520-lgtm/shyniflex/releases/tag/v1.0.126-renewed)
-- [전체 대응 소스 ZIP](https://github.com/bluemirr8520-lgtm/shyniflex/releases/download/v1.0.126-renewed/shyniflex-corresponding-source.zip)
-- [앱 소스 태그 v1.0.126-renewed](https://github.com/bluemirr8520-lgtm/shyniflex/tree/v1.0.126-renewed)
+- [통합 APK](https://github.com/bluemirr8520-lgtm/shyniflex/releases/tag/v1.0.127-renewed)
+- [전체 대응 소스 ZIP](https://github.com/bluemirr8520-lgtm/shyniflex/releases/download/v1.0.127-renewed/shyniflex-corresponding-source.zip)
+- [앱 소스 태그 v1.0.127-renewed](https://github.com/bluemirr8520-lgtm/shyniflex/tree/v1.0.127-renewed)
 
 이 배포의 통합 APK와 대응 소스 ZIP은 세 CPU의 네이티브 런타임과 전체 네이티브 소스를 함께 제공합니다.
 
