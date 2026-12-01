@@ -64,3 +64,5 @@ git -C /path/to/new-native-tree/mpv-android-2026-09-17/buildscripts/deps/mpv app
 FFmpeg는 GPL과 version3 옵션을 켠 구성입니다. 전체 앱의 GPL-3.0-or-later와 각 구성 요소의 원본 라이선스·저작권 고지를 함께 보존합니다. CA 번들은 Mozilla 데이터의 MPL-2.0 고지를, NDK의 `libc++_shared.so`는 해당 런타임의 고지를 유지합니다. 자세한 출처는 [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md)와 소스 묶음의 라이선스 파일을 참고하세요.
 
 HDR 빌드는 Meson 1.11.0을 사용합니다. APK의 네이티브 명세에는 각 ABI의 빌드 작업, 사용한 패치와 라이브러리 해시가 기록되어 있습니다. 해당 작업의 Linux 빌드 절차를 사용해 각 ABI를 재빌드할 수 있습니다.
+
+배포할 MPV와 FFmpeg 라이브러리에서 디버그 심볼을 제거하는 마지막 단계는 `strip-native.sh`에 들어 있습니다. NDK r30의 llvm-strip을 사용합니다.
