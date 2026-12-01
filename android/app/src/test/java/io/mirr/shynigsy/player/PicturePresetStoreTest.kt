@@ -20,12 +20,62 @@ class PicturePresetStoreTest {
         assertEquals(listOf(saved), reopened.list())
     }
 
-    @Test fun onlyFreshStorageUsesBalancedDefaultsWithoutWritingPreferences() {
+    @Test fun freshStorageUsesPlezyDefaultsWithoutWritingPreferences() {
         val preferences = MemoryPreferences()
         val store = PicturePresetStore(preferences)
-        assertEquals(PictureSettings(balanced = true), store.readCurrent())
+        assertEquals(PictureSettings(), store.readCurrent())
         assertTrue(preferences.all.isEmpty())
         assertEquals(0, store.readCurrent().darkNoise)
+    }
+
+    @Test fun previousDefaultMigratesOnceAndExplicitChoicesRemain() {
+        val oldDefaults = listOf(PictureSettings(balanced = true),
+            PictureSettings(brightness = 8, redTone = -8, darkNoise = 1))
+        for (oldDefault in oldDefaults) {
+            val preferences = MemoryPreferences()
+            preferences.edit().putString("picture_settings_v1", encodePictureSettings(oldDefault)).apply()
+            val store = PicturePresetStore(preferences)
+            assertEquals(PictureSettings(), store.readCurrent())
+            assertEquals(PictureSettings(), PicturePresetStore(preferences).readCurrent())
+            store.writeCurrent(oldDefault)
+            assertEquals(oldDefault, PicturePresetStore(preferences).readCurrent())
+        }
+
+        val customPrefs = MemoryPreferences()
+        for (custom in listOf(PictureSettings(brightness = 2, balanced = true),
+                PictureSettings(brightness = 8, redTone = -7, darkNoise = 1),
+                PictureSettings(brightness = 8, redTone = -8, darkNoise = 2),
+                PictureSettings(brightness = 8, redTone = -8, darkNoise = 1, libraryShaderId = "plezy/nvscaler"))) {
+            customPrefs.edit().putString("picture_settings_v1", encodePictureSettings(custom)).apply()
+            assertEquals(custom, PicturePresetStore(customPrefs).readCurrent())
+        }
+
+        for (oldDefault in oldDefaults) {
+            val selectedPrefs = MemoryPreferences()
+            val selectedStore = PicturePresetStore(selectedPrefs)
+            val saved = selectedStore.save("기존 프리셋", oldDefault)
+            selectedStore.writeCurrent(oldDefault)
+            assertTrue(selectedStore.selectAppliedPreset(saved.id, oldDefault))
+            selectedPrefs.edit().remove("picture_plezy_default_migrated_v1").apply()
+            assertEquals(oldDefault, PicturePresetStore(selectedPrefs).readCurrent())
+            assertEquals(saved, PicturePresetStore(selectedPrefs).currentPreset())
+        }
+    }
+
+    @Test fun legacyPresetRedValueIsRetainedButDoesNotPreventPresetMatching() {
+        val preferences = MemoryPreferences()
+        val legacy = PicturePreset("custom_00000000-0000-0000-0000-000000000001", "기존 설정",
+            PictureSettings(3, 2, 1, redTone = -8))
+        val stored = encodePicturePresets(listOf(legacy))
+        preferences.edit().putString("picture_presets_v1", stored).apply()
+        val store = PicturePresetStore(preferences)
+        val current = PictureSettings(3, 2, 1, redTone = -8)
+        store.writeCurrent(current)
+        assertTrue(store.selectAppliedPreset(legacy.id, current))
+        assertEquals(legacy, store.currentPreset())
+        assertEquals(stored, preferences.getString("picture_presets_v1", null))
+        assertEquals(legacy, store.list().single())
+        assertEquals(current.colorsOnly(), current.copy(redTone = 0).colorsOnly())
     }
 
     @Test fun allPersistedSettingsIncludingPreviousDefaultsRemainExactlyAsSaved() {
@@ -92,7 +142,7 @@ class PicturePresetStoreTest {
         val saved = store.save("보관할 설정", PictureSettings(-4, 5, 6, balanced = true))
         store.writeCurrent(PictureSettings(20, 10, 30, libraryShaderId = "plezy/nvscaler", darkNoise = 2))
         store.writeCurrent(defaultAndroidPicture)
-        assertEquals(PictureSettings(balanced = true), store.readCurrent())
+        assertEquals(PictureSettings(), store.readCurrent())
         store.writeCurrent(PictureSettings())
         assertEquals(PictureSettings(), store.readCurrent())
         assertEquals("builtin_original", store.currentPreset()?.id)
@@ -110,7 +160,7 @@ class PicturePresetStoreTest {
         assertEquals(1.5f, preferences.getFloat("playback_speed", 0f), 0f)
         assertEquals(4, preferences.getInt("resize_mode", -1))
         assertEquals("exo", preferences.getString("playback_engine", null))
-        assertEquals(5, preferences.all.size)
+        assertEquals(6, preferences.all.size)
     }
 
     @Test fun selectedColorPresetKeepsItsIdentityAcrossShaderTogglesAndStoreReopen() {

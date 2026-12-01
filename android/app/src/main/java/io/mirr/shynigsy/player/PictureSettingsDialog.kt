@@ -131,7 +131,7 @@ internal class PictureSettingsDialog(
 
     private fun showControls(focusTag: String = "picture-brightness") {
         value = current().normalized()
-        beginPage("영상 화면 설정", "밝기·대비·채도·붉은색을 조절하고 셰이더를 선택합니다." +
+        beginPage("영상 화면 설정", "밝기·대비·채도를 조절하고 셰이더를 선택합니다." +
             if (television) "\n좌우로 조절 · 위아래로 이동" else "\n설정은 기기에 자동 저장합니다.")
         supportLabel = text("", 12f, secondary = true).apply {
             tag = "picture-support-note"; setPadding(dp(4), 0, dp(4), dp(8))
@@ -152,7 +152,6 @@ internal class PictureSettingsDialog(
         adjustment("밝기", "picture-brightness", -50..50, { it.brightness }) { next, amount -> next.copy(brightness = amount) }
         adjustment("대비 (농도)", "picture-contrast", -50..50, { it.contrast }) { next, amount -> next.copy(contrast = amount) }
         adjustment("채도", "picture-saturation", -100..100, { it.saturation }) { next, amount -> next.copy(saturation = amount) }
-        adjustment("붉은색", "picture-red-tone", RED_TONE_RANGE, { it.redTone }) { next, amount -> next.copy(redTone = amount) }
         val selected = value.libraryShaderId?.let { shaderCatalog.find(it) }
         action(selected?.let { shaderLabel(it, "셰이더 · ${it.label}") } ?: "셰이더 · 끔", "picture-library") { showShaderLibrary() }
         action("실시간 최적화 · ${if (value.shaderRealtime) "켬" else "끔 (원본 셰이더)"}", "picture-shader-realtime") {
@@ -162,11 +161,8 @@ internal class PictureSettingsDialog(
         content.addView(text("켜면 선택한 셰이더를 가벼운 보정으로 재생합니다. 끄면 원본 셰이더를 적용하며 로딩이나 끊김이 생길 수 있습니다.",
             12f, secondary = true), matchWrap())
         action("어두운 화면 노이즈 · ${listOf("끔", "약하게", "강하게")[value.darkNoise]}", "picture-dark-noise") { showDarkNoise() }
-        action("최적화 기본값 적용", "picture-optimized-default") {
+        action("기본 설정 적용", "picture-optimized-default") {
             apply(defaultAndroidPicture); showControls("picture-optimized-default")
-        }
-        action("원본으로 되돌리기", "picture-reset") {
-            apply(PictureSettings(), "builtin_original"); showControls("picture-reset")
         }
         action("프리셋 불러오기·관리", "picture-presets") { showPresets() }
         action("현재 설정 저장", "picture-save-current") { showNameEditor(null, value) }
@@ -473,7 +469,7 @@ internal class PictureSettingsDialog(
     }
 
     private fun summary(settings: PictureSettings) =
-        "밝기 ${signed(settings.brightness)} · 대비 ${signed(settings.contrast)} · 채도 ${signed(settings.saturation)} · 붉은색 ${signed(settings.redTone)}" +
+        "밝기 ${signed(settings.brightness)} · 대비 ${signed(settings.contrast)} · 채도 ${signed(settings.saturation)}" +
             " · 균형 보정 ${if (settings.balanced) "켬" else "끔"}"
     private fun signed(value: Int) = if (value > 0) "+$value" else "$value"
     private fun dp(value: Int) = (value * context.resources.displayMetrics.density).toInt()

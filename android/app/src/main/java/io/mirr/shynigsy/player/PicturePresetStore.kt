@@ -5,15 +5,28 @@ import java.util.UUID
 
 /** Device-local video preferences. No media identity, playback engine or subtitle settings are stored here. */
 internal class PicturePresetStore(private val preferences: SharedPreferences) {
-    fun readCurrent(): PictureSettings {
+    fun readCurrent(): PictureSettings = synchronized(lock) {
         val stored = preferences.all[CURRENT_KEY]
-        return if (stored == null) defaultAndroidPicture else decodePictureSettings(stored as? String)
+        if (stored == null) return@synchronized defaultAndroidPicture
+        val current = decodePictureSettings(stored as? String)
+        // Migrate only exact defaults from earlier releases. A selected preset
+        // represents explicit user intent and must remain unchanged.
+        val oldDefaults = setOf(PictureSettings(balanced = true),
+            PictureSettings(brightness = 8, redTone = -8, darkNoise = 1))
+        if (!preferences.getBoolean(PLEZY_DEFAULT_MIGRATED_KEY, false) &&
+            preferences.all[SELECTED_KEY] == null && current in oldDefaults) {
+            preferences.edit().putString(CURRENT_KEY, encodePictureSettings(defaultAndroidPicture))
+                .putBoolean(PLEZY_DEFAULT_MIGRATED_KEY, true).apply()
+            return@synchronized defaultAndroidPicture
+        }
+        current
     }
 
     fun writeCurrent(value: PictureSettings) = synchronized(lock) {
         val normalized = value.normalized()
         val selected = selectedPreset(normalized)
-        preferences.edit().putString(CURRENT_KEY, encodePictureSettings(normalized)).apply {
+        preferences.edit().putString(CURRENT_KEY, encodePictureSettings(normalized))
+            .putBoolean(PLEZY_DEFAULT_MIGRATED_KEY, true).apply {
             if (selected == null) remove(SELECTED_KEY)
         }.apply()
     }
@@ -27,7 +40,7 @@ internal class PicturePresetStore(private val preferences: SharedPreferences) {
     fun selectAppliedPreset(id: String, value: PictureSettings): Boolean = synchronized(lock) {
         val normalized = value.normalized()
         val colors = normalized.colorsOnly()
-        val found = availablePresets().firstOrNull { it.id == id && it.settings == colors }
+        val found = availablePresets().firstOrNull { it.id == id && it.settings.colorsOnly() == colors }
         if (found == null || readCurrent() != normalized) return@synchronized false
         preferences.edit().putString(SELECTED_KEY, found.id).apply()
         true
@@ -40,7 +53,7 @@ internal class PicturePresetStore(private val preferences: SharedPreferences) {
     private fun selectedPreset(value: PictureSettings): PicturePreset? {
         val id = preferences.all[SELECTED_KEY] as? String ?: return null
         val colors = value.colorsOnly()
-        return availablePresets().firstOrNull { it.id == id && it.settings == colors }
+        return availablePresets().firstOrNull { it.id == id && it.settings.colorsOnly() == colors }
     }
 
     fun list(): List<PicturePreset> = synchronized(lock) {
@@ -65,6 +78,7 @@ internal class PicturePresetStore(private val preferences: SharedPreferences) {
         const val CURRENT_KEY = "picture_settings_v1"
         const val PRESETS_KEY = "picture_presets_v1"
         const val SELECTED_KEY = "picture_selected_preset_v1"
+        const val PLEZY_DEFAULT_MIGRATED_KEY = "picture_plezy_default_migrated_v1"
         val lock = Any()
     }
 }

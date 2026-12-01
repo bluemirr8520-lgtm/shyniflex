@@ -826,7 +826,7 @@ class MpvPlayer(
             onShaderPerformanceModeChanged?.invoke(realtime)
         }
         shaderChain.select(effective, realtime)
-        shaderChain.setRedTone(if (eligible) sdrRedTone(configuredPictureSettings.redTone, MPVLib::getPropertyString) else 0)
+        shaderChain.setRedTone(0)
         val noise = if (eligible) sdrDarkNoise(configuredPictureSettings.darkNoise, MPVLib::getPropertyString) else 0
         val balanced = mpvBalancedSdrApplies(configuredPictureSettings.balanced, eligible, MPVLib::getPropertyString)
         shaderChain.setDarkNoise(noise, balanced)

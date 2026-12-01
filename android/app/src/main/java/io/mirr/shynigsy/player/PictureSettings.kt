@@ -13,8 +13,8 @@ internal data class PictureSettings(val brightness: Int = 0, val contrast: Int =
         contrast = contrast.coerceIn(-50, 50), saturation = saturation.coerceIn(-100, 100),
         redTone = redTone.coerceIn(RED_TONE_RANGE), darkNoise = darkNoise.coerceIn(0, 2))
     /** Preset look: keep balanced correction; shader selection/execution and noise are independent. */
-    fun colorsOnly() = copy(libraryShaderId = null, darkNoise = 0, shaderRealtime = true)
-    val hasBuiltInEffects: Boolean get() = brightness != 0 || contrast != 0 || saturation != 0 || redTone != 0
+    fun colorsOnly() = copy(libraryShaderId = null, redTone = 0, darkNoise = 0, shaderRealtime = true)
+    val hasBuiltInEffects: Boolean get() = brightness != 0 || contrast != 0 || saturation != 0
     /** Noise and balanced correction alone do not require the color-correction or library-shader MPV fallback. */
     val requiresExoPictureHandling: Boolean get() = hasBuiltInEffects || libraryShaderId != null
     val hasSpatialEffects: Boolean get() = darkNoise != 0 || balanced
@@ -22,7 +22,7 @@ internal data class PictureSettings(val brightness: Int = 0, val contrast: Int =
 }
 
 internal val RED_TONE_RANGE = -30..30
-internal val defaultAndroidPicture = PictureSettings(balanced = true)
+internal val defaultAndroidPicture = PictureSettings()
 
 private val libraryIdPattern = Regex("plezy/[A-Za-z0-9_]{1,80}")
 internal fun validLibraryShaderId(id: String): Boolean = libraryIdPattern.matches(id)
