@@ -18,3 +18,8 @@ The resulting renderer, color space, subtitles and playback require device tests
 The source bundle supplies the exact native dependency sources and licenses.
 If the patched library is ever redistributed, the modified source and all
 corresponding license notices must accompany it.
+
+The bundle's restoration script rejects all wrapper symlinks, including the
+pinned upstream `app/src/main/jniLibs -> libs/` link. This experiment includes
+the same script with that one exact in-tree link allowed; all other wrapper
+symlinks remain rejected. This does not modify the existing release bundle.
