@@ -134,12 +134,21 @@ class MpvPlayer(
     private var holder: SurfaceHolder? = null
     private var texture: TextureView? = null
     private var surfaceAttached = false
+    private var redrawPausedDirectSurface = false
     private val hdrOutput = MpvHdrOutput({ MPVLib.getPropertyString(it) }) { name, value ->
         MPVLib.setPropertyString(name, value)
         MPVLib.getPropertyString(name) == value
     }
-    private val verifyHdrWindow = Runnable {
-        if (alive && !released && surfaceAttached && hdrOutput.active &&
+    private val directHdr = MpvDirectHdrOutput(playbackProfile.hardwareDecoder,
+        { name, value -> MPVLib.setPropertyString(name, value) }, { hdrOutput.reset(false) })
+    private val verifyHdrWindow: Runnable = Runnable {
+        if (alive && !released && surfaceAttached && directHdr.active &&
+            (MPVLib.getPropertyString("current-vo") != "mediacodec_embed" ||
+                MPVLib.getPropertyString("hwdec-current") != "mediacodec" ||
+                MPVLib.getPropertyBoolean("vo-configured") != true)) {
+            leaveDirectHdr(attached = true, failed = true)
+            updateHdrOutput()
+        } else if (alive && !released && surfaceAttached && hdrOutput.active &&
             (MPVLib.getPropertyString("current-vo") != "gpu" ||
                 MPVLib.getPropertyBoolean("vo-configured") != true)) {
             hdrOutput.fallback(true)
@@ -182,8 +191,10 @@ class MpvPlayer(
     /** Hides glyphs only; the subtitle decoder and sub-text observation stay active. */
     var nativeSubtitleVisibility: Boolean = true
         set(value) {
+            val changed = field != value
             field = value
             if (alive) MPVLib.setPropertyBoolean("sub-visibility", value)
+            if (changed && alive && loaded) updateHdrOutput()
         }
 
     private val focusListener = AudioManager.OnAudioFocusChangeListener { change ->
@@ -334,6 +345,9 @@ class MpvPlayer(
         stopRequested = true
         MPVLib.command(arrayOf("stop"))
         main.removeCallbacks(verifyHdrWindow)
+        leaveDirectHdr(surfaceAttached)
+        directHdr.newSource()
+        redrawPausedDirectSurface = false
         hdrOutput.reset(surfaceAttached)
         item = mediaItems.firstOrNull(); itemUid = Any()
         pendingStartMs = startPositionMs.takeUnless { it == C.TIME_UNSET }?.coerceAtLeast(0) ?: 0
@@ -355,6 +369,8 @@ class MpvPlayer(
         rewriteConversionSource()
         val media = item?.localConfiguration ?: return done()
         loadGeneration++
+        leaveDirectHdr(surfaceAttached)
+        redrawPausedDirectSurface = false
         main.removeCallbacks(eofCheck); eofState.reset()
         resetRebufferWait()
         failure = null; stopRequested = false; startObserved = false; loaded = false; loading = true; status = Player.STATE_BUFFERING
@@ -708,7 +724,7 @@ class MpvPlayer(
     override fun eventProperty(property: String, value: String) = dispatchNative {
         if (!loaded) return@dispatchNative
         when (property) {
-            "track-list" -> refreshTracks(value)
+            "track-list" -> { refreshTracks(value); updateHdrOutput() }
             "sub-text" -> setText(value)
             "sid" -> clearCues()
         }
@@ -740,6 +756,7 @@ class MpvPlayer(
             "pause" -> {
                 positionMs = currentPositionValue(); positionUpdatedAt = SystemClock.elapsedRealtime(); nativePaused = value
                 if (value) reconcileNativeEof()
+                else updateHdrOutput()
             }
             "seekable" -> seekable = if (isServerConverted) durationMs > 0 else value
             "paused-for-cache" -> {
@@ -856,12 +873,14 @@ class MpvPlayer(
         MPVLib.setPropertyBoolean("keepaspect", keepAspect)
         MPVLib.setPropertyDouble("panscan", if (crop) 1.0 else 0.0)
         MPVLib.setPropertyDouble("video-zoom", kotlin.math.ln(zoom.toDouble()) / kotlin.math.ln(2.0))
+        if (loaded) updateHdrOutput()
         if (loaded && configuredPictureSettings.libraryShaderId != null) applyLibraryShader()
     }
 
     /** Native GPU color controls affect video pixels without CPU filters or source reloads. */
     internal fun setPictureSettings(settings: PictureSettings) {
         configuredPictureSettings = settings.normalized()
+        if (alive && loaded) updateHdrOutput()
         applyPictureSettings()
     }
 
@@ -914,6 +933,41 @@ class MpvPlayer(
         if (shadersEnabled && MPVLib.getPropertyString("glsl-shaders") != value) shaderChain.rendererFailed()
     }
 
+    private fun leaveDirectHdr(attached: Boolean, failed: Boolean = false) {
+        if (!directHdr.active) return
+        redrawPausedDirectSurface = loaded && !stopRequested && nativePaused && status != Player.STATE_ENDED
+        main.removeCallbacks(verifyHdrWindow)
+        directHdr.leave(attached, failed)
+        if (attached) restorePausedDirectSurface()
+    }
+
+    private fun restorePausedDirectSurface() {
+        if (!redrawPausedDirectSurface) return
+        val generation = loadGeneration
+        main.post {
+            if (!redrawPausedDirectSurface || generation != loadGeneration) return@post
+            redrawPausedDirectSurface = false
+            if (!alive || released || !loaded || stopRequested || !surfaceAttached || directHdr.active || !nativePaused ||
+                MPVLib.getPropertyBoolean("pause") != true || MPVLib.getPropertyBoolean("seeking") == true) return@post
+            val position = MPVLib.getPropertyDouble("time-pos")?.takeIf { it.isFinite() && it >= 0 } ?: return@post
+            MPVLib.command(arrayOf("seek", position.toString(), "absolute+exact"))
+        }
+    }
+
+    private fun directHdrEligible(view: SurfaceView): Boolean {
+        if (!view.holder.surface.isValid || !configuredPictureSettings.isNeutral ||
+            configuredVideoLayout != Triple(true, false, 1f) || playbackProfile.hardwareDecoder != "mediacodec-copy") return false
+        val videoTrack = nativeTracks.singleOrNull { it.type == "video" && it.selected } ?: return false
+        if (videoTrack.codec !in playbackProfile.hardwareCodecs ||
+            !MpvDirectHdr.allowsCaption(nativeTracks.filter { it.type == "sub" && it.selected }.map { it.codec },
+                nativeSubtitleVisibility)) return false
+        if (MPVLib.getPropertyInt("video-params/rotate") != 0 ||
+            !MpvDirectHdr.fitsSurface(video.width, video.height, surfaceSize.width, surfaceSize.height)) return false
+        @Suppress("DEPRECATION")
+        return view.display?.takeIf { it.isValid }?.hdrCapabilities?.supportedHdrTypes
+            ?.contains(android.view.Display.HdrCapabilities.HDR_TYPE_HDR10) == true
+    }
+
     private fun updateHdrOutput() {
         if (!loaded || !surfaceAttached || stopRequested || !seekable || isServerConverted ||
             item?.localConfiguration?.drmConfiguration != null) return
@@ -921,8 +975,28 @@ class MpvPlayer(
         val path = MPVLib.getPropertyString("path") ?: return
         if (path != expectedNativePath && !(uri.scheme == "file" && path == uri.path)) return
         val view = output as? SurfaceView ?: return
+        val gamma = MPVLib.getPropertyString("video-params/gamma")
+        val primaries = MPVLib.getPropertyString("video-params/primaries")
+        // A decoder change can briefly hide its parameters. Layout, picture,
+        // and subtitle requests must still be respected during that interval.
+        val layoutAllowed = configuredVideoLayout == Triple(true, false, 1f) && configuredPictureSettings.isNeutral
+        if (directHdr.active && !layoutAllowed) leaveDirectHdr(true)
+        if (gamma.isNullOrBlank() || (gamma == "pq" && primaries.isNullOrBlank())) return
+        val eligible = gamma == "pq" && primaries == "bt.2020" && !directHdr.rejected && directHdrEligible(view)
+        if (directHdr.active) {
+            if (eligible) return
+            leaveDirectHdr(true)
+        } else if (eligible && requestedPlay && !nativePaused && !focusSuppressed &&
+            MPVLib.getPropertyString("hwdec-current") == "mediacodec-copy") {
+            // Only enter on a playing frame. After a paused surface reattach
+            // the original GPU path redraws the retained position first.
+            main.removeCallbacks(verifyHdrWindow)
+            directHdr.enter()
+            main.postDelayed(verifyHdrWindow, 3_000)
+            return
+        }
         val wasActive = hdrOutput.active
-        hdrOutput.update(MPVLib.getPropertyString("video-params/gamma"), MPVLib.getPropertyString("video-params/primaries"),
+        hdrOutput.update(gamma, primaries,
             { MpvHdrDisplay.format(view.display) }, true)
         if (!wasActive && hdrOutput.active) {
             main.removeCallbacks(verifyHdrWindow)
@@ -939,9 +1013,11 @@ class MpvPlayer(
         configuredVideoLayout?.let { setVideoLayout(it.first, it.second, it.third) }
         updateHdrOutput()
         applyPictureSettings()
+        restorePausedDirectSurface()
     }
     private fun detach() {
         if (alive && surfaceAttached) {
+            leaveDirectHdr(false)
             MPVLib.setPropertyString("vo", "null")
             main.removeCallbacks(verifyHdrWindow)
             hdrOutput.reset(false)
@@ -961,6 +1037,7 @@ class MpvPlayer(
     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
         if (this.holder !== holder || !alive) return
         surfaceSize = Size(width, height); MPVLib.setPropertyString("android-surface-size", "${width}x$height"); invalidateState()
+        if (loaded) updateHdrOutput()
         if (loaded && configuredPictureSettings.libraryShaderId != null) applyLibraryShader()
     }
     override fun surfaceDestroyed(holder: SurfaceHolder) { if (this.holder === holder) { detach(); surfaceSize = Size.ZERO; invalidateState() } }
