@@ -132,6 +132,15 @@ class ExoEmbeddedSubtitlePlaybackTest {
                                 active.currentTracks.groups.any { it.type == C.TRACK_TYPE_TEXT && it.isSelected } &&
                                 field<PlexSubtitleOverlayView>(activity, "subtitleOverlay").subtitleText == cue
                         }
+                        if (unlisted) {
+                            scenario.onActivity { field<Player>(it, "player").seekTo(1_500) }
+                            await(scenario, "Seeking must restore the same original caption in MPV") {
+                                val mpv = field<Player?>(it, "player") as? MpvPlayer
+                                mpv?.playbackState == Player.STATE_READY && !mpv.playWhenReady &&
+                                    kotlin.math.abs(mpv.currentPosition - 1_500) < 500 &&
+                                    field<PlexSubtitleOverlayView>(it, "subtitleOverlay").subtitleText == cue
+                            }
+                        }
                         fixture.assertHealthy()
                         return@use
                     }

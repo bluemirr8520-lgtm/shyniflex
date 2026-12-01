@@ -1351,6 +1351,13 @@ class NativePlayerActivity : AppCompatActivity() {
             .flatMap { group -> (0 until group.length).map { index ->
                 group.getTrackFormat(index).let { PlaybackTrackPreference(it.language, it.label) }
             } }
+        val restoreSubrip = liveSubripIdentity?.streamIndex?.takeIf {
+            subtitlesEnabled && externalSubtitleId == null && localSubtitleActiveId == null &&
+                embeddedServerSubtitleId == null && playerTransportSpec?.let { previous ->
+                    previous.url == spec.url && previous.partId == spec.partId && previous.sessionId == spec.sessionId &&
+                        previous.libraryId == spec.libraryId && previous.itemId == spec.itemId && previous.viewItemId == spec.viewItemId
+                } == true
+        }
         ensureSubtitleDefaults()
         ensureLocalSubtitleSource()
         ensureStudySource()
@@ -1386,6 +1393,7 @@ class NativePlayerActivity : AppCompatActivity() {
         if (start == EngineStart.MPV || start == EngineStart.SAFE_MPV) {
             if (start == EngineStart.SAFE_MPV) toast("이 재생에는 MPV가 필요해 MPV로 재생합니다.")
             startPreparedPlayer(null, false)
+            if (restoreSubrip != null) (player as? MpvPlayer)?.let { restoreLiveSubrip(it, restoreSubrip) }
             return
         }
         if (start == EngineStart.MANUAL_EXO) {
@@ -2166,6 +2174,34 @@ class NativePlayerActivity : AppCompatActivity() {
         }
         val index = identity.resolve(candidates.map { (group, i) -> group.getTrackFormat(i).id }) ?: return null
         return candidates[index]
+    }
+
+    /** A seek can return to MPV to recover a cue spanning Matroska clusters.
+     * Restore the actual original stream even when the server has no subtitle row. */
+    private fun restoreLiveSubrip(mpv: MpvPlayer, streamIndex: Int) {
+        val revision = subtitleSelectionRevision
+        val listener = object : Player.Listener {
+            override fun onTracksChanged(tracks: androidx.media3.common.Tracks) {
+                if (player !== mpv || !subtitlesEnabled || revision != subtitleSelectionRevision) {
+                    mpv.removeListener(this)
+                    return
+                }
+                val id = mpv.subtitleTrackIdForStreamIndex(streamIndex) ?: return
+                val choices = tracks.groups.filter { it.type == C.TRACK_TYPE_TEXT }.flatMap { group ->
+                    (0 until group.length).filter { i -> group.isTrackSupported(i) && group.getTrackFormat(i).let {
+                        it.id == id && exoSubtitleMimeMatches("srt", it.sampleMimeType, it.codecs)
+                    } }.map { group to it }
+                }
+                val (group, index) = choices.singleOrNull() ?: return
+                mpv.removeListener(this)
+                pendingTextPreference = null
+                mpv.trackSelectionParameters = mpv.trackSelectionParameters.buildUpon()
+                    .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+                    .setOverrideForType(TrackSelectionOverride(group.mediaTrackGroup, index)).build()
+            }
+        }
+        mpv.addListener(listener)
+        listener.onTracksChanged(mpv.currentTracks)
     }
 
     private fun bindLiveSubrip(exo: ExoPlayer, tracks: androidx.media3.common.Tracks): Boolean {
