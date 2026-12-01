@@ -7,6 +7,16 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class ManualExoEmbeddedSubtitleTest {
+    @Test fun subtitlePrerollOnlyReadsANearbyEarlierCluster() {
+        assertTrue(withinSubripPreroll(30_000_000L, 25_000_000L, 10_000_000L, 8_000_000L))
+        assertFalse(withinSubripPreroll(30_000_000L, 31_000_000L, 10_000_000L, 8_000_000L))
+        assertFalse(withinSubripPreroll(30_000_000L, 10_000_000L, 10_000_000L, 8_000_000L))
+        assertFalse(withinSubripPreroll(30_000_000L, 25_000_000L, 10_000_000L, 1_000_000L))
+        assertTrue(withinSubripPreroll(30_000_000L, 28_000_000L, 40_000_000L, 20_000_000L, indexed = true))
+        assertFalse(withinSubripPreroll(30_000_000L, 28_000_000L, 40_000_000L, 1_000_000L, indexed = true))
+        assertFalse(withinSubripPreroll(30_000_000L, 25_000_000L, 10_000_000L, 10_000_000L))
+    }
+
     private val server = "https://media.example.test:8443"
     private val subtitle = SubtitleTrack(12, "dialogue",
         "$server/subtitles/track/12.vtt?ticket=fixture&library_view_id=2", "text/vtt",

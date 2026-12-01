@@ -51,8 +51,8 @@ class ExoEmbeddedSubtitlePlaybackTest {
     private val instrumentation get() = InstrumentationRegistry.getInstrumentation()
 
     @Test fun subripReselectionUsesMpvAfterExternalAndOff() = verify("subrip", "Embedded SubRip cue")
-    @Test fun subripPausedSeekUsesMpvAtTheTarget() = verify("subrip", "Embedded SubRip cue", seekOnly = true)
-    @Test fun subripPlayingSeekUsesMpvAtTheTarget() = verify("subrip", "Embedded SubRip cue", seekOnly = true, seekWhilePlaying = true)
+    @Test fun subripPausedSeekStaysInExoAtTheTarget() = verify("subrip", "Embedded SubRip cue", seekOnly = true)
+    @Test fun subripPlayingSeekStaysInExoAtTheTarget() = verify("subrip", "Embedded SubRip cue", seekOnly = true, seekWhilePlaying = true)
     @Test fun subripRemoteSeekNearEofRetainsPausedTarget() = verify("subrip", "Embedded SubRip cue", seekOnly = true, seekNearEnd = true)
     @Test fun subripResumeUsesMpvAndRetainsTheCue() = verify("subrip", "Embedded SubRip cue", resumeMs = 600)
     @Test fun manualSwitchKeepsPlayingSubripWithoutServerVtt() =
@@ -83,11 +83,12 @@ class ExoEmbeddedSubtitlePlaybackTest {
                     .putInt("resize_mode", 0).putFloat("resize_scale", 1f).putBoolean("subtitle_vertical", true)
                     .remove("picture_settings_v1").commit()
                 store.save(fixture.origin, "synthetic-exo-token", "fixture")
-                val item = MediaItem(ITEM, VIEW, "Synthetic caption", "movie", durationMs = 20_000,
+                val durationMs = if (unlisted) 100_000L else 20_000L
+                val item = MediaItem(ITEM, VIEW, "Synthetic caption", "movie", durationMs = durationMs,
                     viewItemId = VIEW_ITEM, playbackPartId = PART)
                 val spec = PlaybackSpec(item.title, "${fixture.origin}/stream/$PART?ticket=fixture",
                     itemId = ITEM, libraryId = VIEW, partId = PART, viewItemId = VIEW_ITEM, resumeMs = resumeMs,
-                    durationMs = 20_000, sessionId = "synthetic-exo-session", progressToken = "synthetic-exo-context",
+                    durationMs = durationMs, sessionId = "synthetic-exo-session", progressToken = "synthetic-exo-context",
                     sourceItem = item, selectedSubtitleId = EMBEDDED.takeUnless { unlisted }, subtitlesPending = true)
                 val intent = Intent(context, NativePlayerActivity::class.java)
                     .putExtra("server", fixture.origin).putExtra("spec", spec.toJson())
@@ -132,15 +133,7 @@ class ExoEmbeddedSubtitlePlaybackTest {
                                 active.currentTracks.groups.any { it.type == C.TRACK_TYPE_TEXT && it.isSelected } &&
                                 field<PlexSubtitleOverlayView>(activity, "subtitleOverlay").subtitleText == cue
                         }
-                        if (unlisted) {
-                            scenario.onActivity { field<Player>(it, "player").seekTo(1_500) }
-                            await(scenario, "Seeking must restore the same original caption in MPV") {
-                                val mpv = field<Player?>(it, "player") as? MpvPlayer
-                                mpv?.playbackState == Player.STATE_READY && !mpv.playWhenReady &&
-                                    kotlin.math.abs(mpv.currentPosition - 1_500) < 500 &&
-                                    field<PlexSubtitleOverlayView>(it, "subtitleOverlay").subtitleText == cue
-                            }
-                        }
+                        if (unlisted) verifyNativeSubripSkips(scenario)
                         fixture.assertHealthy()
                         return@use
                     }
@@ -174,22 +167,23 @@ class ExoEmbeddedSubtitlePlaybackTest {
                         assertTrue(field<PlexSubtitleOverlayView>(activity, "subtitleOverlay").appearance.verticalWriting)
                     }
                     if (seekOnly) {
+                        lateinit var initial: ExoPlayer
                         scenario.onActivity {
-                            val active = field<Player>(it, "player")
-                            if (seekWhilePlaying) active.play()
+                            initial = field(it, "player")
+                            if (seekWhilePlaying) initial.play()
                             if (seekNearEnd) {
                                 val gestures = field<Media3GestureView>(it, "gestures")
                                 assertTrue("The remote seek gesture must start", gestures.beginRemoteSeek(true))
-                                gestures.previewRemoteSeek((active.duration - 2).coerceAtLeast(0))
+                                gestures.previewRemoteSeek(initial.duration - 2)
                                 gestures.finishRemoteSeek()
-                            } else active.seekTo(1_000)
+                            } else initial.seekTo(8_000)
                         }
-                        await(scenario, "Seeking must retain the cue, target, and playback intent using MPV") {
+                        await(scenario, "Seeking must retain the Exo instance, target cue and playback intent") {
                             val active = field<Player?>(it, "player")
-                            active is MpvPlayer && active.playWhenReady == seekWhilePlaying &&
-                                if (seekNearEnd) active.currentPosition >= 18_500
-                                else active.playbackState == Player.STATE_READY && active.currentPosition in 500..2_500 &&
-                                    field<PlexSubtitleOverlayView>(it, "subtitleOverlay").subtitleText == cue
+                            active === initial && initial.playbackState == Player.STATE_READY &&
+                                initial.playWhenReady == seekWhilePlaying && !field<Boolean>(it, "playerGestureActive") &&
+                                (if (seekNearEnd) initial.currentPosition >= 18_500 else initial.currentPosition in 7_500..9_500) &&
+                                field<PlexSubtitleOverlayView>(it, "subtitleOverlay").subtitleText == (if (seekNearEnd) "" else cue)
                         }
                         return@use
                     }
@@ -222,6 +216,40 @@ class ExoEmbeddedSubtitlePlaybackTest {
                 }.commit()
             }
         }
+    }
+
+    private fun verifyNativeSubripSkips(scenario: ActivityScenario<NativePlayerActivity>) {
+        lateinit var exo: ExoPlayer
+        lateinit var selectedId: String
+        fun selectedTextId(): String? = exo.currentTracks.groups.filter { it.type == C.TRACK_TYPE_TEXT }
+            .flatMap { group -> (0 until group.length).filter(group::isTrackSelected).map { group.getTrackFormat(it).id } }
+            .singleOrNull()
+        scenario.onActivity {
+            exo = field(it, "player")
+            selectedId = requireNotNull(selectedTextId())
+        }
+        fun skip(targetMs: Long, playing: Boolean, expectedCue: String) {
+            scenario.onActivity { activity ->
+                assertSame(exo, field<Player>(activity, "player"))
+                exo.playWhenReady = playing
+                val gestures = field<Media3GestureView>(activity, "gestures")
+                assertTrue("Remote skip must start", gestures.beginRemoteSeek(targetMs > exo.currentPosition))
+                gestures.previewRemoteSeek(targetMs)
+                gestures.finishRemoteSeek()
+            }
+            await(scenario, "Remote skip to ${targetMs}ms retains the selected Exo subtitle") { activity ->
+                val active = field<Player?>(activity, "player")
+                active === exo && exo.playbackState == Player.STATE_READY && exo.playWhenReady == playing &&
+                    kotlin.math.abs(exo.currentPosition - targetMs) < 1_000 && selectedTextId() == selectedId &&
+                    field<PlexSubtitleOverlayView>(activity, "subtitleOverlay").subtitleText == expectedCue &&
+                    !field<Boolean>(activity, "playerGestureActive")
+            }
+        }
+        // Both destinations fall several clusters after the start of a different
+        // caption. The active cue at the original handoff cannot satisfy either.
+        skip(95_500, playing = false, expectedCue = "Forward target on second track")
+        skip(8_500, playing = true, expectedCue = "Backward target on second track")
+        skip(11_600, playing = false, expectedCue = "")
     }
 
     private fun selectMenu(scenario: ActivityScenario<NativePlayerActivity>, partialLabel: String) {
