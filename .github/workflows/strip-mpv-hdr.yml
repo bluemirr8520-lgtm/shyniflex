@@ -1,0 +1,53 @@
+name: Strip verified HDR libraries
+on:
+  push:
+    branches: [codex/mpv-hdr-strip]
+permissions:
+  actions: read
+  contents: read
+jobs:
+  strip:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install matching NDK
+        shell: bash
+        run: |
+          set -eu
+          sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          set +o pipefail
+          yes | "$sdkmanager" --licenses >/dev/null
+          yes | "$sdkmanager" --install 'ndk;30.0.16248370'
+      - name: Strip the three pinned builds
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          strip="$ANDROID_HOME/ndk/30.0.16248370/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip"
+          root="$RUNNER_TEMP/stripped"
+          mkdir -p "$root"
+          while read -r abi id hash; do
+            archive="$RUNNER_TEMP/$abi.zip"
+            curl --fail --location --silent --show-error --retry 3 \
+              -H "Authorization: Bearer $GH_TOKEN" -o "$archive" \
+              "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip"
+            echo "$hash  $archive" | sha256sum -c -
+            unzip -q "$archive" 'lib/*.so' -d "$RUNNER_TEMP/$abi"
+            bash experiments/mpv-hdr/strip-native.sh "$strip" "$RUNNER_TEMP/$abi/lib" "$root/$abi"
+          done <<'BUILDS'
+          arm64-v8a 15529130801 7b22f626ee591d249ddfcf4004bc1875e2ab1c3ea8be9939b0c22186731df12f
+          armeabi-v7a 15533473770 c1b5d3052eb2c20d33f468730bf9655cc38b40e7d104917b2078f31c1a606683
+          x86_64 15534267324 c7e05b41b59b4de2cb8a9c1e0cd08d733d4ece0c5758be01abb7fe398b36a099
+          BUILDS
+          "$strip" --version | tee "$root/strip-version.txt"
+          (cd "$root" && find . -name '*.so' -type f -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS && sha256sum -c SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-hdr-stripped
+          path: ${{ runner.temp }}/stripped
+          if-no-files-found: error
+          retention-days: 7
