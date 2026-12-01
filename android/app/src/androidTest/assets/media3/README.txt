@@ -6,3 +6,20 @@ Video: a six-second 160x90 H.264 testsrc2 animation with a 660 Hz AAC sine wave.
 No third-party movies, music, personal data or downloaded sample media are used.
 Instrumentation sets ExoPlayer volume to zero before playback.
 These assets live in androidTest only and are excluded from the release APK.
+
+hdr-reference-wide-640x268.mkv is the central 640x268 crop of the synthetic
+640x360 HDR pattern in ../hdrqa/reference-grid.mkv. It retains square pixels,
+120 frames at 12 fps and the source SRT. The display aspect is 160:67.
+MpvHdrHostFitPlaybackTest uses it on a 16:9 HDR10 SHIELD TV. The isolated
+io.mirr.shyniflex.spoilerqa package launches the original through its player.
+Wake the display before instrumentation so the ambient screen saver releases
+its video surface. For ADB fixtures, run adb shell input keyevent KEYCODE_WAKEUP.
+
+To regenerate the same decoded pictures, run from this directory with FFmpeg
+and 10-bit libx265. The separate remux preserves explicit Matroska Colour.
+
+ffmpeg -i ../hdrqa/reference-grid.mkv -map 0:v:0 -map 0:s:0 -vf 'crop=640:268:0:46,setsar=1/1' -c:v libx265 -pix_fmt yuv420p10le -preset ultrafast -x265-params 'pools=1:frame-threads=1:lossless=1:repeat-headers=1:hdr10=1:keyint=12:colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc:range=limited:master-display=G(8500,39850)B(6550,2300)R(35400,14600)WP(15635,16450)L(10000000,50):max-cll=1000,250' -color_primaries bt2020 -color_trc smpte2084 -colorspace bt2020nc -color_range tv -bsf:v 'hevc_metadata=colour_primaries=9:transfer_characteristics=16:matrix_coefficients=9' -c:s copy hdr-fit-encoded.mkv
+ffmpeg -i hdr-fit-encoded.mkv -map 0 -c copy -color_range:v tv -color_primaries:v bt2020 -color_trc:v smpte2084 -colorspace:v bt2020nc -chroma_sample_location:v unspecified hdr-reference-wide-640x268.mkv
+
+The decoded yuv420p10le video SHA-256 is
+af67a78d4cf2b8adce85aed2512ea77deea37a42b4351f71e404b71f5e4a23e1.
