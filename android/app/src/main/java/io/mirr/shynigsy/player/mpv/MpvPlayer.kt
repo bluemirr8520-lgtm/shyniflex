@@ -823,6 +823,16 @@ class MpvPlayer(
             MPVLib.MpvEvent.MPV_EVENT_END_FILE -> {
                 reconcileNativeEof()
                 if (startObserved && !stopRequested && status != Player.STATE_ENDED) {
+                    // A failed direct decoder can unload the original before the
+                    // renderer verification timer fires. Reopen it once on the
+                    // previous decoder with the same transport and play intent.
+                    if (directHdr.active) {
+                        pendingStartMs = currentPositionValue()
+                        leaveDirectHdr(surfaceAttached, failed = true)
+                        handlePrepare()
+                        invalidateState()
+                        return@dispatchNative
+                    }
                     // keep-open makes normal EOF observable; an early unload is a real error.
                     status = Player.STATE_IDLE; loading = false
                     failure = PlaybackException("영상을 재생하지 못했습니다. 서버 연결, 재생 권한 또는 파일을 확인해 주세요.", null, PlaybackException.ERROR_CODE_IO_UNSPECIFIED)
@@ -985,7 +995,9 @@ class MpvPlayer(
         val eligible = gamma == "pq" && primaries == "bt.2020" && !directHdr.rejected && directHdrEligible(view)
         if (directHdr.active) {
             if (eligible) return
-            leaveDirectHdr(true)
+            // The same video-params can be described differently by copy and
+            // direct decoders. A mismatch must not cause a per-frame VO loop.
+            leaveDirectHdr(true, failed = true)
         } else if (eligible && requestedPlay && !nativePaused && !focusSuppressed &&
             MPVLib.getPropertyString("hwdec-current") == "mediacodec-copy") {
             // Only enter on a playing frame. After a paused surface reattach
