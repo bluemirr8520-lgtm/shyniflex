@@ -39,6 +39,34 @@ class PictureSettingsDialogTest {
     private var originalTouchMode = true
     private var changedInputMode = false
 
+    @Test fun shaderOptimizationSwitchKeepsSelectedShaderColorsAndPresetAcrossReopen() {
+        current = PictureSettings(8, 2, -3, libraryShaderId = "plezy/nvscaler", darkNoise = 1)
+        val original = current
+        val saved = store.save("현재 색상", current)
+        store.writeCurrent(current)
+        store.selectAppliedPreset(saved.id, current)
+        show()
+        scenario.onActivity { helper.setRealtimeShader(true) }
+        click("picture-shader-realtime")
+        scenario.onActivity {
+            assertEquals(original.copy(shaderRealtime = false), current)
+            assertEquals(saved, store.currentPreset())
+            assertEquals("실시간 최적화 · 끔 (원본 셰이더)", (view("picture-shader-realtime") as TextView).text.toString())
+            assertTrue(view("picture-shader-realtime").hasFocus())
+            helper.dismiss()
+            current = PicturePresetStore(preferences).readCurrent()
+        }
+        show()
+        click("picture-shader-realtime")
+        scenario.onActivity {
+            assertEquals(original, current)
+            assertEquals(saved, store.currentPreset())
+            helper.setRealtimeShader(true)
+            assertTrue(view("picture-realtime-shader").isShown)
+            assertTrue((view("picture-realtime-shader") as TextView).text.contains("원본 셰이더 대신 경량"))
+        }
+    }
+
     @Test fun balancedTogglePreservesManualValuesAndSavedPresets() {
         current = PictureSettings(8, 2, 3, libraryShaderId = "plezy/nvscaler", redTone = -8, darkNoise = 2)
         val original = current
@@ -158,6 +186,8 @@ class PictureSettingsDialogTest {
         scenario.onActivity { assertEquals(-1, current.redTone) }
         press(KeyEvent.KEYCODE_DPAD_DOWN)
         scenario.onActivity { assertTrue(view("picture-library").hasFocus()) }
+        press(KeyEvent.KEYCODE_DPAD_DOWN)
+        scenario.onActivity { assertTrue(view("picture-shader-realtime").hasFocus()) }
         press(KeyEvent.KEYCODE_DPAD_DOWN)
         scenario.onActivity { assertTrue(view("picture-dark-noise").hasFocus()) }
         press(KeyEvent.KEYCODE_DPAD_DOWN)

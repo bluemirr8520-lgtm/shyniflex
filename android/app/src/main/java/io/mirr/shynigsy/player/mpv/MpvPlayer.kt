@@ -98,8 +98,6 @@ class MpvPlayer(
     private var surfaceSize = Size.ZERO
     private var configuredVideoLayout: Triple<Boolean, Boolean, Float>? = null
     private var configuredPictureSettings = PictureSettings()
-    private val shaderPerformance = MpvShaderPerformance(Build.MANUFACTURER.equals("NVIDIA", true) &&
-        Build.MODEL.startsWith("SHIELD", true) && Build.HARDWARE in setOf("darcy", "foster", "mdarcy", "sif"))
     var usesRealtimeShader: Boolean = false
         private set
     var onShaderPerformanceModeChanged: ((Boolean) -> Unit)? = null
@@ -151,7 +149,6 @@ class MpvPlayer(
             // MPV's keep-open EOF flag is authoritative; position alone is not.
             if (reconcileNativeEof()) invalidateState()
             updateRebufferWait()
-            checkShaderPerformance()
             if (loaded && status != Player.STATE_ENDED) main.postDelayed(this, 1_000)
         }
     }
@@ -820,7 +817,7 @@ class MpvPlayer(
         val zoomed = configuredVideoLayout?.let { it.second || it.third > 1f } == true
         val effective = id?.takeIf { minOf(size.width, size.height, size.outputWidth, size.outputHeight) > 0 &&
             !size.allPassesInactive(it, zoomed) }
-        val realtime = shaderPerformance.select(effective, size, SystemClock.elapsedRealtime())
+        val realtime = shouldUseRealtimeShader(effective, size, configuredPictureSettings.shaderRealtime, zoomed)
         if (usesRealtimeShader != realtime) {
             usesRealtimeShader = realtime
             onShaderPerformanceModeChanged?.invoke(realtime)
@@ -832,23 +829,9 @@ class MpvPlayer(
         shaderChain.setDarkNoise(noise, balanced)
     }
 
-    private fun checkShaderPerformance() {
-        if (!shaderPerformance.needsSamples) return
-        val now = SystemClock.elapsedRealtime()
-        if (!requestedPlay || nativePaused || !surfaceAttached || !readiness.ready) {
-            shaderPerformance.restartSample(now)
-            return
-        }
-        val fps = (MPVLib.getPropertyDouble("container-fps")?.takeIf { it > 0 } ?:
-            MPVLib.getPropertyDouble("estimated-vf-fps") ?: 0.0) * playback.speed
-        if (shaderPerformance.observe(now, MPVLib.getPropertyInt("frame-drop-count"), fps)) applyLibraryShader()
-    }
-
     private fun handleUnavailableShader(id: String) {
-        if (usesRealtimeShader) {
-            shaderPerformance.rejectRealtimePath()
-            applyLibraryShader()
-        } else onLibraryShaderUnavailable?.invoke(id)
+        // A failed light path must not silently reintroduce the expensive original.
+        onLibraryShaderUnavailable?.invoke(id)
     }
 
     private fun setShaderPaths(paths: List<File>) {

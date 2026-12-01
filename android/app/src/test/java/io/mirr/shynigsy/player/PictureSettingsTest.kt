@@ -6,6 +6,16 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class PictureSettingsTest {
+    @Test fun realtimeShaderModeDefaultsOnForLegacyValuesAndRoundTripsOnlyWithCurrentSettings() {
+        val original = PictureSettings(4, 2, -3, libraryShaderId = "plezy/nvscaler", darkNoise = 2,
+            balanced = true, shaderRealtime = false)
+        assertEquals(original, decodePictureSettings(encodePictureSettings(original)))
+        val legacy = JSONObject(encodePictureSettings(original)).apply { remove("shaderRealtime") }
+        assertEquals(original.copy(shaderRealtime = true), decodePictureSettings(legacy.toString()))
+        assertEquals(PictureSettings(4, 2, -3, balanced = true), original.colorsOnly())
+        assertTrue(PictureSettings(shaderRealtime = false).isNeutral)
+    }
+
     @Test fun balancedRoundTripsWithCurrentSettingsAndCustomPresetLooks() {
         val settings = PictureSettings(4, 3, -8, libraryShaderId = "plezy/nvscaler", darkNoise = 2, balanced = true)
         assertEquals(settings, decodePictureSettings(encodePictureSettings(settings)))

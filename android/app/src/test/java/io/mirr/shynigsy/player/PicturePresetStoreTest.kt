@@ -5,6 +5,21 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class PicturePresetStoreTest {
+    @Test fun originalShaderModeSurvivesReopenWithoutChangingColorPresetIdentity() {
+        val preferences = MemoryPreferences()
+        val store = PicturePresetStore(preferences)
+        val original = PictureSettings(4, 3, -2, libraryShaderId = "plezy/nvscaler", shaderRealtime = false)
+        val saved = store.save("색상 설정", original)
+        store.writeCurrent(original)
+        assertTrue(store.selectAppliedPreset(saved.id, original))
+        val reopened = PicturePresetStore(preferences)
+        assertEquals(original, reopened.readCurrent())
+        assertEquals(saved, reopened.currentPreset())
+        reopened.writeCurrent(original.copy(shaderRealtime = true))
+        assertEquals(saved, reopened.currentPreset())
+        assertEquals(listOf(saved), reopened.list())
+    }
+
     @Test fun onlyFreshStorageUsesBalancedDefaultsWithoutWritingPreferences() {
         val preferences = MemoryPreferences()
         val store = PicturePresetStore(preferences)

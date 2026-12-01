@@ -1,77 +1,22 @@
 package io.mirr.shynigsy.player.mpv
 
-import kotlin.math.min
-
 /** The render target may be letterboxed. Use the video scale, not the window's total pixel count. */
 internal data class ShaderFrameSize(val width: Int, val height: Int, val outputWidth: Int, val outputHeight: Int) {
-    private val scale get() = min(outputWidth.toDouble() / width, outputHeight.toDouble() / height)
-    private val large get() = maxOf(width, height) >= 1800 || maxOf(outputWidth, outputHeight) >= 3200
-
     /** Every pass of these two families is conditional on upscaling. Skip even reading their CNNs. */
     fun allPassesInactive(id: String?, mayCropOrZoom: Boolean): Boolean =
         !mayCropOrZoom && outputWidth in 1..width && outputHeight in 1..height &&
             (id == PLEZY_NVSCALER_ID || id?.startsWith("plezy/artcnn_") == true)
 
-    fun realtimeCandidate(id: String): Boolean {
-        if (minOf(width, height, outputWidth, outputHeight) <= 0 || !large) return false
-        return when {
-            id == PLEZY_NVSCALER_ID -> scale > 1.0
-            id.startsWith("plezy/artcnn_") -> scale > 1.3
-            // Mode C only runs its upscaler when the target exceeds the input threshold.
-            id.endsWith("_modeC") -> scale > 1.2
-            else -> id.startsWith("plezy/anime4k_")
-        }
+    fun realtimeCandidate(id: String, mayCropOrZoom: Boolean = false): Boolean {
+        if (minOf(width, height, outputWidth, outputHeight) <= 0 || allPassesInactive(id, mayCropOrZoom)) return false
+        return id == PLEZY_NVSCALER_ID || id.startsWith("plezy/artcnn_") || id.startsWith("plezy/anime4k_")
     }
 }
 
-/** Measure sustained VO loss on unprofiled GPUs. Ignore shader compilation, seeks and cache stalls.
- * Once engaged, keep the lower-cost path for this preset and geometry instead of switching back and forth. */
-internal class MpvShaderPerformance(private val shieldTegra: Boolean) {
-    private var selection: Pair<String, ShaderFrameSize>? = null
-    private val slow = mutableSetOf<Pair<String, ShaderFrameSize>>()
-    private val unsupported = mutableSetOf<Pair<String, ShaderFrameSize>>()
-    private var previousDrops: Int? = null
-    private var since = 0L
-    private var lateWindows = 0
-
-    fun select(id: String?, size: ShaderFrameSize, now: Long): Boolean {
-        val key = id?.takeIf { size.realtimeCandidate(it) }?.let { it to size }
-        if (selection != key) {
-            selection = key
-            restartSample(now)
-        }
-        return key != null && key !in unsupported && (shieldTegra || key in slow)
-    }
-
-    val needsSamples: Boolean get() = selection != null && !shieldTegra && selection !in slow && selection !in unsupported
-
-    fun rejectRealtimePath() { selection?.let(unsupported::add) }
-
-    fun restartSample(now: Long) {
-        previousDrops = null
-        since = now
-        lateWindows = 0
-    }
-
-    fun observe(now: Long, drops: Int?, fps: Double): Boolean {
-        val key = selection ?: return false
-        if (!needsSamples || drops == null || !fps.isFinite() || fps <= 0) return false
-        val elapsed = now - since
-        if (elapsed < 1500) return false
-        val previous = previousDrops
-        previousDrops = drops
-        since = now
-        if (previous == null || drops < previous || elapsed > 5000) {
-            lateWindows = 0
-            return false
-        }
-        val expected = fps * elapsed / 1000.0
-        lateWindows = if (drops - previous >= maxOf(3.0, expected * 0.08)) lateWindows + 1 else 0
-        if (lateWindows < 2) return false
-        slow += key
-        return true
-    }
-}
+/** Choose before reading/compiling the heavy assets. Neither elapsed time nor frame drops
+ * can switch modes later: optimization is stable, and an explicit original choice stays exact. */
+internal fun shouldUseRealtimeShader(id: String?, size: ShaderFrameSize, enabled: Boolean,
+    mayCropOrZoom: Boolean = false): Boolean = enabled && id != null && size.realtimeCandidate(id, mayCropOrZoom)
 
 /** Bound the number of reads to five per source pixel. mpv scales the result once to the display.
  * Denoise modes blend small luminance differences, restore/sharpen modes reinforce edges.

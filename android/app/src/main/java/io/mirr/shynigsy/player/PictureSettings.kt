@@ -8,12 +8,12 @@ import org.json.JSONObject
 /** Video image adjustments only, independent of subtitles, resizing and the source file. */
 internal data class PictureSettings(val brightness: Int = 0, val contrast: Int = 0, val saturation: Int = 0,
     val libraryShaderId: String? = null, val redTone: Int = 0, val darkNoise: Int = 0,
-    val balanced: Boolean = false) {
+    val balanced: Boolean = false, val shaderRealtime: Boolean = true) {
     fun normalized() = copy(brightness = brightness.coerceIn(-50, 50),
         contrast = contrast.coerceIn(-50, 50), saturation = saturation.coerceIn(-100, 100),
         redTone = redTone.coerceIn(RED_TONE_RANGE), darkNoise = darkNoise.coerceIn(0, 2))
-    /** Preset look: keep balanced correction, excluding independently selected shaders and noise. */
-    fun colorsOnly() = copy(libraryShaderId = null, darkNoise = 0)
+    /** Preset look: keep balanced correction; shader selection/execution and noise are independent. */
+    fun colorsOnly() = copy(libraryShaderId = null, darkNoise = 0, shaderRealtime = true)
     val hasBuiltInEffects: Boolean get() = brightness != 0 || contrast != 0 || saturation != 0 || redTone != 0
     /** Noise and balanced correction alone do not require the color-correction or library-shader MPV fallback. */
     val requiresExoPictureHandling: Boolean get() = hasBuiltInEffects || libraryShaderId != null
@@ -94,7 +94,8 @@ internal fun updatedPicturePresets(previous: List<PicturePreset>, name: String, 
 
 internal fun encodePictureSettings(value: PictureSettings): String =
     value.normalized().toJson().put("schema", 1)
-        .put("libraryShaderId", value.libraryShaderId).put("darkNoise", value.normalized().darkNoise).toString()
+        .put("libraryShaderId", value.libraryShaderId).put("darkNoise", value.normalized().darkNoise)
+        .put("shaderRealtime", value.shaderRealtime).toString()
 
 internal fun decodePictureSettings(value: String?): PictureSettings {
     if (value == null || value.length !in 1..512) return PictureSettings()
@@ -103,7 +104,8 @@ internal fun decodePictureSettings(value: String?): PictureSettings {
         require(root.strictInt("schema") == 1)
         root.toPictureSettings().copy(
             libraryShaderId = (root.opt("libraryShaderId") as? String)?.takeIf(::validLibraryShaderId),
-            darkNoise = if (root.has("darkNoise")) root.strictInt("darkNoise").coerceIn(0, 2) else 0)
+            darkNoise = if (root.has("darkNoise")) root.strictInt("darkNoise").coerceIn(0, 2) else 0,
+            shaderRealtime = if (root.has("shaderRealtime")) root.get("shaderRealtime") as? Boolean ?: error("shaderRealtime") else true)
     }.getOrDefault(PictureSettings())
 }
 
