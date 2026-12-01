@@ -601,7 +601,7 @@ class MpvPlayer(
         val identity = selectedLiveSubrip(rows, nativeMkv = MPVLib.getPropertyString("file-format") == "mkv")
             ?: return reject("native_text_identity")
         val tracks = MpvTrackSnapshot.manualExoEvidence(rows, emptyList(), selectedAudioStreamIndex(), null,
-            ignoreText = true) ?: return reject("native_av_layout")
+            ignoreText = true, allowUnselectedAlbumArt = true) ?: return reject("native_av_layout")
         val text = MPVLib.getPropertyString("sub-text").orEmpty()
         val cue = if (text.isEmpty()) null else {
             val start = MPVLib.getPropertyDouble("sub-start") ?: return reject("cue_timing")

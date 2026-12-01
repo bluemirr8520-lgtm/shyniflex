@@ -2153,6 +2153,9 @@ class NativePlayerActivity : AppCompatActivity() {
         liveSubripIdentity?.let { identity ->
             val target = liveSubripGroup(tracks, identity) ?: return false
             val av = androidx.media3.common.Tracks(tracks.groups.filter { it.type != C.TRACK_TYPE_TEXT })
+            // MPV counted one movie stream, excluding explicitly unselected cover art.
+            // If the extractor presents multiple video tracks, its choice is ambiguous.
+            if (av.groups.filter { it.type == C.TRACK_TYPE_VIDEO }.sumOf { it.length } != 1) return false
             return target.first.isTrackSelected(target.second) && target.first.isTrackSupported(target.second) &&
                 manualExoTracksSafe(av, false, manualExoSourceHasAudio, ignoreText = true)
         }
@@ -2220,7 +2223,10 @@ class NativePlayerActivity : AppCompatActivity() {
                     .clearOverridesOfType(C.TRACK_TYPE_TEXT).setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
                     .addOverride(override).build()
                 handler.postDelayed({
-                    if (player === exo && liveSubripIdentity === identity && !exoValidated) fallbackFromExo(exo)
+                    if (player !== exo || liveSubripIdentity !== identity) return@postDelayed
+                    val current = liveSubripGroup(exo.currentTracks, identity)
+                    if (current == null || !current.first.isTrackSupported(current.second) ||
+                        !current.first.isTrackSelected(current.second)) fallbackFromExo(exo)
                 }, 8_000)
             }
             return false

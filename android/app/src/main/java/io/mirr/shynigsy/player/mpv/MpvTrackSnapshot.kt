@@ -57,7 +57,7 @@ internal object MpvTrackSnapshot {
 
     /** Ensure Media3 cannot silently hide a native subtitle missing from server metadata. */
     fun manualExoEvidence(value: String?, expected: List<Int>, expectedAudioIndex: Int?,
-        expectedAudioOrdinal: Int?, ignoreText: Boolean = false): MpvManualExoEvidence? {
+        expectedAudioOrdinal: Int?, ignoreText: Boolean = false, allowUnselectedAlbumArt: Boolean = false): MpvManualExoEvidence? {
         if (value == null || value.length > 1_048_576 || expected.size > 1 ||
             expected.any { it < 0 } || expected.distinct().size != expected.size ||
             (ignoreText && expected.isNotEmpty())) return null
@@ -73,7 +73,11 @@ internal object MpvTrackSnapshot {
                 val type = row.opt("type") as? String ?: return null
                 if (type !in setOf("video", "audio", "sub")) return null
                 if (row.integer("id")?.let { it > 0 } != true) return null
-                if (type == "video" && row.opt("external") != true) videos++
+                if (type == "video" && row.opt("external") != true) {
+                    if (allowUnselectedAlbumArt && row.opt("albumart") == true) {
+                        if (row.opt("selected") != false) return null
+                    } else videos++
+                }
                 if (type == "audio" && row.opt("external") != true) audioIndices.add(row.integer("ff-index"))
                 if (type == "sub" && row.opt("external") != true && !ignoreText) {
                     subtitleCodec = exoNativeSubtitleKind(row.opt("codec") as? String) ?: return null
