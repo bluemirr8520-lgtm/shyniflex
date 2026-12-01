@@ -21,6 +21,7 @@ import io.mirr.shynigsy.data.MediaItem
 import io.mirr.shynigsy.data.PlaybackSpec
 import io.mirr.shynigsy.data.SessionStore
 import io.mirr.shynigsy.player.NativePlayerActivity
+import io.mirr.shynigsy.player.PlaybackEnginePreference
 import io.mirr.shynigsy.player.Media3GestureView
 import io.mirr.shynigsy.player.mpv.MpvPlayer
 import io.mirr.shynigsy.player.subtitles.PlexSubtitleOverlayView
@@ -54,11 +55,14 @@ class ExoEmbeddedSubtitlePlaybackTest {
     @Test fun subripPlayingSeekUsesMpvAtTheTarget() = verify("subrip", "Embedded SubRip cue", seekOnly = true, seekWhilePlaying = true)
     @Test fun subripRemoteSeekNearEofRetainsPausedTarget() = verify("subrip", "Embedded SubRip cue", seekOnly = true, seekNearEnd = true)
     @Test fun subripResumeUsesMpvAndRetainsTheCue() = verify("subrip", "Embedded SubRip cue", resumeMs = 600)
+    @Test fun manualSwitchKeepsPlayingSubripWithoutServerVtt() =
+        verify("subrip", "Embedded SubRip cue", resumeMs = 600, switchFromMpv = true)
     @Test fun webmWebvttRetainsMpvAndShowsTheSubtitle() = verify("webvtt", "Embedded WebVTT cue")
     @Test fun mismatchedNativeCodecKeepsMpv() = verify("subrip", "Embedded SubRip cue", reportedFormat = "webvtt")
 
     private fun verify(format: String, cue: String, reportedFormat: String = format, resumeMs: Long = 0,
-        seekOnly: Boolean = false, seekWhilePlaying: Boolean = false, seekNearEnd: Boolean = false) {
+        seekOnly: Boolean = false, seekWhilePlaying: Boolean = false, seekNearEnd: Boolean = false,
+        switchFromMpv: Boolean = false) {
         val context = instrumentation.targetContext
         assumeTrue("Only the isolated synthetic QA package may use these fixtures", context.packageName.endsWith(".spoilerqa"))
         assertFalse("Unlock the device before rendering", (context.getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager).isKeyguardLocked)
@@ -72,7 +76,7 @@ class ExoEmbeddedSubtitlePlaybackTest {
         val store = SessionStore(context)
         Fixture(bytes, reportedFormat).use { fixture ->
             try {
-                settings.edit().putString("playback_engine", "exo").putFloat("playback_speed", 1f)
+                settings.edit().putString("playback_engine", if (switchFromMpv) "mpv" else "exo").putFloat("playback_speed", 1f)
                     .putInt("resize_mode", 0).putFloat("resize_scale", 1f).putBoolean("subtitle_vertical", true)
                     .remove("picture_settings_v1").commit()
                 store.save(fixture.origin, "synthetic-exo-token", "fixture")
@@ -86,6 +90,34 @@ class ExoEmbeddedSubtitlePlaybackTest {
                     .putExtra("server", fixture.origin).putExtra("spec", spec.toJson())
                 ActivityScenario.launch<NativePlayerActivity>(intent).use { scenario ->
                     scenario.onActivity { it.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) }
+                    if (switchFromMpv) {
+                        // The fixture serves the original MKV and its subtitle metadata, but
+                        // returns HTTP 404 for /subtitles/track/{id}.vtt.
+                        await(scenario, "The source MPV must display the selected SubRip cue") { activity ->
+                            val active = field<Player?>(activity, "player") as? MpvPlayer
+                            val selected = active?.playbackState == Player.STATE_READY &&
+                                field<Int?>(activity, "embeddedServerSubtitleId") == EMBEDDED &&
+                                field<PlexSubtitleOverlayView>(activity, "subtitleOverlay").subtitleText == cue
+                            if (selected) active?.pause()
+                            selected
+                        }
+                        val position = java.util.concurrent.atomic.AtomicLong()
+                        scenario.onActivity { activity ->
+                            position.set(field<Player>(activity, "player").currentPosition)
+                            NativePlayerActivity::class.java.getDeclaredMethod("applyPlaybackEnginePreference",
+                                PlaybackEnginePreference::class.java).apply { isAccessible = true }
+                                .invoke(activity, PlaybackEnginePreference.EXO)
+                        }
+                        await(scenario, "Exo must show the paused source caption at the handoff position") { activity ->
+                            val active = field<Player?>(activity, "player") as? ExoPlayer
+                            active != null && active.playbackState == Player.STATE_READY && !active.playWhenReady &&
+                                kotlin.math.abs(active.currentPosition - position.get()) < 500 &&
+                                active.currentTracks.groups.any { it.type == C.TRACK_TYPE_TEXT && it.isSelected } &&
+                                field<PlexSubtitleOverlayView>(activity, "subtitleOverlay").subtitleText == cue
+                        }
+                        fixture.assertHealthy()
+                        return@use
+                    }
                     if (reportedFormat != format || format == "webvtt" || resumeMs > 0) {
                         await(scenario, "A codec mismatch must retain MPV") { activity ->
                             val active = field<Player?>(activity, "player")

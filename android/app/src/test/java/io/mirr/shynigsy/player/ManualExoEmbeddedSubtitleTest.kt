@@ -1,6 +1,8 @@
 package io.mirr.shynigsy.player
 
 import io.mirr.shynigsy.data.SubtitleTrack
+import io.mirr.shynigsy.data.PlaybackSpec
+import io.mirr.shynigsy.data.MediaItem
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -9,6 +11,19 @@ class ManualExoEmbeddedSubtitleTest {
     private val subtitle = SubtitleTrack(12, "dialogue",
         "$server/subtitles/track/12.vtt?ticket=fixture&library_view_id=2", "text/vtt",
         source = "embedded", streamIndex = 4, format = "srt")
+
+    @Test fun progressRefreshCannotChangeTheAuthorizedSubtitleSource() {
+        val item = MediaItem(11, 2, "movie", "movie")
+        val start = PlaybackSpec("movie", "$server/stream/3?ticket=fixture", itemId = 11, libraryId = 2,
+            partId = 3, sourceItem = item, sessionId = "session", progressToken = "grant", subtitles = listOf(subtitle))
+        val refreshed = start.copy(multipartServerRevision = "updated", multipartServerPartId = 3,
+            sourceItem = item.copy(watched = true))
+        assertTrue(sameSubtitleHandoffSource(start, refreshed))
+        assertFalse(sameSubtitleHandoffSource(start, refreshed.copy(sessionId = "other")))
+        assertFalse(sameSubtitleHandoffSource(start, refreshed.copy(partId = 4)))
+        assertFalse(sameSubtitleHandoffSource(start, refreshed.copy(progressToken = "another grant")))
+        assertFalse(sameSubtitleHandoffSource(start, refreshed.copy(subtitles = emptyList())))
+    }
 
     @Test fun acceptsOnlyOneSelectedSupportedServerTextConversion() {
         for (format in listOf("srt", "subrip", "ass", "ssa", "vtt", "webvtt", "smi", "sami", "ttml", "dfxp", "mov_text", "tx3g")) {

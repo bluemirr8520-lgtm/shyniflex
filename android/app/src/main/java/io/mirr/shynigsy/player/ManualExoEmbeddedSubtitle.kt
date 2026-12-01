@@ -1,10 +1,20 @@
 package io.mirr.shynigsy.player
 
 import io.mirr.shynigsy.data.SubtitleTrack
+import io.mirr.shynigsy.data.PlaybackSpec
+import io.mirr.shynigsy.player.subtitles.ManualSubtitleCue
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.Locale
+
+internal data class LiveSubripHandoff(val trackId: Int, val hasAudio: Boolean, val cue: ManualSubtitleCue?)
+
+/** The movie progress observer can refresh these three fields while the source
+ * and its subtitle authorization are unchanged. All other identity must match. */
+internal fun sameSubtitleHandoffSource(start: PlaybackSpec, now: PlaybackSpec): Boolean =
+    start.copy(multipartServerRevision = now.multipartServerRevision, multipartServerPartId = now.multipartServerPartId,
+        sourceItem = start.sourceItem?.let { it.copy(watched = now.sourceItem?.watched ?: it.watched) }) == now
 
 /** Text codecs whose selected MPV stream can be rendered from server VTT. */
 private fun manualEmbeddedTextKind(codec: String?): String? = when (codec?.trim()?.lowercase(Locale.ROOT)) {

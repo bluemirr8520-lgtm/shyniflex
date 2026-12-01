@@ -40,6 +40,8 @@ import io.mirr.shynigsy.data.SubtitleTrack
 import io.mirr.shynigsy.player.BundledShaderCatalog
 import io.mirr.shynigsy.player.PictureSettings
 import io.mirr.shynigsy.player.mpvSelectedEmbeddedTextMatches
+import io.mirr.shynigsy.player.LiveSubripHandoff
+import io.mirr.shynigsy.player.subtitles.ManualSubtitleCue
 import java.io.File
 import java.util.Locale
 
@@ -575,6 +577,26 @@ class MpvPlayer(
 
     internal fun selectedManualEmbeddedMatches(track: SubtitleTrack): Boolean = alive && loaded &&
         mpvSelectedEmbeddedTextMatches(MPVLib.getPropertyString("track-list"), track)
+
+    /** Snapshot only the currently displayed SubRip caption. Media3 can miss its
+     * sample when it seeks straight into a later Matroska cluster. */
+    internal fun liveSubripHandoff(track: SubtitleTrack, audioIndex: Int?, audioOrdinal: Int?): LiveSubripHandoff? {
+        if (!hasFixedTrackHeaders() || exoNativeSubtitleKind(track.format) != "srt") return null
+        val index = track.streamIndex ?: return null
+        val rows = MPVLib.getPropertyString("track-list")
+        if (!mpvSelectedEmbeddedTextMatches(rows, track)) return null
+        val tracks = MpvTrackSnapshot.manualExoEvidence(rows, listOf(index), audioIndex, audioOrdinal)
+            ?.takeIf { it.subtitleCodec == "srt" } ?: return null
+        val text = MPVLib.getPropertyString("sub-text").orEmpty()
+        val cue = if (text.isEmpty()) null else {
+            val start = MPVLib.getPropertyDouble("sub-start") ?: return null
+            val end = MPVLib.getPropertyDouble("sub-end") ?: return null
+            if (!start.isFinite() || !end.isFinite() || end <= start ||
+                MPVLib.getPropertyString("sub-text") != text) return null
+            ManualSubtitleCue((start * 1000).toLong(), (end * 1000).toLong(), text)
+        }
+        return LiveSubripHandoff(track.id, tracks.hasAudio, cue)
+    }
 
     /** A finite, seekable header-indexed original; never infer this from its URL suffix. */
     internal fun hasFixedTrackHeaders(): Boolean {
