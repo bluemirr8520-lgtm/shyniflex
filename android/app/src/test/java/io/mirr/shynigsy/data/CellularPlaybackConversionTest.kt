@@ -21,6 +21,7 @@ class CellularPlaybackConversionTest {
                         "/playback/transcode-ticket/90" -> MockResponse().setBody("""{"ticket":"fixture-video","mode":"video"}""")
                         "/stream-ticket/90" -> MockResponse().setBody("""{"ticket":"fixture-subtitles","library_view_id":8,"view_item_id":501}""")
                         "/subtitles/90" -> MockResponse().setBody("[]")
+                        "/transcode/90/hls" -> MockResponse().setResponseCode(404) // Old-server progressive compatibility.
                         else -> MockResponse().setResponseCode(404)
                     }
                 }
@@ -50,10 +51,17 @@ class CellularPlaybackConversionTest {
             assertEquals("POST", ticket.method)
             assertEquals("video", ticket.requestUrl!!.queryParameter("mode"))
             assertEquals("fixture-context", ticket.requestUrl!!.queryParameter("playback_context_token"))
+            val hls = requests.single { it.requestUrl!!.encodedPath == "/transcode/90/hls" }
+            assertEquals("POST", hls.method)
+            assertEquals("480", hls.requestUrl!!.queryParameter("max_height"))
+            assertEquals("42000", hls.requestUrl!!.queryParameter("start_ms"))
+            assertEquals(converted.sessionId, hls.requestUrl!!.queryParameter("client_session_id"))
 
             val manual = client.convertPlayback(converted.copy(qualitySelectionExplicit = true), 720, 50_000)
             assertTrue(manual.qualitySelectionExplicit)
             assertEquals("720", manual.url.toHttpUrl().queryParameter("max_height"))
+            assertEquals("720", requests.last { it.requestUrl!!.encodedPath == "/transcode/90/hls" }
+                .requestUrl!!.queryParameter("max_height"))
         }
     }
 

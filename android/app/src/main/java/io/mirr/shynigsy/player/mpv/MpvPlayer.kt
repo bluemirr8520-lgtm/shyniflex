@@ -51,14 +51,17 @@ class MpvPlayer(
     preferSoftwareDecode: Boolean = false,
     serverConversion: Boolean = false,
     sourceDurationMs: Long = 0,
+    hlsStreamStartPositionMs: Long? = null,
 ) :
     SimpleBasePlayer(Looper.getMainLooper()), MPVLib.EventObserver,
     SurfaceHolder.Callback, TextureView.SurfaceTextureListener {
 
     private val app = context.applicationContext
     private val playbackProfile = MpvPlaybackProfile.forDevice(app, preferSoftwareDecode)
-    val isServerConverted: Boolean = serverConversion
-    private val conversionTimeline = if (serverConversion) ServerConversionTimeline(sourceDurationMs) else null
+    val isServerConverted: Boolean = serverConversion || hlsStreamStartPositionMs != null
+    private val conversionTimeline = if (serverConversion && hlsStreamStartPositionMs == null) ServerConversionTimeline(sourceDurationMs) else null
+    private val hlsTimeline = hlsStreamStartPositionMs?.let { ServerHlsTimeline(sourceDurationMs, it) }
+    var onHlsSeekRequested: ((Long) -> Unit)? = null
     private val originalDuration = MpvSourceDuration(sourceDurationMs)
     private val main = Handler(Looper.getMainLooper())
     private val audio = app.getSystemService(Context.AUDIO_SERVICE) as AudioManager
@@ -320,7 +323,7 @@ class MpvPlayer(
         rewriteConversionSource()
         positionMs = pendingStartMs; positionUpdatedAt = SystemClock.elapsedRealtime()
         originalDuration.reset()
-        bufferedMs = positionMs; durationMs = conversionTimeline?.duration(null) ?: originalDuration.durationMs ?: C.TIME_UNSET
+        bufferedMs = positionMs; durationMs = hlsTimeline?.duration() ?: conversionTimeline?.duration(null) ?: originalDuration.durationMs ?: C.TIME_UNSET
         seekable = isServerConverted && durationMs > 0
         loaded = false; loading = false; status = Player.STATE_IDLE; failure = null
         applyPictureSettings()
@@ -343,7 +346,7 @@ class MpvPlayer(
         nativePaused = !requestedPlay || focusSuppressed
         positionMs = pendingStartMs; positionUpdatedAt = SystemClock.elapsedRealtime()
         if (isServerConverted) {
-            durationMs = conversionTimeline?.duration(null) ?: C.TIME_UNSET
+            durationMs = hlsTimeline?.duration() ?: conversionTimeline?.duration(null) ?: C.TIME_UNSET
             seekable = durationMs > 0
             tracks = Tracks.EMPTY; video = VideoSize.UNKNOWN
         }
@@ -356,6 +359,9 @@ class MpvPlayer(
         val scopedHeaders = if (sourceOrigin == origin) requestHeaders else emptyMap()
         MPVLib.setOptionString("http-header-fields", scopedHeaders.entries.joinToString(",") { (key, value) -> "$key: $value".replace("\\", "\\\\").replace(",", "\\,") })
         MPVLib.setOptionString("start", MpvPlaybackProfile.initialStartOption(pendingStartMs, isServerConverted))
+        // EVENT playlists are complete from their own origin. FFmpeg's default
+        // live edge (-3 segments) would silently skip already-produced segments.
+        MPVLib.setOptionString("demuxer-lavf-o", if (hlsTimeline != null) "live_start_index=0" else "")
         // A fresh load retries the configured decoder after an earlier fallback.
         // Avoid reinitializing the old decoder when its setting is already right.
         if (MPVLib.getPropertyString("hwdec") != playbackProfile.hardwareDecoder)
@@ -382,17 +388,24 @@ class MpvPlayer(
 
     override fun handleSeek(mediaItemIndex: Int, positionMs: Long, seekCommand: Int): ListenableFuture<*> {
         val requested = positionMs.takeUnless { it == C.TIME_UNSET }?.coerceAtLeast(0) ?: 0
-        val target = conversionTimeline?.clamp(requested) ?: requested
+        val target = hlsTimeline?.clamp(requested) ?: conversionTimeline?.clamp(requested) ?: requested
         this.positionMs = target; pendingStartMs = target; positionUpdatedAt = SystemClock.elapsedRealtime()
         resetRebufferWait()
         clearCues()
+        if (isServerConverted && durationMs > 0 && target >= durationMs) {
+            loadGeneration++; stopRequested = true; loaded = false; loading = false
+            status = Player.STATE_ENDED; bufferedMs = target; firstFrame = false
+            MPVLib.setPropertyBoolean("pause", true); abandonFocus()
+            return done()
+        }
+        if (hlsTimeline != null) {
+            // A playlist is not a progressive endpoint. Never append start_ms or
+            // seek outside generated segments: Activity serializes a fresh HLS session.
+            suspendHlsForReplacement(target)
+            onHlsSeekRequested?.invoke(target)
+            return done()
+        }
         if (isServerConverted) {
-            if (durationMs > 0 && target >= durationMs) {
-                loadGeneration++; stopRequested = true; loaded = false; loading = false
-                status = Player.STATE_ENDED; bufferedMs = target; firstFrame = false
-                MPVLib.setPropertyBoolean("pause", true); abandonFocus()
-                return done()
-            }
             // The progressive response has no Range support. A source seek is a
             // replacement request, including when the preceding request is opening.
             if (status != Player.STATE_IDLE) return handlePrepare()
@@ -406,6 +419,18 @@ class MpvPlayer(
             MPVLib.command(arrayOf("seek", seconds(target), "absolute+exact"))
         }
         return done()
+    }
+
+    /** Stop decoding the retired playlist without turning a pending user's play intent into pause. */
+    fun suspendHlsForReplacement(sourcePositionMs: Long) {
+        val timeline = hlsTimeline ?: return
+        positionMs = timeline.clamp(sourcePositionMs); pendingStartMs = positionMs
+        positionUpdatedAt = SystemClock.elapsedRealtime()
+        loadGeneration++; stopRequested = true; loaded = false; loading = true
+        status = Player.STATE_BUFFERING; bufferedMs = positionMs; firstFrame = false
+        main.removeCallbacks(eofCheck); eofState.reset(); readiness.reset()
+        MPVLib.command(arrayOf("stop"))
+        invalidateState()
     }
 
     override fun handleSetPlaybackParameters(playbackParameters: PlaybackParameters): ListenableFuture<*> {
@@ -652,13 +677,15 @@ class MpvPlayer(
         when (property) {
             "time-pos" -> {
                 val nativePosition = (value * 1000).toLong().coerceAtLeast(0)
-                positionMs = conversionTimeline?.sourcePosition(nativePosition) ?: nativePosition
+                positionMs = hlsTimeline?.sourcePosition(nativePosition) ?: conversionTimeline?.sourcePosition(nativePosition) ?: nativePosition
                 positionUpdatedAt = SystemClock.elapsedRealtime(); onNativePosition?.invoke(positionMs)
             }
             "duration" -> durationMs = sourceDuration(value)
             "demuxer-cache-duration" -> {
                 val cacheDuration = (value * 1000).toLong().coerceAtLeast(0)
-                bufferedMs = conversionTimeline?.let { timeline ->
+                bufferedMs = hlsTimeline?.let { timeline ->
+                    timeline.bufferedPosition((positionMs - timeline.streamStartPositionMs).coerceAtLeast(0), cacheDuration)
+                } ?: conversionTimeline?.let { timeline ->
                     timeline.bufferedPosition((positionMs - timeline.streamStartPositionMs).coerceAtLeast(0), cacheDuration)
                 } ?: (positionMs + cacheDuration)
             }
@@ -896,7 +923,7 @@ class MpvPlayer(
     private fun synchronizeNativePosition() {
         MPVLib.getPropertyDouble("time-pos")?.takeIf { it.isFinite() && it >= 0 }?.let { nativeTime ->
             val nativePosition = (nativeTime * 1000).toLong()
-            positionMs = conversionTimeline?.sourcePosition(nativePosition) ?: nativePosition
+            positionMs = hlsTimeline?.sourcePosition(nativePosition) ?: conversionTimeline?.sourcePosition(nativePosition) ?: nativePosition
         }
         positionUpdatedAt = SystemClock.elapsedRealtime()
     }
@@ -929,7 +956,8 @@ class MpvPlayer(
     private fun abandonFocus() { if (focused || focusSuppressed) audio.abandonAudioFocusRequest(focusRequest); focused = false; ducked = false }
     private fun applyGain() { if (alive) MPVLib.setPropertyDouble("volume", (gain * if (ducked) 20 else 100).toDouble()) }
     private fun sourceDuration(nativeDurationSeconds: Double?): Long =
-        if (isServerConverted) conversionTimeline?.duration(MpvSourceDuration.nativeMilliseconds(nativeDurationSeconds)) ?: C.TIME_UNSET
+        if (hlsTimeline != null) hlsTimeline.duration() ?: C.TIME_UNSET
+        else if (isServerConverted) conversionTimeline?.duration(MpvSourceDuration.nativeMilliseconds(nativeDurationSeconds)) ?: C.TIME_UNSET
         else originalDuration.observe(nativeDurationSeconds) ?: C.TIME_UNSET
 
     /** Main-thread reconciliation for hosts; never infers EOF from the progress clock. */
@@ -946,6 +974,16 @@ class MpvPlayer(
         val seeking = MPVLib.getPropertyBoolean("seeking") == true
         eofState.nativeSeekingChanged(seeking)
         if (!eofState.confirm(loaded, stopRequested, eof, seeking)) return false
+        if (hlsTimeline != null) {
+            synchronizeNativePosition()
+            if (!hlsTimeline.acceptsEof(positionMs)) {
+                status = Player.STATE_IDLE; loading = false; stopRequested = true
+                failure = PlaybackException("변환 영상 연결이 끝났습니다. 같은 위치에서 다시 연결해 주세요.", null,
+                    PlaybackException.ERROR_CODE_IO_UNSPECIFIED)
+                main.removeCallbacks(eofCheck); abandonFocus()
+                return true
+            }
+        }
         status = Player.STATE_ENDED; loading = false
         if (durationMs > 0) positionMs = durationMs
         positionUpdatedAt = SystemClock.elapsedRealtime()

@@ -36,6 +36,11 @@ internal class PlaybackMetadataDispatcher : QueueDispatcher() {
             if (!it.await(10, java.util.concurrent.TimeUnit.SECONDS)) return MockResponse().setResponseCode(500)
                 .setBody("""{"detail":"Fixture metadata requests were serialized"}""")
         }
+        // Existing progressive fixtures represent older servers. HLS-aware tests
+        // explicitly enqueue this route and still verify every real request.
+        if (pending == null && request.method == "POST" && path?.matches(Regex("/transcode/[0-9]+/hls")) == true) {
+            return MockResponse().setResponseCode(404).setBody("""{"detail":"HLS unavailable on fixture server"}""")
+        }
         return pending?.response ?: super.dispatch(request)
     }
 }

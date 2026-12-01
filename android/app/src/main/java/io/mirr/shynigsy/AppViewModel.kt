@@ -2155,128 +2155,138 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         } else null
         currentCoroutineContext().ensureActive()
         if (!current() || active.token != account) return
-        var resolved = active.playback(item, partId, deferSubtitles = true)
-        currentCoroutineContext().ensureActive()
-        if (!current() || active.token != account) return
-        if (partId != null && resolved.partId != partId) {
-            throw ApiException("선택한 해상도의 파일이 변경되었습니다. 목록을 다시 불러오세요.", 403)
-        }
-        suspend fun moviePartsOrNull(): VerifiedMovieParts? = try {
-            withTimeoutOrNull(5_000L) { active.movieParts(resolved) }
-        } catch (cancel: CancellationException) {
-            throw cancel
-        } catch (error: ApiException) {
-            if (error.status == 401 || error.status == 403) throw error
-            null
-        } catch (_: java.io.IOException) {
-            null
-        }
-        if (canInspectForRestart && (saved != null || resolved.multipartServerPartId != null)) {
-            val verified = moviePartsOrNull()
+        val preparedSessions = mutableListOf<PlaybackSpec>()
+        var publishedSessionId: String? = null
+        suspend fun prepare(part: Int?): PlaybackSpec = active.playback(item, part, deferSubtitles = true).also { preparedSessions += it }
+        try {
+            var resolved = prepare(partId)
             currentCoroutineContext().ensureActive()
             if (!current() || active.token != account) return
-            if (verified == null && saved != null) {
-                throw ApiException("분할 영상의 처음 파일을 확인하지 못했습니다. 다시 시도해 주세요.")
+            if (partId != null && resolved.partId != partId) {
+                throw ApiException("선택한 해상도의 파일이 변경되었습니다. 목록을 다시 불러오세요.", 403)
             }
-            val first = verified?.takeIf { it.partIds.size > 1 }?.partIds?.firstOrNull()
-            if (first != null && first != resolved.partId) {
-                val restarted = active.playback(item, first, deferSubtitles = true)
+            suspend fun moviePartsOrNull(): VerifiedMovieParts? = try {
+                withTimeoutOrNull(5_000L) { active.movieParts(resolved) }
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (error: ApiException) {
+                if (error.status == 401 || error.status == 403) throw error
+                null
+            } catch (_: java.io.IOException) {
+                null
+            }
+            if (canInspectForRestart && (saved != null || resolved.multipartServerPartId != null)) {
+                val verified = moviePartsOrNull()
                 currentCoroutineContext().ensureActive()
                 if (!current() || active.token != account) return
-                if (restarted.partId != first || restarted.itemId != resolved.itemId ||
-                    restarted.libraryId != resolved.libraryId || restarted.viewItemId != resolved.viewItemId) {
-                    throw ApiException("처음 재생할 파일이 변경되었습니다. 다시 시도해 주세요.")
+                if (verified == null && saved != null) {
+                    throw ApiException("분할 영상의 처음 파일을 확인하지 못했습니다. 다시 시도해 주세요.")
                 }
-                resolved = restarted
-            }
-        }
-        // A saved local position may be used only after the authenticated server
-        // confirms that the same movie still contains that exact physical part.
-        // A changed server revision means another client has changed progress;
-        // in that case the server's part and position take precedence.
-        val allowAutomaticPart = item.type == "movie" && !startOver && !explicitFile &&
-            item.navigationPartId == null && resolved.sourceItem?.watched != true
-        val record = saved?.takeIf { canResumeLocal && allowAutomaticPart }
-        if (record != null && resolved.multipartServerRevision == null) {
-            throw ApiException("서버의 이어보기 상태를 확인하지 못했습니다. 다시 시도하거나 처음부터 재생해 주세요.")
-        }
-        val useRecord = record?.takeIf { it.serverRevision == resolved.multipartServerRevision }
-        if (record != null && useRecord == null && view != null) {
-            // The authenticated server state changed on another client. Do not
-            // let the stale local snapshot later resurrect its old position.
-            withContext(Dispatchers.IO) {
-                multipartResumeStore.clearIfOwned(active.server, account, item.libraryId, view, item.id,
-                    item.isSpoiler, record.ownerSessionId)
-            }
-            currentCoroutineContext().ensureActive()
-            if (!current() || active.token != account) return
-        }
-        val serverPart = resolved.multipartServerPartId?.takeIf {
-            allowAutomaticPart && resolved.multipartServerRevision != null && it != resolved.partId
-        }
-        val requestedResumePart = useRecord?.partId ?: serverPart
-        if (requestedResumePart != null) {
-            val verified = moviePartsOrNull()
-            currentCoroutineContext().ensureActive()
-            if (!current() || active.token != account) return
-            if (verified == null && useRecord != null) {
-                throw ApiException("분할 영상의 이어보기 정보를 확인하지 못했습니다. 다시 시도하거나 처음부터 재생해 주세요.")
-            }
-            if (verified != null && useRecord != null &&
-                (verified.partIds.isEmpty() || requestedResumePart !in verified.partIds) && view != null) {
-                // The verified catalogue no longer contains the saved part.
-                withContext(Dispatchers.IO) {
-                    multipartResumeStore.clearIfOwned(active.server, account, item.libraryId, view, item.id,
-                        item.isSpoiler, useRecord.ownerSessionId)
-                }
-                currentCoroutineContext().ensureActive()
-                if (!current() || active.token != account) return
-            }
-            if (verified != null && verified.partIds.isNotEmpty() && requestedResumePart in verified.partIds) {
-                if (requestedResumePart != resolved.partId) {
-                    val oldRevision = resolved.multipartServerRevision
-                    val resumed = active.playback(item, requestedResumePart, deferSubtitles = true)
+                val first = verified?.takeIf { it.partIds.size > 1 }?.partIds?.firstOrNull()
+                if (first != null && first != resolved.partId) {
+                    val restarted = prepare(first)
                     currentCoroutineContext().ensureActive()
                     if (!current() || active.token != account) return
-                    if (resumed.partId != requestedResumePart || resumed.libraryId != resolved.libraryId ||
-                        resumed.viewItemId != resolved.viewItemId || resumed.itemId != resolved.itemId ||
-                        resumed.multipartServerRevision == null || resumed.multipartServerRevision != oldRevision) {
-                        throw ApiException("서버의 재생 파일 또는 이어보기 기록이 변경되었습니다. 다시 시도해 주세요.")
+                    if (restarted.partId != first || restarted.itemId != resolved.itemId ||
+                        restarted.libraryId != resolved.libraryId || restarted.viewItemId != resolved.viewItemId) {
+                        throw ApiException("처음 재생할 파일이 변경되었습니다. 다시 시도해 주세요.")
                     }
-                    resolved = resumed
-                }
-                if (useRecord != null) {
-                    val position = verifiedMultipartResumePosition(useRecord, verified, resolved.partId,
-                        resolved.durationMs, resolved.multipartServerRevision)
-                        ?: throw ApiException("저장된 이어보기 위치를 확인하지 못했습니다. 처음부터 재생해 주세요.")
-                    resolved = resolved.copy(resumeMs = position,
-                        sourceItem = resolved.sourceItem?.copy(resumeMs = position))
+                    resolved = restarted
                 }
             }
-        }
-        // Restarting or explicitly selecting a file intentionally discards the old
-        // local position only after the requested file was successfully authorized.
-        if ((startOver || explicitFile || resolved.sourceItem?.watched == true) && view != null && saved != null) {
-            withContext(Dispatchers.IO) {
-                multipartResumeStore.clearIfOwned(active.server, account, item.libraryId, view, item.id,
-                    item.isSpoiler, saved.ownerSessionId)
+            // A saved local position may be used only after the authenticated server
+            // confirms that the same movie still contains that exact physical part.
+            // A changed server revision means another client has changed progress;
+            // in that case the server's part and position take precedence.
+            val allowAutomaticPart = item.type == "movie" && !startOver && !explicitFile &&
+                item.navigationPartId == null && resolved.sourceItem?.watched != true
+            val record = saved?.takeIf { canResumeLocal && allowAutomaticPart }
+            if (record != null && resolved.multipartServerRevision == null) {
+                throw ApiException("서버의 이어보기 상태를 확인하지 못했습니다. 다시 시도하거나 처음부터 재생해 주세요.")
+            }
+            val useRecord = record?.takeIf { it.serverRevision == resolved.multipartServerRevision }
+            if (record != null && useRecord == null && view != null) {
+                // The authenticated server state changed on another client. Do not
+                // let the stale local snapshot later resurrect its old position.
+                withContext(Dispatchers.IO) {
+                    multipartResumeStore.clearIfOwned(active.server, account, item.libraryId, view, item.id,
+                        item.isSpoiler, record.ownerSessionId)
+                }
+                currentCoroutineContext().ensureActive()
+                if (!current() || active.token != account) return
+            }
+            val serverPart = resolved.multipartServerPartId?.takeIf {
+                allowAutomaticPart && resolved.multipartServerRevision != null && it != resolved.partId
+            }
+            val requestedResumePart = useRecord?.partId ?: serverPart
+            if (requestedResumePart != null) {
+                val verified = moviePartsOrNull()
+                currentCoroutineContext().ensureActive()
+                if (!current() || active.token != account) return
+                if (verified == null && useRecord != null) {
+                    throw ApiException("분할 영상의 이어보기 정보를 확인하지 못했습니다. 다시 시도하거나 처음부터 재생해 주세요.")
+                }
+                if (verified != null && useRecord != null &&
+                    (verified.partIds.isEmpty() || requestedResumePart !in verified.partIds) && view != null) {
+                    // The verified catalogue no longer contains the saved part.
+                    withContext(Dispatchers.IO) {
+                        multipartResumeStore.clearIfOwned(active.server, account, item.libraryId, view, item.id,
+                            item.isSpoiler, useRecord.ownerSessionId)
+                    }
+                    currentCoroutineContext().ensureActive()
+                    if (!current() || active.token != account) return
+                }
+                if (verified != null && verified.partIds.isNotEmpty() && requestedResumePart in verified.partIds) {
+                    if (requestedResumePart != resolved.partId) {
+                        val oldRevision = resolved.multipartServerRevision
+                        val resumed = prepare(requestedResumePart)
+                        currentCoroutineContext().ensureActive()
+                        if (!current() || active.token != account) return
+                        if (resumed.partId != requestedResumePart || resumed.libraryId != resolved.libraryId ||
+                            resumed.viewItemId != resolved.viewItemId || resumed.itemId != resolved.itemId ||
+                            resumed.multipartServerRevision == null || resumed.multipartServerRevision != oldRevision) {
+                            throw ApiException("서버의 재생 파일 또는 이어보기 기록이 변경되었습니다. 다시 시도해 주세요.")
+                        }
+                        resolved = resumed
+                    }
+                    if (useRecord != null) {
+                        val position = verifiedMultipartResumePosition(useRecord, verified, resolved.partId,
+                            resolved.durationMs, resolved.multipartServerRevision)
+                            ?: throw ApiException("저장된 이어보기 위치를 확인하지 못했습니다. 처음부터 재생해 주세요.")
+                        resolved = resolved.copy(resumeMs = position,
+                            sourceItem = resolved.sourceItem?.copy(resumeMs = position))
+                    }
+                }
+            }
+            // Restarting or explicitly selecting a file intentionally discards the old
+            // local position only after the requested file was successfully authorized.
+            if ((startOver || explicitFile || resolved.sourceItem?.watched == true) && view != null && saved != null) {
+                withContext(Dispatchers.IO) {
+                    multipartResumeStore.clearIfOwned(active.server, account, item.libraryId, view, item.id,
+                        item.isSpoiler, saved.ownerSessionId)
+                }
+                currentCoroutineContext().ensureActive()
+                if (!current() || active.token != account) return
+                removeLocalHomeCard(item)
+            }
+            val prepared = resolved.copy(sourceItem = resolved.sourceItem ?: item, navigationQuery = navigationQuery,
+                resumeMs = if (startOver) 0 else resolved.resumeMs,
+                multipartAutoResume = item.type == "movie" && !startOver && !explicitFile && item.navigationPartId == null)
+            val playback = applyPlaybackNetworkQuality(prepared, currentPlaybackNetwork(getApplication())) { source, height, position ->
+                active.convertPlayback(source, height, position).also { preparedSessions += it }
             }
             currentCoroutineContext().ensureActive()
             if (!current() || active.token != account) return
-            removeLocalHomeCard(item)
+            playbackOwner = HomeContinueOwner(active, active.token)
+            lastPlaybackItem = playback.sourceItem
+            playbackGrantRevision = SpoilerAccessRegistry.changes.value
+            mutableState.update { it.copy(playback = playback) }
+            publishedSessionId = playback.hlsSessionId
+        } finally {
+            preparedSessions.distinctBy { it.hlsSessionId }.filter {
+                it.isHlsConversion && it.hlsSessionId != publishedSessionId
+            }.forEach(active::discardHlsPlayback)
         }
-        val prepared = resolved.copy(sourceItem = resolved.sourceItem ?: item, navigationQuery = navigationQuery,
-            resumeMs = if (startOver) 0 else resolved.resumeMs,
-            multipartAutoResume = item.type == "movie" && !startOver && !explicitFile && item.navigationPartId == null)
-        val playback = applyPlaybackNetworkQuality(prepared, currentPlaybackNetwork(getApplication())) { source, height, position ->
-            active.convertPlayback(source, height, position)
-        }
-        currentCoroutineContext().ensureActive()
-        if (!current() || active.token != account) return
-        playbackOwner = HomeContinueOwner(active, active.token)
-        lastPlaybackItem = playback.sourceItem
-        playbackGrantRevision = SpoilerAccessRegistry.changes.value
-        mutableState.update { it.copy(playback = playback) }
     }
 
     fun consumePlayback() { mutableState.update { it.copy(playback = null) } }

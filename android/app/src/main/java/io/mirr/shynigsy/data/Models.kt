@@ -233,15 +233,23 @@ data class PlaybackSpec(
     val multipartAutoResume: Boolean = false,
     /** A manual quality choice, including original/null, survives player navigation. */
     val qualitySelectionExplicit: Boolean = false,
+    val hlsSessionId: String? = null,
+    val hlsMode: String? = null,
+    val hlsSegmentFormat: String? = null,
+    val hlsIdleTtlSeconds: Int = 90,
 ) {
     /** Show the work name in playback controls while keeping the episode's own metadata intact. */
     val controllerTitle: String
         get() = sourceItem?.takeIf { it.type == "episode" }?.showTitle?.trim()
             ?.takeIf { it.isNotEmpty() } ?: title
 
-    /** Automatic audio/remux conversion uses the same offset/reopen transport as video conversion. */
+    val isHlsConversion: Boolean
+        get() = validShyniHlsSessionId(hlsSessionId) && hlsMode in SHYNI_HLS_VIDEO_MODES
+
+    /** Both conversion transports retain the source file's position and identity. */
     val isServerConversion: Boolean
         get() {
+            if (isHlsConversion) return true
             if (conversionHeight != null) return true
             val uri = runCatching { URI(url) }.getOrNull() ?: return false
             if ((!uri.scheme.equals("https", ignoreCase = true) && !uri.scheme.equals("http", ignoreCase = true)) ||
@@ -272,6 +280,8 @@ data class PlaybackSpec(
         put("multipartServerPartId", multipartServerPartId)
         put("multipartAutoResume", multipartAutoResume)
         put("qualitySelectionExplicit", qualitySelectionExplicit)
+        put("hlsSessionId", hlsSessionId); put("hlsMode", hlsMode); put("hlsSegmentFormat", hlsSegmentFormat)
+        put("hlsIdleTtlSeconds", hlsIdleTtlSeconds)
     }.toString()
 
     companion object {
@@ -316,6 +326,10 @@ data class PlaybackSpec(
                 multipartServerPartId = json.intOrNull("multipartServerPartId"),
                 multipartAutoResume = json.optBoolean("multipartAutoResume"),
                 qualitySelectionExplicit = json.opt("qualitySelectionExplicit") == true,
+                hlsSessionId = json.stringOrNull("hlsSessionId")?.takeIf(::validShyniHlsSessionId),
+                hlsMode = json.stringOrNull("hlsMode")?.takeIf { it in SHYNI_HLS_VIDEO_MODES },
+                hlsSegmentFormat = json.stringOrNull("hlsSegmentFormat")?.takeIf { it in setOf("mpegts", "fmp4") },
+                hlsIdleTtlSeconds = json.optInt("hlsIdleTtlSeconds", 90).takeIf { it in 1..86_400 } ?: 90,
             )
         }
     }

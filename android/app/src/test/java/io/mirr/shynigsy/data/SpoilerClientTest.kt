@@ -249,13 +249,21 @@ class SpoilerClientTest {
             // The player client shares this installation/account's memory-only PIN.
             val player = ShyniClient(server.url("/").toString(), "account", deviceId = "device")
             val refreshed = player.reauthenticateSpoilerPlayback(current, 45_000, 5)
-            val requests = List(if (mode == null) 4 else 5) { server.takeRequest(2, TimeUnit.SECONDS)!! }
+            val usesHls = mode in setOf("audio", "remux", "video")
+            val requests = List(if (mode == null) 4 else if (usesHls) 6 else 5) { server.takeRequest(2, TimeUnit.SECONDS)!! }
             assertEquals("/spoiler/client/unlock", requests.first().path)
             assertEquals(pin, org.json.JSONObject(requests.first().body.readUtf8()).getString("pin"))
             assertNull(requests.first().getHeader("X-Shyni-Spoiler"))
-            requests.drop(1).forEach {
+            requests.drop(1).filterNot { it.requestUrl!!.encodedPath == "/transcode/90/hls" }.forEach {
                 assertEquals("spc_rotated-grant", it.getHeader("X-Shyni-Spoiler"))
                 assertFalse(it.path!!.contains("old-context"))
+            }
+            assertEquals(if (usesHls) 1 else 0, requests.count { it.requestUrl!!.encodedPath == "/transcode/90/hls" })
+            if (usesHls) {
+                val hls = requests.single { it.requestUrl!!.encodedPath == "/transcode/90/hls" }
+                assertEquals("POST", hls.method)
+                assertEquals("fresh-conversion-ticket", hls.requestUrl!!.queryParameter("ticket"))
+                assertEquals(refreshed.sessionId, hls.requestUrl!!.queryParameter("client_session_id"))
             }
             val decision = org.json.JSONObject(requests[1].body.readUtf8())
             assertEquals(90, decision.getInt("part_id"))
@@ -309,8 +317,8 @@ class SpoilerClientTest {
         respondMetadata("/subtitles/90", "[]")
         val before = server.requestCount
         val refreshed = client.reauthenticateSpoilerPlayback(current, 45_000, 5)
-        val requests = List(5) { server.takeRequest(2, TimeUnit.SECONDS)!! }
-        assertEquals(before + 5, server.requestCount)
+        val requests = List(6) { server.takeRequest(2, TimeUnit.SECONDS)!! }
+        assertEquals(before + 6, server.requestCount)
         val selection = org.json.JSONObject(requests[1].body.readUtf8())
         assertEquals(90, selection.getInt("part_id"))
         assertEquals(720, selection.getInt("max_video_height"))
@@ -318,7 +326,11 @@ class SpoilerClientTest {
         assertEquals(1, requests.count { it.requestUrl!!.encodedPath == "/playback/decision" })
         assertEquals(1, requests.count { it.requestUrl!!.encodedPath == "/stream-ticket/90" })
         assertEquals(1, requests.count { it.requestUrl!!.encodedPath == "/subtitles/90" })
-        requests.drop(2).forEach { assertTrue(it.path!!.contains("playback_context_token=fresh-aac-context")) }
+        requests.drop(2).filterNot { it.requestUrl!!.encodedPath == "/transcode/90/hls" }
+            .forEach { assertTrue(it.path!!.contains("playback_context_token=fresh-aac-context")) }
+        val hls = requests.single { it.requestUrl!!.encodedPath == "/transcode/90/hls" }
+        assertEquals("aac-video-ticket", hls.requestUrl!!.queryParameter("ticket"))
+        assertEquals(refreshed.sessionId, hls.requestUrl!!.queryParameter("client_session_id"))
         assertEquals("fresh-aac-context", refreshed.progressToken)
         assertEquals(selection.getString("client_session_id"), refreshed.sessionId)
         assertEquals(refreshed.sessionId, refreshed.url.toHttpUrl().queryParameter("client_session_id"))
@@ -359,8 +371,9 @@ class SpoilerClientTest {
             respondMetadata("/subtitles/90", """[{"id":4,"source":"external","format":"srt","playable":true}]""")
             val before = server.requestCount
             val refreshed = client.reauthenticateSpoilerPlayback(current, 45_000, 5)
-            val requests = List(if (mode == null) 4 else 5) { server.takeRequest(2, TimeUnit.SECONDS)!! }
+            val requests = List(if (mode == null) 4 else 6) { server.takeRequest(2, TimeUnit.SECONDS)!! }
             assertEquals(before + requests.size, server.requestCount)
+            assertEquals(if (mode == null) 0 else 1, requests.count { it.requestUrl!!.encodedPath == "/transcode/90/hls" })
             assertEquals(1, requests.count { it.requestUrl!!.encodedPath == "/stream-ticket/90" })
             assertEquals(1, requests.count { it.requestUrl!!.encodedPath == "/subtitles/90" })
             assertFalse(requests.any { it.requestUrl!!.encodedPath == "/playback/progress" })

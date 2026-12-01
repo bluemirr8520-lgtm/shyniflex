@@ -32,6 +32,14 @@ class AacConversionContextTest {
     private fun respond(body: String, status: Int = 200) = server.enqueue(MockResponse().setResponseCode(status)
         .setHeader("Content-Type", "application/json").setBody(body))
     private fun request() = server.takeRequest(5, TimeUnit.SECONDS) ?: error("Synthetic request did not arrive")
+    private fun hlsFallbackRequest(sessionId: String?) {
+        assertNotNull(sessionId)
+        val sent = request()
+        assertEquals("POST", sent.method)
+        assertEquals("/transcode/90/hls", sent.requestUrl!!.encodedPath)
+        assertEquals(sessionId, sent.requestUrl!!.queryParameter("client_session_id"))
+        assertEquals("video-ticket", sent.requestUrl!!.queryParameter("ticket"))
+    }
     private fun current(privateItem: Boolean = false, codec: String? = "eac3") = PlaybackSpec(
         "합성 작품", server.url("/stream/90?ticket=old-ticket").toString(), itemId = 23, libraryId = 8,
         partId = 90, viewItemId = 501, progressToken = "old-context", sessionId = "old-session",
@@ -75,6 +83,7 @@ class AacConversionContextTest {
             assertEquals("aac-context", sent.requestUrl!!.queryParameter("playback_context_token"))
             assertFalse(sent.path!!.contains("old-context"))
         }
+        hlsFallbackRequest(converted.sessionId)
         assertEquals("aac-context", converted.progressToken); assertTrue(converted.aacConversionContext)
         assertEquals("eac3", converted.selectedAudioCodec)
         assertEquals(2, converted.selectedAudioStreamIndex); assertEquals("ko", converted.selectedAudioLanguage)
@@ -96,7 +105,8 @@ class AacConversionContextTest {
         val refreshed = client.renewPlayback(PlaybackSpec.fromJson(converted.toJson()), 65_000)
         assertEquals("/playback/transcode-ticket/90", request().requestUrl!!.encodedPath)
         repeat(2) { request() }
-        assertEquals(3, server.requestCount); assertEquals("aac-context", refreshed.progressToken)
+        hlsFallbackRequest(refreshed.sessionId)
+        assertEquals(4, server.requestCount); assertEquals("aac-context", refreshed.progressToken)
         assertNotEquals(converted.sessionId, refreshed.sessionId)
         assertEquals(refreshed.sessionId, refreshed.url.toHttpUrl().queryParameter("client_session_id"))
         assertTrue(refreshed.aacConversionContext); assertEquals(65_000L, refreshed.streamStartPositionMs)
@@ -119,6 +129,7 @@ class AacConversionContextTest {
             val converted = client.convertPlayback(current(codec = codec), 720, 2_000)
             assertEquals("/playback/transcode-ticket/90", request().requestUrl!!.encodedPath)
             request(); request()
+            hlsFallbackRequest(converted.sessionId)
             assertFalse(converted.aacConversionContext); assertEquals(codec, converted.selectedAudioCodec)
         }
     }
@@ -208,6 +219,7 @@ class AacConversionContextTest {
         assertEquals(2, result.selectedAudioStreamIndex)
         assertEquals("2", result.url.toHttpUrl().queryParameter("audio_stream_index"))
         repeat(4) { request() }
+        hlsFallbackRequest(result.sessionId)
     }
 
     @Test fun changingAnAudioIndexDoesNotReuseThePreviouslyVerifiedContext() = runBlocking {

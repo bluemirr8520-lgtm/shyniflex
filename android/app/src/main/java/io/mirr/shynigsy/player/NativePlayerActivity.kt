@@ -341,6 +341,14 @@ class NativePlayerActivity : AppCompatActivity() {
     private val conversionTimeout = Runnable { restoreConversion("영상 응답 시간이 초과되었습니다.") }
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val progressScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val hlsSessions = HlsSessionOwnership()
+    private val hlsSeekQueue = HlsSeekQueue()
+    private var hlsSeekJob: Job? = null
+    private var hlsKeepaliveJob: Job? = null
+    private var playerTransportSpec: PlaybackSpec? = null
+    private var hlsInternalPause = false
+    private var hlsBackgroundAt: Long? = null
+    private var hlsRecoveryClientSession: String? = null
     private val updates = PlaybackProgressQueue<ProgressUpdate>()
     private val fontPicker = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) scope.launch {
@@ -1222,7 +1230,119 @@ class NativePlayerActivity : AppCompatActivity() {
         gestures.finishRemoteSeek()
     }
 
+    private fun rememberHlsTransport(value: PlaybackSpec) {
+        hlsSessions.remember(value)
+        if (exiting || isDestroyed) retireUnusedHlsTransports()
+    }
+
+    private fun retireUnusedHlsTransports(keepActive: Boolean = (!exiting && !isDestroyed) || isChangingConfigurations) {
+        val retained = if (keepActive) arrayOf(if (::spec.isInitialized) spec else null, playerTransportSpec)
+            else emptyArray()
+        val retired = hlsSessions.retireExcept(*retained)
+        if (retired.isEmpty() || !::client.isInitialized) return
+        val transportClient = client
+        // Activity cancellation must not abandon a known encoder. This bounded
+        // worker retains only the client/spec snapshots, never an Activity or view.
+        val cleanup = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        cleanup.launch {
+            try {
+                retired.forEach { old -> withTimeoutOrNull(5_000) { transportClient.closeHlsPlayback(old) } }
+            } finally { cleanup.cancel() }
+        }
+    }
+
+    private fun pauseForHlsReplacement() {
+        hlsInternalPause = true
+        try { player?.pause() } finally { hlsInternalPause = false }
+    }
+
+    private fun hlsSnapshot(position: Long, playing: Boolean): ConversionRestore = ConversionRestore(
+        specWithCurrentSourceAudioCodec(), position, playing,
+        spec.subtitles.firstOrNull { it.id == (embeddedServerSubtitleId ?: externalSubtitleId) },
+        selectedTrackPreference(C.TRACK_TYPE_AUDIO),
+        if (subtitlesEnabled && externalSubtitleId == null && embeddedServerSubtitleId == null && localSubtitleActiveId == null)
+            selectedTrackPreference(C.TRACK_TYPE_TEXT) else null,
+        spec.selectedAudioStreamIndex, lastDuration, subtitlesEnabled, subtitleManuallySelected, localSubtitleActiveId)
+
+    private fun requestHlsPosition(position: Long, playing: Boolean, recovery: Boolean = false) {
+        if (!spec.isHlsConversion || exiting || isDestroyed) return
+        val target = if (lastDuration > 0) position.coerceIn(0, lastDuration) else position.coerceAtLeast(0)
+        hlsSeekQueue.request(target, if (hlsSeekJob?.isActive == true) hlsSeekQueue.playing else playing)
+        lastPosition = target; pendingSeek = target
+        if (hlsSeekJob?.isActive == true) return
+        if (!recovery) hlsRecoveryClientSession = null
+        val previous = hlsSnapshot(target, playing)
+        val account = client.token
+        val sourceKey = subtitlePlaybackContentKey(previous.spec)
+        val clientSession = previous.spec.sessionId
+        settleWatchTime(false)
+        val watchedBeforeSeek = watchedMs
+        refreshing = true; conversionResumeWhenVisible = playing; resumeWhenVisible = playing
+        (player as? MpvPlayer)?.suspendHlsForReplacement(target)
+        updatePlaybackButtons()
+        hlsSeekJob = scope.launch {
+            var adopted = false
+            try {
+                val refreshed = resolveLatestHlsSeek(previous.spec, hlsSeekQueue,
+                    create = { source, target ->
+                        client.seekHlsPlayback(source, target, previous.audioIndex).also(::rememberHlsTransport)
+                    },
+                    stillCurrent = {
+                        !exiting && !isDestroyed && client.token == account &&
+                            spec.sessionId == clientSession && subtitlePlaybackContentKey(spec) == sourceKey
+                    },
+                    discard = { retireUnusedHlsTransports() }) ?: return@launch
+                val playIntent = hlsSeekQueue.playing
+                hlsSeekJob = null
+                refreshing = false; pendingSeek = null
+                adopted = true
+                applyConversionPlayback(refreshed, previous.copy(position = refreshed.resumeMs, playing = playIntent))
+                if (refreshed.sessionId == clientSession) watchedMs = watchedBeforeSeek
+                if (visible && !exiting) { handler.removeCallbacks(ticker); handler.post(ticker) }
+            } catch (_: kotlinx.coroutines.CancellationException) {
+            } catch (_: Exception) {
+                // Creating the replacement may already have destroyed the old
+                // playlist. Keep the target and show retry; never resume a stale URL.
+                if (!exiting && !isDestroyed) {
+                    lastPosition = hlsSeekQueue.take() ?: lastPosition
+                    pendingSeek = null
+                    showError("변환 영상을 다시 연결하지 못했습니다. 같은 위치에서 다시 시도해 주세요.")
+                }
+            } finally {
+                if (hlsSeekJob === currentCoroutineContext()[Job]) hlsSeekJob = null
+                hlsSeekQueue.clear()
+                if (!adopted) {
+                    refreshing = false; conversionResumeWhenVisible = null
+                    if (!exiting && !isDestroyed) updatePlaybackButtons()
+                }
+                retireUnusedHlsTransports()
+            }
+        }
+    }
+
+    private fun keepHlsSessionAlive() {
+        hlsKeepaliveJob?.cancel()
+        if (!visible || !::spec.isInitialized || !spec.isHlsConversion || exiting) return
+        hlsKeepaliveJob = scope.launch {
+            while (visible && !exiting && !isDestroyed && spec.isHlsConversion) {
+                delay(HlsLeaseTiming(spec.hlsIdleTtlSeconds).keepaliveMs)
+                if (!visible || refreshing || hlsSeekJob?.isActive == true) continue
+                val source = spec
+                try { withTimeoutOrNull(5_000) { client.touchHlsPlayback(source) } }
+                catch (cancel: kotlinx.coroutines.CancellationException) { throw cancel }
+                catch (_: Exception) { /* Playback errors trigger one bounded fresh session below. */ }
+            }
+        }
+    }
+
     private fun preparePlayback(autoStart: Boolean) {
+        rememberHlsTransport(spec)
+        // Resume may be changed after playback/decision (verified progress,
+        // next episode, or Activity recreation). A fixed HLS origin cannot be rewritten.
+        if (spec.isHlsConversion && lastPosition.coerceAtLeast(0) != spec.streamStartPositionMs) {
+            requestHlsPosition(lastPosition, autoStart)
+            return
+        }
         val previousAudioTracks = player?.currentTracks?.groups.orEmpty().filter { it.type == C.TRACK_TYPE_AUDIO }
             .flatMap { group -> (0 until group.length).map { index ->
                 group.getTrackFormat(index).let { PlaybackTrackPreference(it.language, it.label) }
@@ -1520,6 +1640,12 @@ class NativePlayerActivity : AppCompatActivity() {
         chapterCarry: OriginalChapterCredits? = null, manualExo: Boolean = false, manualProbe: Boolean = false,
         sourceHasAudio: Boolean = false, headerExo: Boolean = false, manualIgnoreText: Boolean = false,
         preparedEmbedded: PreparedEmbeddedOverlay? = null) {
+        // Converted HLS retains the established MPV route. Exo must not expose
+        // a playlist-local duration/position as the original movie timeline.
+        if (spec.isHlsConversion && (useExo || candidate != null || manualProbe || manualExo || headerExo)) {
+            startPreparedPlayer(null, false, chapterCarry)
+            return
+        }
         // Exo's Matroska seek can skip a subtitle that started in an earlier
         // cluster. Resume in MPV, whose demuxer retains the active subtitle.
         if ((useExo || candidate != null || manualProbe || manualExo || headerExo) &&
@@ -1574,9 +1700,11 @@ class NativePlayerActivity : AppCompatActivity() {
                 exoRestoreSubtitlePending = false
                 if (manualExo) toast("ExoPlayer를 시작하지 못해 MPV로 재생합니다.")
                 MpvPlayer(this, headers, preferSoftwareDecode = spec.preferSoftwareDecode,
-                    serverConversion = spec.isServerConversion, sourceDurationMs = lastDuration)
+                    serverConversion = spec.isServerConversion, sourceDurationMs = lastDuration,
+                    hlsStreamStartPositionMs = spec.streamStartPositionMs.takeIf { spec.isHlsConversion })
             } else MpvPlayer(this, headers, preferSoftwareDecode = spec.preferSoftwareDecode,
-                serverConversion = spec.isServerConversion, sourceDurationMs = lastDuration)
+                serverConversion = spec.isServerConversion, sourceDurationMs = lastDuration,
+                    hlsStreamStartPositionMs = spec.streamStartPositionMs.takeIf { spec.isHlsConversion })
         } catch (_: LinkageError) {
             initializingExo?.release()
             exoPictureEffect = null; exoNoiseEffect = null; exoPictureOwner = null
@@ -1610,7 +1738,13 @@ class NativePlayerActivity : AppCompatActivity() {
         exoValidated = created !is ExoPlayer
         gestures.seekTimeoutMs = if (spec.isServerConversion) 30_000 else 8_000
         player = created
+        playerTransportSpec = spec
+        retireUnusedHlsTransports()
         if (created is MpvPlayer) {
+            created.onHlsSeekRequested = { target ->
+                if (player === created && !exiting) requestHlsPosition(target,
+                    gestures.playWhenReadyBeforeSeek ?: created.playWhenReady)
+            }
             created.onShaderPerformanceModeChanged = { lightweight ->
                 if (player === created) pictureDialog?.setRealtimeShader(lightweight)
             }
@@ -1770,6 +1904,14 @@ class NativePlayerActivity : AppCompatActivity() {
                 }
                 refreshSegmentActions()
             }
+            override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+                if (player !== created || !spec.isHlsConversion || hlsInternalPause) return
+                if (hlsSeekJob?.isActive == true) {
+                    hlsSeekQueue.setPlayIntent(playWhenReady)
+                    conversionResumeWhenVisible = playWhenReady
+                    resumeWhenVisible = playWhenReady
+                }
+            }
             override fun onIsPlayingChanged(isPlaying: Boolean) {
                 if (player !== created) return
                 if (mpvProbePending) return
@@ -1811,6 +1953,12 @@ class NativePlayerActivity : AppCompatActivity() {
                 }
                 if (conversionRestore != null && !exiting) {
                     handler.post { if (player === created) restoreConversion("서버에서 변환 영상을 재생하지 못했습니다.") }
+                    return
+                }
+                if (spec.isHlsConversion && !exiting && !refreshing && hlsRecoveryClientSession != spec.sessionId) {
+                    hlsRecoveryClientSession = spec.sessionId
+                    capturePosition()
+                    requestHlsPosition(lastPosition, resumeWhenVisible, recovery = true)
                     return
                 }
                 if (!exiting && !refreshing) {
@@ -1873,6 +2021,7 @@ class NativePlayerActivity : AppCompatActivity() {
             }
         }
         created.prepare()
+        keepHlsSessionAlive()
         created.playWhenReady = resumeWhenVisible && visible && created !is ExoPlayer && !mpvProbePending
         if (localSubtitleActiveId != null || (manualExoIgnoreText &&
                 (externalSubtitleId != null || manualEmbeddedOverlay != null))) {
@@ -2136,7 +2285,7 @@ class NativePlayerActivity : AppCompatActivity() {
         showError("서버에서 재생 정보를 새로 받고 있습니다…")
         scope.launch {
             try {
-                val refreshed = client.renewPlayback(previous, lastPosition, audioIndex)
+                val refreshed = client.renewPlayback(previous, lastPosition, audioIndex).also(::rememberHlsTransport)
                 if (exiting || isDestroyed) return@launch
                 spec = refreshed.copy(resumeMs = lastPosition, requestedPartId = spec.requestedPartId); watchedMs = 0
                 updatePlaybackButtons()
@@ -2146,7 +2295,7 @@ class NativePlayerActivity : AppCompatActivity() {
             } catch (_: Exception) {
                 refreshing = false
                 if (!exiting && !isDestroyed) showError("재생 정보를 다시 받지 못했습니다. 서버 연결을 확인해 주세요.")
-            }
+            } finally { retireUnusedHlsTransports() }
         }
     }
 
@@ -3167,7 +3316,7 @@ class NativePlayerActivity : AppCompatActivity() {
                 val budget = SpoilerPlaybackReauthenticationPolicy.timeoutMs(client.spoilerRemainingMs)
                 if (budget <= 0) throw ApiException("비공개 재생 권한을 다시 확인해야 합니다.", 403)
                 val refreshed = withTimeoutOrNull(budget) {
-                    client.reauthenticateSpoilerPlayback(previous.spec, previous.position, previous.audioIndex)
+                    client.reauthenticateSpoilerPlayback(previous.spec, previous.position, previous.audioIndex).also(::rememberHlsTransport)
                 } ?: throw ApiException("비공개 재생 권한 확인 시간이 초과되었습니다.")
                 if (!activityStarted || exiting || player !== active || spoilerRecovery !== previous ||
                     !playbackAuthentication.isCurrent(epoch)) return@launch
@@ -3217,6 +3366,7 @@ class NativePlayerActivity : AppCompatActivity() {
                     spoilerPreparing = false
                 }
                 if (!exiting && !isDestroyed) updatePlaybackButtons()
+                retireUnusedHlsTransports()
             }
         }
     }
@@ -3483,9 +3633,9 @@ class NativePlayerActivity : AppCompatActivity() {
         neighborsJob = scope.launch {
             var replaced = false
             try {
-                var next = client.playback(target, deferSubtitles = true).copy(resumeMs = 0, navigationQuery = previous.spec.navigationQuery)
+                var next = client.playback(target, deferSubtitles = true).also(::rememberHlsTransport).copy(resumeMs = 0, navigationQuery = previous.spec.navigationQuery)
                 next = applyPlaybackNetworkQuality(next, currentPlaybackNetwork(this@NativePlayerActivity), previous.spec) { source, height, position ->
-                    client.convertPlayback(source, height, position)
+                    client.convertPlayback(source, height, position).also(::rememberHlsTransport)
                 }
                 if (exiting || isDestroyed || closeLockedSpoilerPlayback()) return@launch
                 replaced = true
@@ -3507,12 +3657,18 @@ class NativePlayerActivity : AppCompatActivity() {
                 if (conversionRestore != null || !replaced) refreshing = false
                 if (!refreshing) conversionResumeWhenVisible = null
                 if (!replaced && !exiting && !isDestroyed && player === active) {
-                    if (retainedSeek != null) { pendingSeek = null; active.seekTo(previous.position) }
-                    active.playWhenReady = wasPlaying && visible; resumeWhenVisible = wasPlaying
+                    if (previous.spec.isHlsConversion) {
+                        conversionRestore = previous
+                        restoreConversion("이전 변환 재생을 다시 연결합니다.")
+                    } else {
+                        if (retainedSeek != null) { pendingSeek = null; active.seekTo(previous.position) }
+                        active.playWhenReady = wasPlaying && visible; resumeWhenVisible = wasPlaying
+                    }
                 }
                 if (!isDestroyed) {
                     updatePlaybackButtons()
                 }
+                retireUnusedHlsTransports()
             }
         }
     }
@@ -3598,7 +3754,7 @@ class NativePlayerActivity : AppCompatActivity() {
         conversionJob = scope.launch {
             var replaced = false
             try {
-                val refreshed = client.convertPlayback(snapshot.spec, height, snapshot.position, snapshot.audioIndex)
+                val refreshed = client.convertPlayback(snapshot.spec, height, snapshot.position, snapshot.audioIndex).also(::rememberHlsTransport)
                     .copy(qualitySelectionExplicit = true)
                 if (exiting || isDestroyed) return@launch
                 conversionRestore = snapshot
@@ -3617,12 +3773,20 @@ class NativePlayerActivity : AppCompatActivity() {
                 if (!replaced) {
                     refreshing = false; conversionLoading = false
                     if (!exiting && !isDestroyed && player === active) {
-                        if (retainedSeek != null) { pendingSeek = null; active.seekTo(snapshot.position) }
-                        active.playWhenReady = snapshot.playing && visible; resumeWhenVisible = snapshot.playing
+                        if (snapshot.spec.isHlsConversion) {
+                            // The attempted create can invalidate the old session
+                            // even when its response is canceled or lost.
+                            conversionRestore = snapshot
+                            restoreConversion("이전 변환 재생을 다시 연결합니다.")
+                        } else {
+                            if (retainedSeek != null) { pendingSeek = null; active.seekTo(snapshot.position) }
+                            active.playWhenReady = snapshot.playing && visible; resumeWhenVisible = snapshot.playing
+                        }
                     }
                 }
                 if (!refreshing) conversionResumeWhenVisible = null
                 if (!isDestroyed) updatePlaybackButtons()
+                retireUnusedHlsTransports()
             }
         }
     }
@@ -3683,7 +3847,7 @@ class NativePlayerActivity : AppCompatActivity() {
         showError("$reason\n이전 재생 방식으로 돌아가고 있습니다…")
         conversionJob = scope.launch {
             try {
-                val restored = client.renewPlayback(previous.spec, previous.position, previous.audioIndex)
+                val restored = client.renewPlayback(previous.spec, previous.position, previous.audioIndex).also(::rememberHlsTransport)
                 if (exiting || isDestroyed) return@launch
                 refreshing = false
                 applyConversionPlayback(restored, previous)
@@ -3703,6 +3867,7 @@ class NativePlayerActivity : AppCompatActivity() {
             } finally {
                 refreshing = false; conversionLoading = false; conversionResumeWhenVisible = null
                 if (!isDestroyed) updatePlaybackButtons()
+                retireUnusedHlsTransports()
             }
         }
     }
@@ -4546,7 +4711,7 @@ class NativePlayerActivity : AppCompatActivity() {
                 }
                 val target = source.copy(navigationPartId = nextPartId, playbackPartId = nextPartId, markers = emptyList())
                 val next = withTimeout(20_000) {
-                    var preparedNext = client.playback(target, partId = nextPartId, deferSubtitles = true)
+                    var preparedNext = client.playback(target, partId = nextPartId, deferSubtitles = true).also(::rememberHlsTransport)
                     if (preparedNext.partId != nextPartId) throw ApiException("다음 파일의 재생 정보가 일치하지 않습니다.")
                     val writtenRevision = previous.spec.sessionId?.let(movieServerRevisions::get)
                     val expectedRevision = if (writtenRevision != null) writtenRevision.takeIf { it.isNotBlank() }
@@ -4558,7 +4723,7 @@ class NativePlayerActivity : AppCompatActivity() {
                     preparedNext = preparedNext.copy(resumeMs = 0, navigationQuery = previous.spec.navigationQuery,
                         multipartAutoResume = true)
                     preparedNext = applyPlaybackNetworkQuality(preparedNext, currentPlaybackNetwork(this@NativePlayerActivity), previous.spec) { source, height, position ->
-                        client.convertPlayback(source, height, position)
+                        client.convertPlayback(source, height, position).also(::rememberHlsTransport)
                     }
                     preparedNext
                 }
@@ -4591,6 +4756,7 @@ class NativePlayerActivity : AppCompatActivity() {
                     finishCompletedPlaybackNow(alreadyQueued = true)
                 }
                 if (!isDestroyed) updatePlaybackButtons()
+                retireUnusedHlsTransports()
             }
         }
     }
@@ -4662,10 +4828,10 @@ class NativePlayerActivity : AppCompatActivity() {
                     !playbackAuthentication.isCurrent(epoch) || !samePlaybackPresenceSource(previous.spec, spec) ||
                     closeLockedSpoilerPlayback()) return@launch
                 val next = withTimeout(20_000) {
-                    var preparedNext = client.playback(target, deferSubtitles = true)
+                    var preparedNext = client.playback(target, deferSubtitles = true).also(::rememberHlsTransport)
                         .copy(resumeMs = 0, navigationQuery = previous.spec.navigationQuery)
                     preparedNext = applyPlaybackNetworkQuality(preparedNext, currentPlaybackNetwork(this@NativePlayerActivity), previous.spec) { source, height, position ->
-                        client.convertPlayback(source, height, position)
+                        client.convertPlayback(source, height, position).also(::rememberHlsTransport)
                     }
                     preparedNext
                 }
@@ -4693,6 +4859,7 @@ class NativePlayerActivity : AppCompatActivity() {
                     finishCompletedPlaybackNow(alreadyQueued = true)
                 }
                 if (!isDestroyed) updatePlaybackButtons()
+                retireUnusedHlsTransports()
             }
         }
     }
@@ -4776,6 +4943,7 @@ class NativePlayerActivity : AppCompatActivity() {
     }
 
     private fun releasePlayer() {
+        hlsKeepaliveJob?.cancel(); hlsKeepaliveJob = null
         studyDialog?.dismiss(); studyDialog = null
         studyRepeat.resetPending()
         if (::studySecondaryOverlay.isInitialized) {
@@ -4826,7 +4994,9 @@ class NativePlayerActivity : AppCompatActivity() {
         if (::playerView.isInitialized) playerView.player = null
         val previous = player
         player = null
+        playerTransportSpec = null
         previous?.release()
+        retireUnusedHlsTransports()
         hideSegmentActions()
     }
 
@@ -4879,6 +5049,16 @@ class NativePlayerActivity : AppCompatActivity() {
         super.onResume(); visible = true; hideSystemBars()
         if (closeLockedSpoilerPlayback()) return
         if (endingAfterCompletion || exiting) return
+        val backgroundAt = hlsBackgroundAt
+        hlsBackgroundAt = null
+        if (::spec.isInitialized && spec.isHlsConversion && !refreshing && backgroundAt != null &&
+            SystemClock.elapsedRealtime() - backgroundAt >= HlsLeaseTiming(spec.hlsIdleTtlSeconds).backgroundRenewAfterMs) {
+            capturePosition()
+            handler.removeCallbacks(ticker); handler.post(ticker)
+            requestHlsPosition(lastPosition, resumeWhenVisible, recovery = true)
+            return
+        }
+        keepHlsSessionAlive()
         if (!refreshing && playbackEngineSettled(mpvProbePending, player is ExoPlayer && !exoValidated) &&
             player?.let { !isExoEmbeddedSeekPending(it) && !maybeRepeatStudy(it, resumeWhenVisible) && it.reconcilePlaybackCompletion() } == true) {
             finishCompletedPlayback()
@@ -4906,6 +5086,8 @@ class NativePlayerActivity : AppCompatActivity() {
         tvSegmentFocusGate.clearHeldKeys()
         finishRemoteSeeking()
         visible = false
+        hlsBackgroundAt = SystemClock.elapsedRealtime()
+        hlsKeepaliveJob?.cancel(); hlsKeepaliveJob = null
         playerGestureActive = false
         unlockKeyPending = false
         handler.removeCallbacks(ticker)
@@ -4921,7 +5103,7 @@ class NativePlayerActivity : AppCompatActivity() {
             gestures.cancelSeekGesture()?.let { lastPosition = it; pendingSeek = it }
             pendingSeek?.let { target -> player?.seekTo(target) }
             capturePosition(); settleWatchTime(false); enqueueProgress(if (completed) "completed" else if (exiting) "stopped" else "paused")
-            player?.pause()
+            if (spec.isHlsConversion) pauseForHlsReplacement() else player?.pause()
         }
         super.onPause()
     }
@@ -4956,7 +5138,9 @@ class NativePlayerActivity : AppCompatActivity() {
         handler.removeCallbacksAndMessages(null); scope.cancel()
         if (::spec.isInitialized) { settleWatchTime(false); if (!isChangingConfigurations) enqueueProgress(if (completed) "completed" else "stopped") }
         presenceLifecycle.close(endSession = !isChangingConfigurations)
-        releasePlayer(); updates.close(); super.onDestroy()
+        releasePlayer()
+        if (!isChangingConfigurations) retireUnusedHlsTransports(keepActive = false)
+        updates.close(); super.onDestroy()
     }
 
     private fun showError(message: String) {

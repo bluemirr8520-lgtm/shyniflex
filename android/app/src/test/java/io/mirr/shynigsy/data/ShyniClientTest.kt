@@ -620,6 +620,7 @@ class ShyniClientTest {
             assertEquals(spec.sessionId, JSONObject(server.takeRequest().body.readUtf8()).getString("client_session_id"))
             val enrichment = List(4) { server.takeRequest().requestUrl!!.encodedPath }
             assertEquals(setOf("/playback/transcode-ticket/90", "/stream-ticket/90", "/subtitles/90", "/playback/progress"), enrichment.toSet())
+            assertEquals("/transcode/90/hls", server.takeRequest().requestUrl!!.encodedPath)
         }
     }
 
@@ -644,6 +645,7 @@ class ShyniClientTest {
             assertEquals(if (mode == "video") 720 else null, refreshed.conversionHeight)
             assertEquals(mode, server.takeRequest().requestUrl!!.queryParameter("mode"))
             server.takeRequest(); server.takeRequest()
+            assertEquals("/transcode/90/hls", server.takeRequest().requestUrl!!.encodedPath)
         }
     }
 

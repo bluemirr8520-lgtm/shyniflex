@@ -7,6 +7,10 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.withTimeout
@@ -75,6 +79,10 @@ class ShyniClient(
         .followRedirects(false).followSslRedirects(false)
         .connectTimeout(15, TimeUnit.SECONDS).readTimeout(45, TimeUnit.SECONDS).build()
     private val requestLanes = ShyniRequestLanes(client)
+    private val hlsCreateGate = ShyniHlsCreateGate.shared
+    // Bounded creation workers survive UI cancellation only to close the exact
+    // returned session; they cannot deliver a canceled result to the player.
+    private val hlsCleanupScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private data class CachedItems(val at: Long, val items: List<MediaItem>, val total: Int)
     private val browseCache = ConcurrentHashMap<String, CachedItems>()
     private val actorWorksMemo = ActorWorksMemo()
@@ -215,6 +223,7 @@ class ShyniClient(
         val attempt = SpoilerAccessRegistry.beginReauthentication(identity)
             ?: throw ApiException("스포일러 PIN을 다시 입력해 주세요.", 403)
         var ownedGrant = attempt.grant
+        var pendingHls: PlaybackSpec? = null
         fun requireCurrent() {
             if (identity != spoilerKey() || accountToken != token ||
                 !SpoilerAccessRegistry.isCurrent(identity, ownedGrant)) {
@@ -249,7 +258,7 @@ class ShyniClient(
             requireCurrent(); requireSameSource(fresh)
             // Negotiate only the final delivery: no discarded initial ticket,
             // subtitle list or historical progress lookup delays this handoff.
-            val result = renewPlayback(fresh, positionMs, audioStreamIndex, originalTicket, preserveSessionId = true)
+            val result = renewPlayback(fresh, positionMs, audioStreamIndex, originalTicket, preserveSessionId = true).also { pendingHls = it }
             currentCoroutineContext().ensureActive()
             requireCurrent(); requireSameSource(result)
             if (!SpoilerAccessRegistry.cacheReauthenticatedPin(identity, ownedGrant, attempt)) {
@@ -257,6 +266,7 @@ class ShyniClient(
             }
             return result
         } catch (error: Exception) {
+            pendingHls?.let(::discardHlsPlayback)
             if (identity == spoilerKey() && accountToken == token &&
                 SpoilerAccessRegistry.failReauthentication(identity, ownedGrant)) {
                 clearBrowseCache(); mediaInfoCache.clear(); invalidateSeriesCounts()
@@ -273,7 +283,8 @@ class ShyniClient(
     ): Pair<PlaybackSpec, JSONObject?> {
         val url = current.url.toHttpUrl()
         val progressive = url.encodedPath == "/transcode/${current.partId}"
-        val mode = if (url.encodedPath == "/transcode/music/${current.partId}") "music"
+        val mode = if (current.isHlsConversion) current.hlsMode
+            else if (url.encodedPath == "/transcode/music/${current.partId}") "music"
             else if (progressive || current.conversionHeight != null)
                 (url.queryParameter("mode") ?: if (current.conversionHeight != null) "video" else "audio") else null
         if (mode == "video" && isEac3Codec(current.selectedAudioCodec)) {
@@ -3130,7 +3141,10 @@ class ShyniClient(
         val resume = if (invalidHistoryPart || (historyPart != null && historyPart != selectedPart)) 0L
             else progress?.optLong("position_ms")?.coerceAtLeast(0) ?: item.resumeMs
         val effectiveResume = if ((progress?.watchedState() ?: item.watched) || (duration > 0 && resume >= duration)) 0L else resume
-        return PlaybackSpec(item.title, streamUrl, emptyMap(), item.id, viewId, selectedPart,
+        val hls = if (mode in SHYNI_HLS_VIDEO_MODES) startHlsPlayback(selectedPart, mode!!,
+            transcode?.intOrNull("max_height"), effectiveResume, transcode?.indexOrNull("audio_stream_index"),
+            sessionId, ticket, ::requireCurrentAuthorization) else null
+        return PlaybackSpec(item.title, hls?.url ?: streamUrl, emptyMap(), item.id, viewId, selectedPart,
             effectiveResume,
             duration, subs, sessionId, context, viewItemId,
             if (nativeOriginal || recovered != null) "direct_play" else decision?.stringOrNull("decision"),
@@ -3142,7 +3156,7 @@ class ShyniClient(
             selectedSubtitleId = decision?.optJSONObject("subtitle")?.intOrNull("id"),
             requestedPartId = requestedPart,
             conversionHeight = if (mode == "video") transcode?.intOrNull("max_height") else null,
-            streamStartPositionMs = 0,
+            streamStartPositionMs = hls?.startMs ?: 0,
             sourceItem = item.copy(libraryId = viewId, viewItemId = viewItemId, durationMs = duration,
                 resumeMs = effectiveResume, watched = progress?.watchedState() ?: item.watched, markers = emptyList(),
                 navigationPartId = requestedPart, playbackPartId = when {
@@ -3155,7 +3169,9 @@ class ShyniClient(
             sourceContainer = selected?.stringOrNull("container"),
             sourceVideoCodec = selected?.stringOrNull("video_codec"),
             multipartServerRevision = progressObservation.second,
-            multipartServerPartId = if (progressObservation.second != null) progress?.intOrNull("part_id")?.takeIf { it > 0 } else null)
+            multipartServerPartId = if (progressObservation.second != null) progress?.intOrNull("part_id")?.takeIf { it > 0 } else null,
+            hlsSessionId = hls?.id, hlsMode = mode.takeIf { hls != null }, hlsSegmentFormat = hls?.segmentFormat,
+            hlsIdleTtlSeconds = hls?.idleTtlSeconds ?: 90)
     }
 
     /** Load subtitles for the exact source already authorized by playback(). */
@@ -3183,7 +3199,9 @@ class ShyniClient(
                 ?: throw ApiException("자막의 재생 주소가 올바르지 않습니다.")
             val converted = current.isServerConversion
             val expectedPath = if (converted) "/transcode/${current.partId}" else "/stream/${current.partId}"
-            if (!sameOrigin(url) || url.encodedPath != expectedPath || url.queryParameter("ticket").isNullOrBlank()) {
+            val validMediaPath = if (current.isHlsConversion) shyniHlsControlUrl(current, origin, close = false) != null
+                else sameOrigin(url) && url.encodedPath == expectedPath && !url.queryParameter("ticket").isNullOrBlank()
+            if (!validMediaPath) {
                 throw ApiException("자막의 재생 주소가 일치하지 않습니다.")
             }
             val context = contextQuery(current.progressToken, current.libraryId, current.viewItemId)
@@ -3216,7 +3234,7 @@ class ShyniClient(
         audioStreamIndex: Int? = current.selectedAudioStreamIndex,
     ): PlaybackSpec {
         val authorization = playbackTransportAuthorization(current)
-        return withContext(Dispatchers.Default) {
+        return withHlsResultHandoff {
             if (maxHeight != null && maxHeight !in setOf(480, 720, 1080)) {
                 throw ApiException("변환 화질은 480p, 720p, 1080p 중에서 선택하세요.")
             }
@@ -3240,16 +3258,16 @@ class ShyniClient(
         preserveSessionId: Boolean = false,
     ): PlaybackSpec {
         val authorization = playbackTransportAuthorization(current)
-        return withContext(Dispatchers.Default) {
+        return withHlsResultHandoff {
             val url = runCatching { current.url.toHttpUrl() }.getOrNull()
             val progressive = url?.encodedPath == "/transcode/${current.partId}"
             val music = url?.encodedPath == "/transcode/music/${current.partId}"
-            if (!progressive && !music && current.conversionHeight == null) {
-                return@withContext playbackTransport(current, null, null, positionMs, audioStreamIndex,
+            if (!current.isHlsConversion && !progressive && !music && current.conversionHeight == null) {
+                return@withHlsResultHandoff playbackTransport(current, null, null, positionMs, audioStreamIndex,
                     requireAuthorization = authorization, originalStreamTicket = originalStreamTicket,
                     preserveSessionId = preserveSessionId)
             }
-            val mode = if (music) "music" else url?.queryParameter("mode")
+            val mode = if (current.isHlsConversion) current.hlsMode else if (music) "music" else url?.queryParameter("mode")
                 ?: if (current.conversionHeight != null) "video" else "audio"
             if (mode !in setOf("remux", "audio", "video", "music")) {
                 throw ApiException("현재 변환 방식의 재생 정보를 갱신할 수 없습니다.")
@@ -3402,8 +3420,12 @@ class ShyniClient(
             val path = if (mode == "music") "/transcode/music/${current.partId}" else "/transcode/${current.partId}"
             absoluteUrl("$path?${parameters.joinToString("&")}")
         } else absoluteUrl("/stream/${current.partId}?ticket=${encode(requireNotNull(originalTicket))}")
+        val hls = if (transcodeTicket != null && mode in SHYNI_HLS_VIDEO_MODES)
+            startHlsPlayback(current.partId, mode!!, maxHeight, position, selectedAudio, sessionId, transcodeTicket) {
+                currentCoroutineContext().ensureActive(); requireAuthorization()
+            } else null
         return source.copy(
-            url = streamUrl, headers = emptyMap(), libraryId = viewId, viewItemId = viewItemId,
+            url = hls?.url ?: streamUrl, headers = emptyMap(), libraryId = viewId, viewItemId = viewItemId,
             resumeMs = position, subtitles = subtitles.orEmpty(), subtitlesPending = subtitles == null,
             sessionId = sessionId,
             decision = when (mode) { "video" -> "video_transcode"; "audio", "music" -> "audio_transcode"; "remux" -> "direct_stream"; else -> "direct_play" },
@@ -3414,7 +3436,117 @@ class ShyniClient(
             qualitySelectionExplicit = current.qualitySelectionExplicit,
             streamStartPositionMs = if (mode == null) 0 else position,
             aacConversionContext = mode == "video" && source.aacConversionContext,
+            hlsSessionId = hls?.id, hlsMode = mode.takeIf { hls != null }, hlsSegmentFormat = hls?.segmentFormat,
+            hlsIdleTtlSeconds = hls?.idleTtlSeconds ?: 90,
         )
+    }
+
+    /** HLS playlist URLs are immutable. Seeking creates a replacement with the same reporting UUID. */
+    suspend fun seekHlsPlayback(current: PlaybackSpec, sourcePositionMs: Long,
+        audioStreamIndex: Int? = current.selectedAudioStreamIndex): PlaybackSpec {
+        if (!current.isHlsConversion) throw ApiException("HLS 재생 세션을 확인할 수 없습니다.")
+        return renewPlayback(current, sourcePositionMs, audioStreamIndex, null, preserveSessionId = true)
+    }
+
+    /** Closing an old response never closes a newer session that shares the player UUID. */
+    suspend fun closeHlsPlayback(spec: PlaybackSpec) {
+        val url = shyniHlsControlUrl(spec, origin, close = true) ?: return
+        withContext(NonCancellable) { runCatching { hlsControlRequest(url, "DELETE", missingOkay = true) } }
+    }
+
+    /** Abandoned preparation must not delay closing a screen or changing accounts. */
+    fun discardHlsPlayback(spec: PlaybackSpec) {
+        if (shyniHlsControlUrl(spec, origin, close = true) != null) hlsCleanupScope.launch { closeHlsPlayback(spec) }
+    }
+
+    private suspend fun withHlsResultHandoff(block: suspend () -> PlaybackSpec): PlaybackSpec {
+        var prepared: PlaybackSpec? = null
+        return try {
+            withContext(Dispatchers.Default) { block().also { prepared = it } }
+        } catch (error: Exception) {
+            prepared?.let(::discardHlsPlayback)
+            throw error
+        }
+    }
+
+    /** Paused/fully buffered foreground players still need the server's short HLS lease. */
+    suspend fun touchHlsPlayback(spec: PlaybackSpec) {
+        val url = shyniHlsControlUrl(spec, origin, close = false)
+            ?: throw ApiException("HLS 재생 주소를 확인할 수 없습니다.", 403)
+        hlsControlRequest(url, "GET", missingOkay = false)
+    }
+
+    private suspend fun startHlsPlayback(partId: Int, mode: String, height: Int?, positionMs: Long,
+        audioIndex: Int?, sessionId: String, ticket: String, requireAuthorization: suspend () -> Unit): ShyniHlsSession? {
+        val caller = currentCoroutineContext()
+        val creationScope = ShyniHlsCreateGate.scope(origin, token, sessionId)
+        val creation = hlsCleanupScope.async { hlsCreateGate.run(creationScope) {
+            caller.ensureActive(); requireAuthorization()
+            val query = mutableListOf("ticket=${encode(ticket)}", "mode=${encode(mode)}", "start_ms=$positionMs",
+                "client_session_id=${encode(sessionId)}", "segment_format=mpegts")
+            height?.let { query += "max_height=$it" }
+            audioIndex?.let { query += "audio_stream_index=$it" }
+            var response: JSONObject? = null
+            try {
+                // Do not release the per-player replacement gate while a canceled POST is
+                // still starting remotely: that older POST could otherwise destroy its successor.
+                val raw = withContext(NonCancellable) { withTimeout(45_000L) {
+                    request("/transcode/$partId/hls?${query.joinToString("&")}", JSONObject(), authenticated = false,
+                        responseLimit = 32L * 1024, singleAttempt = true, lane = ShyniRequestLane.PLAYBACK).objectValue()
+                } }
+                response = raw
+                val result = parseShyniHlsSession(raw, origin, ticket, positionMs)
+                caller.ensureActive(); requireAuthorization()
+                result
+            } catch (error: Exception) {
+                val id = response?.opt("session_id") as? String
+                if (validShyniHlsSessionId(id)) withContext(NonCancellable) {
+                    runCatching { hlsControlRequest(origin.newBuilder().encodedPath("/transcode/hls/$id")
+                        .addQueryParameter("ticket", ticket).build(), "DELETE", missingOkay = true) }
+                }
+                caller.ensureActive(); requireAuthorization()
+                when {
+                    error is ApiException && error.status == 404 -> null // Only old servers without HLS use progressive.
+                    error is TimeoutCancellationException -> throw ApiException("서버의 HLS 변환 준비 시간이 초과됐습니다. 다시 시도해 주세요.", 408)
+                    else -> throw error
+                }
+            }
+        } }
+        return try { creation.await() } catch (cancel: CancellationException) {
+            // await cancels immediately. The worker keeps the same-UUID gate until
+            // the old POST is settled, then cleans a late successful response.
+            hlsCleanupScope.launch {
+                runCatching { creation.await() }.getOrNull()?.let { result ->
+                    runCatching { hlsControlRequest(origin.newBuilder().encodedPath("/transcode/hls/${result.id}")
+                        .addQueryParameter("ticket", ticket).build(), "DELETE", missingOkay = true) }
+                }
+            }
+            throw cancel
+        }
+    }
+
+    private suspend fun hlsControlRequest(url: HttpUrl, method: String, missingOkay: Boolean) {
+        if (!sameOrigin(url)) throw ApiException("다른 서버의 HLS 세션에 접근할 수 없습니다.", 403)
+        val builder = Request.Builder().url(url).method(method, null)
+        val call = requestLanes.client(url.encodedPath, method == "DELETE", method, ShyniRequestLane.PLAYBACK, true)
+            .newCall(builder.build())
+        call.timeout().timeout(4, TimeUnit.SECONDS)
+        suspendCancellableCoroutine<Unit> { continuation ->
+            continuation.invokeOnCancellation { call.cancel() }
+            call.enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    if (continuation.isActive) continuation.resumeWithException(ApiException("HLS 재생 상태를 확인하지 못했습니다.")
+                        .apply { initCause(e) })
+                }
+                override fun onResponse(call: Call, response: Response) {
+                    response.use {
+                        if (!continuation.isActive) return
+                        if (it.isSuccessful || (missingOkay && it.code == 404)) continuation.resume(Unit)
+                        else continuation.resumeWithException(ApiException("HLS 재생 상태를 확인하지 못했습니다. (${it.code})", it.code))
+                    }
+                }
+            })
+        }
     }
 
     private fun JSONObject.exactNonNegativeInt(key: String): Int? = runCatching {

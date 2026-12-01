@@ -60,6 +60,7 @@ class DeferredPlaybackSubtitlesTest {
     @Test fun convertedSubtitlesUseOriginalTicketAndKeepOriginalClock() = runBlocking {
         withTimeout(15_000) {
             val tickets = AtomicInteger()
+            val hlsCreates = AtomicInteger()
             val server = MockWebServer()
             server.dispatcher = object : Dispatcher() {
                 override fun dispatch(request: RecordedRequest): MockResponse = when (request.requestUrl!!.encodedPath) {
@@ -68,6 +69,7 @@ class DeferredPlaybackSubtitlesTest {
                     "/stream-ticket/90" -> { tickets.incrementAndGet(); json("""{"ticket":"original","library_view_id":8,"view_item_id":501,"part_id":90}""") }
                     "/playback/progress" -> json("{}")
                     "/subtitles/90" -> json(row)
+                    "/transcode/90/hls" -> { hlsCreates.incrementAndGet(); json("{}", 404) }
                     else -> json("{}", 404)
                 }
             }
@@ -76,6 +78,7 @@ class DeferredPlaybackSubtitlesTest {
                 val client = ShyniClient(server.url("/").toString(), "account")
                 val spec = client.playback(item, deferSubtitles = true)
                 assertEquals(0, tickets.get()); assertTrue(spec.isServerConversion)
+                assertEquals(1, hlsCreates.get())
                 val track = client.playbackSubtitles(spec).single()
                 assertEquals(1, tickets.get()); assertEquals("external", track.source)
                 assertNull(track.streamIndex); assertTrue(track.url.contains("ticket=original"))
