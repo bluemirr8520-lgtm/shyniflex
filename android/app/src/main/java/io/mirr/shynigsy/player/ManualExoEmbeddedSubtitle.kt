@@ -41,6 +41,17 @@ internal fun manualEmbeddedSubtitleCandidate(selectedId: Int?, subtitles: List<S
     return track
 }
 
+/** Resolve an already selected native text track to one unambiguous server track.
+ * A codec or language match alone is insufficient: the caller verifies the selected
+ * MPV track's exact source stream index and codec before this identity is adopted. */
+internal fun manualSelectedServerSubtitle(subtitles: List<SubtitleTrack>, serverOrigin: String,
+    nativeMatches: (SubtitleTrack) -> Boolean): SubtitleTrack? = subtitles.filter { track ->
+    val candidate = manualEmbeddedSubtitleCandidate(track.id, subtitles, serverOrigin)
+    candidate != null && subtitles.count {
+        it.source in setOf("embedded", "internal") && it.streamIndex == candidate.streamIndex
+    } == 1 && nativeMatches(candidate)
+}.singleOrNull()
+
 private fun JSONObject.manualExactNativeInt(key: String): Int? {
     val raw = opt(key) as? Number ?: return null
     val value = raw.toDouble()

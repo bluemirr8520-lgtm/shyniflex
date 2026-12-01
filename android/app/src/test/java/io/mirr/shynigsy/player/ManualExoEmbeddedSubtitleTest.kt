@@ -70,4 +70,20 @@ class ManualExoEmbeddedSubtitleTest {
         assertFalse(mpvSelectedEmbeddedTextMatches("broken", subtitle))
         assertFalse(mpvSelectedEmbeddedTextMatches(null, subtitle))
     }
+
+    @Test fun manualHandoffAdoptsOnlyTheExactSelectedServerText() {
+        val selected = """[{"id":1,"type":"video"},{"id":3,"type":"sub","codec":"subrip","ff-index":4,"selected":true}]"""
+        val other = subtitle.copy(id = 13, url = "$server/subtitles/track/13.vtt?ticket=fixture", streamIndex = 5)
+        fun match(tracks: List<SubtitleTrack>, native: String? = selected) =
+            manualSelectedServerSubtitle(tracks, server) { mpvSelectedEmbeddedTextMatches(native, it) }
+        assertEquals(subtitle, match(listOf(subtitle, other)))
+        assertNull(match(listOf(other)))
+        assertNull(match(listOf(subtitle), selected.replace("\"selected\":true", "\"selected\":false")))
+        assertNull(match(listOf(subtitle), selected.replace("subrip", "ass")))
+        assertNull(match(listOf(subtitle), null))
+        assertNull(match(listOf(subtitle, subtitle)))
+        assertNull(match(listOf(subtitle, other.copy(streamIndex = 4, format = "pgs"))))
+        assertNull(match(listOf(subtitle.copy(format = "pgs")), selected.replace("subrip", "hdmv_pgs_subtitle")))
+        assertNull(match(listOf(subtitle.copy(url = "https://other.example.test/subtitles/track/12.vtt?ticket=x"))))
+    }
 }

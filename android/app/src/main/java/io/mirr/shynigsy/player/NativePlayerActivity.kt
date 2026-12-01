@@ -2645,6 +2645,20 @@ class NativePlayerActivity : AppCompatActivity() {
             toast("선택한 재생 엔진이 적용되어 있습니다.")
             return
         }
+        // A native subtitle chosen directly in MPV may already be the same
+        // server track shown in the subtitle menu. Preserve its exact identity
+        // so the existing verified text-overlay handoff can be attempted.
+        if (next == PlaybackEnginePreference.EXO && active is MpvPlayer &&
+            subtitlesEnabled && !spec.isServerConversion && embeddedServerSubtitleId == null &&
+            externalSubtitleId == null && localSubtitleActiveId == null &&
+            pendingTextPreference == null && pendingEmbeddedSubtitle == null &&
+            deferredSubtitlePreference == null && !awaitingEmbeddedSubtitle) {
+            val selected = manualSelectedServerSubtitle(spec.subtitles, client.server,
+                active::selectedManualEmbeddedMatches)
+            if (selected != null) {
+                embeddedServerSubtitleId = selected.id
+            }
+        }
         toast("현재 위치에서 ${next.label} 재생 엔진을 적용합니다.")
         restartPlaybackAtCurrentPosition()
     }
