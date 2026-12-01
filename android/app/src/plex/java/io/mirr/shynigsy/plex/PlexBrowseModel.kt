@@ -87,6 +87,7 @@ internal class PlexBrowseModel(application: Application) : AndroidViewModel(appl
     var libraryIndex: LibraryTitleIndexState? by mutableStateOf(null)
         private set
     private var libraryIndexRequest: Job? = null
+    private var libraryIndexGeneration = 0L
     private var libraryIndexSource: PlexPage.Shelf? = null
     private var libraryIndexClient: PlexClient? = null
     // A new artwork cache namespace also isolates different Plex users on the same server.
@@ -215,6 +216,7 @@ internal class PlexBrowseModel(application: Application) : AndroidViewModel(appl
         client?.actorLibraryWorks(actor, libraries) ?: ActorWorks(emptyList())
 
     private fun showHome(active: PlexClient, libraries: List<Library>) {
+        dismissLibraryIndex()
         libraryOrderScope = PlaybackCompletionSignals.scope(active.server, active.headers.getValue("X-Plex-Token"))
         launchedItem = null
         playbackRefresh?.cancel()
@@ -287,13 +289,14 @@ internal class PlexBrowseModel(application: Application) : AndroidViewModel(appl
     }
 
     fun back() {
-        if (libraryIndex != null) { dismissLibraryIndex(); return }
         if (history.isEmpty()) return
+        dismissLibraryIndex()
         stopVisibleSync()
         request?.cancel()
         busy = false
         error = null
         page = history.removeAt(history.lastIndex)
+        prepareLibraryIndex()
         if ((page as? PlexPage.Shelf)?.needsRefresh == true) reload()
     }
 
@@ -445,7 +448,10 @@ internal class PlexBrowseModel(application: Application) : AndroidViewModel(appl
                 refreshRecent(active, libraries)
                 catalogSync.finish(SystemClock.elapsedRealtime(), success = true)
             }
-            is PlexPage.Shelf -> loadShelf(active, current, append = false)
+            is PlexPage.Shelf -> {
+                prepareLibraryIndex(force = true)
+                loadShelf(active, current, append = false)
+            }
             is PlexPage.Search -> if (current.query.isNotBlank()) search(current.query)
             is PlexPage.Detail -> runRequest {
                 val info = active.itemInfo(current.item)
@@ -470,29 +476,37 @@ internal class PlexBrowseModel(application: Application) : AndroidViewModel(appl
 
     fun loadMore() {
         val current = page as? PlexPage.Shelf ?: return
-        if (!busy && libraryIndex == null && current.hasMore) client?.let { loadShelf(it, current, append = true) }
+        if (!busy && current.hasMore) client?.let { loadShelf(it, current, append = true) }
     }
 
-    fun openLibraryIndex() {
-        val active = client ?: return
-        val current = page as? PlexPage.Shelf ?: return
-        if (busy) return
-        dismissLibraryIndex()
-        stopVisibleSync()
+    /** The permanent rail belongs to a query scope, not to a loaded page or scroll position. */
+    fun prepareLibraryIndex(force: Boolean = false) {
+        val active = client
+        val current = page as? PlexPage.Shelf
+        if (active == null || current == null) { dismissLibraryIndex(); return }
+        val source = libraryIndexSource
+        val sameScope = active === libraryIndexClient && source != null && sameLibraryIndexScope(source, current)
+        if (!force && libraryIndex != null && sameScope) return
+        val previous = libraryIndex?.takeIf { sameScope && it.entries.isNotEmpty() }
+        libraryIndexRequest?.cancel()
+        val generation = ++libraryIndexGeneration
         libraryIndexSource = current
         libraryIndexClient = active
-        libraryIndex = LibraryTitleIndexState(loading = true)
+        // A scheduled refresh must not remove letters or disable a focused remote-control target.
+        libraryIndex = previous?.copy(loading = false, error = null) ?: LibraryTitleIndexState(loading = true)
         libraryIndexRequest = viewModelScope.launch {
-            fun currentScope() = client === active && libraryIndexSource === current && sameLibraryIndexScope(current, page)
+            fun currentScope() = generation == libraryIndexGeneration && client === active &&
+                libraryIndexSource === current && sameLibraryIndexScope(current, page)
             try {
                 withTimeout(20_000) {
                     val snapshot = active.titleIndexSnapshot(current.library, current.contentType, current.watchFilter,
                         current.query, searchPeople = true)
                     if (!currentScope()) return@withTimeout
-                    libraryIndex = LibraryTitleIndexState(entries = snapshot.entries,
-                        notice = if (snapshot.unknownRanges.isNotEmpty()) "일부 제목은 #에서 찾을 수 있습니다." else null)
-                    val refined = active.refineTitleIndex(snapshot)
-                    if (refined != null && currentScope()) libraryIndex = LibraryTitleIndexState(entries = refined,
+                    if (previous == null || snapshot.unknownRanges.isEmpty())
+                        libraryIndex = LibraryTitleIndexState(entries = snapshot.entries,
+                            notice = if (snapshot.unknownRanges.isNotEmpty()) "일부 제목은 #에서 찾을 수 있습니다." else null)
+                    val refined = active.refineTitleIndex(snapshot) ?: snapshot.entries
+                    if (currentScope()) libraryIndex = LibraryTitleIndexState(entries = refined,
                         notice = if (refined.any { it.key == "#" }) "일부 제목은 #에서 찾을 수 있습니다." else null)
                 }
             } catch (_: TimeoutCancellationException) {
@@ -508,7 +522,10 @@ internal class PlexBrowseModel(application: Application) : AndroidViewModel(appl
         }
     }
 
+    fun retryLibraryIndex() = prepareLibraryIndex(force = true)
+
     fun dismissLibraryIndex() {
+        libraryIndexGeneration++
         libraryIndexRequest?.cancel()
         libraryIndexRequest = null
         libraryIndexSource = null
@@ -517,12 +534,12 @@ internal class PlexBrowseModel(application: Application) : AndroidViewModel(appl
     }
 
     fun jumpLibraryIndex(entry: LibraryTitleIndexEntry) {
+        if (busy) return
         val active = client ?: return
         val current = page as? PlexPage.Shelf ?: return
         val source = libraryIndexSource ?: return
         if (active !== libraryIndexClient || !sameLibraryIndexScope(source, current) ||
             entry !in libraryIndex?.entries.orEmpty() || entry.offset < 0) return
-        dismissLibraryIndex()
         val shelf = current.copy(items = emptyList(), sort = LibrarySort.TITLE_ASC,
             startOffset = entry.offset, nextOffset = entry.offset, hasMore = false,
             needsRefresh = false, personSearchIncomplete = false,
@@ -622,7 +639,7 @@ internal class PlexBrowseModel(application: Application) : AndroidViewModel(appl
         val current = page
         if (foregroundRequest?.isActive == true || busy || request?.isActive == true ||
             playbackRefresh?.isActive == true || PlaybackCompletionSignals.progressWriters.value != 0 ||
-            current is PlexPage.Login || current is PlexPage.Search || libraryIndex != null) return foregroundRequest
+            current is PlexPage.Login || current is PlexPage.Search) return foregroundRequest
         val now = SystemClock.elapsedRealtime()
         val watchAttempt = if (ongoingRequest?.isActive != true) ongoingSync.begin(now) else null
         val catalogAttempt = if (recentRequest?.isActive != true) catalogSync.begin(now) else null
@@ -658,7 +675,10 @@ internal class PlexBrowseModel(application: Application) : AndroidViewModel(appl
                                 val latest = syncLimit.withPermit {
                                     refreshPlexShelfPrefix(current) { shelf, append, limit -> readShelf(active, shelf, append, limit) }
                                 }
-                                if (client === active && page === current) page = latest
+                                if (client === active && page === current) {
+                                    page = latest
+                                    prepareLibraryIndex(force = true)
+                                }
                             }
                             is PlexPage.Detail -> if (current.item.libraryId in fresh.map { it.id }) {
                                 val latest = coroutineScope {
@@ -725,7 +745,7 @@ internal class PlexBrowseModel(application: Application) : AndroidViewModel(appl
             is PlexPage.Detail -> shown.item.libraryId !in allowed
             else -> false
         }
-        if (removed) { history.clear(); home?.let { page = it } }
+        if (removed) { dismissLibraryIndex(); history.clear(); home?.let { page = it } }
     }
 
     fun stopVisibleSync() {
@@ -800,7 +820,7 @@ internal class PlexBrowseModel(application: Application) : AndroidViewModel(appl
     }
 
     private fun runRequest(action: suspend () -> Unit) {
-        dismissLibraryIndex()
+        prepareLibraryIndex()
         stopVisibleSync()
         request?.cancel()
         error = null

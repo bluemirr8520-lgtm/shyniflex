@@ -41,7 +41,6 @@ internal fun PlexLibraryToolbar(
     onContentType: (LibraryContentType) -> Unit,
     modifier: Modifier = Modifier,
     firstControlModifier: Modifier = Modifier,
-    onIndex: (() -> Unit)? = null,
 ) {
     var menu by remember(library.id, library.isSpoiler, spoilerUnlocked) { mutableStateOf<LibraryMenu?>(null) }
     if (library.isSpoiler && !spoilerUnlocked) return
@@ -53,10 +52,6 @@ internal fun PlexLibraryToolbar(
         verticalArrangement = Arrangement.spacedBy(2.dp)) {
             TvAction("${contentType.label} ▾", firstControlModifier.testTag("library-type"), enabled = !busy) { menu = LibraryMenu.TYPE }
             TvAction("${sort.field.label} ▾", Modifier.testTag("library-sort"), enabled = !busy) { menu = LibraryMenu.SORT }
-            if (onIndex != null) TvAction("인덱스 ▾", Modifier.testTag("library-index"), enabled = !busy) {
-                menu = null
-                onIndex()
-            }
     }
     when (menu) {
         LibraryMenu.TYPE -> LibraryOptionsDialog("표시 종류",
