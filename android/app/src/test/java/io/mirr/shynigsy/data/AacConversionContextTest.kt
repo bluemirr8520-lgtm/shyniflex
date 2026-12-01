@@ -68,6 +68,7 @@ class AacConversionContextTest {
         assertEquals("h264", profile.getJSONArray("video_codecs").getJSONObject(0).getString("codec"))
         assertFalse(profile.getJSONObject("hdr").getBoolean("dolby_vision"))
         assertEquals(selection.getString("client_session_id"), converted.sessionId)
+        assertEquals(converted.sessionId, converted.url.toHttpUrl().queryParameter("client_session_id"))
         for (stage in listOf("/playback/transcode-ticket/90", "/stream-ticket/90", "/subtitles/90")) {
             val sent = request()
             assertEquals(stage, sent.requestUrl!!.encodedPath)
@@ -96,6 +97,8 @@ class AacConversionContextTest {
         assertEquals("/playback/transcode-ticket/90", request().requestUrl!!.encodedPath)
         repeat(2) { request() }
         assertEquals(3, server.requestCount); assertEquals("aac-context", refreshed.progressToken)
+        assertNotEquals(converted.sessionId, refreshed.sessionId)
+        assertEquals(refreshed.sessionId, refreshed.url.toHttpUrl().queryParameter("client_session_id"))
         assertTrue(refreshed.aacConversionContext); assertEquals(65_000L, refreshed.streamStartPositionMs)
     }
 
@@ -107,6 +110,7 @@ class AacConversionContextTest {
         assertEquals("/stream-ticket/90", request().requestUrl!!.encodedPath); request()
         assertEquals(2, server.requestCount); assertFalse(original.aacConversionContext)
         assertEquals("/stream/90", original.url.toHttpUrl().encodedPath); assertEquals(0L, original.streamStartPositionMs)
+        assertNull(original.url.toHttpUrl().queryParameter("client_session_id"))
     }
 
     @Test fun unknownAndNonEac3CodecsRetainTheExistingConversionContract() = runBlocking {

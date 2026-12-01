@@ -7,21 +7,7 @@ import java.util.UUID
 internal class PicturePresetStore(private val preferences: SharedPreferences) {
     fun readCurrent(): PictureSettings {
         val stored = preferences.all[CURRENT_KEY]
-        return if (stored == null) defaultAndroidPicture.copy(hdrStyle = true)
-        else decodePictureSettings(stored as? String, upgradeOldDefault = !preferences.contains(SELECTED_KEY),
-            enableNoiseWhenMissing = true)
-    }
-
-    /** Apply the requested 1.0.113 color defaults once, without resetting effects or saved presets. */
-    fun apply113ColorDefaultsOnce() = synchronized(lock) {
-        if (preferences.all[DEFAULT_113_MIGRATION_KEY] == true) return@synchronized
-        val previous = readCurrent()
-        val updated = defaultAndroidPicture.copy(libraryShaderId = previous.libraryShaderId,
-            darkNoise = previous.darkNoise, hdrStyle = true)
-        preferences.edit().putString(CURRENT_KEY, encodePictureSettings(updated))
-            .putBoolean(DEFAULT_113_MIGRATION_KEY, true).apply {
-                if (previous.colorsOnly() != updated.colorsOnly()) remove(SELECTED_KEY)
-            }.apply()
+        return if (stored == null) defaultAndroidPicture else decodePictureSettings(stored as? String)
     }
 
     fun writeCurrent(value: PictureSettings) = synchronized(lock) {
@@ -79,7 +65,6 @@ internal class PicturePresetStore(private val preferences: SharedPreferences) {
         const val CURRENT_KEY = "picture_settings_v1"
         const val PRESETS_KEY = "picture_presets_v1"
         const val SELECTED_KEY = "picture_selected_preset_v1"
-        const val DEFAULT_113_MIGRATION_KEY = "picture_default_113_migrated_v1"
         val lock = Any()
     }
 }

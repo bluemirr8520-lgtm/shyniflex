@@ -231,6 +231,8 @@ data class PlaybackSpec(
     val multipartServerPartId: Int? = null,
     /** True only when the user did not explicitly choose a file or restart. */
     val multipartAutoResume: Boolean = false,
+    /** A manual quality choice, including original/null, survives player navigation. */
+    val qualitySelectionExplicit: Boolean = false,
 ) {
     /** Show the work name in playback controls while keeping the episode's own metadata intact. */
     val controllerTitle: String
@@ -269,6 +271,7 @@ data class PlaybackSpec(
         put("multipartServerRevision", multipartServerRevision)
         put("multipartServerPartId", multipartServerPartId)
         put("multipartAutoResume", multipartAutoResume)
+        put("qualitySelectionExplicit", qualitySelectionExplicit)
     }.toString()
 
     companion object {
@@ -312,6 +315,7 @@ data class PlaybackSpec(
                 multipartServerRevision = json.stringOrNull("multipartServerRevision"),
                 multipartServerPartId = json.intOrNull("multipartServerPartId"),
                 multipartAutoResume = json.optBoolean("multipartAutoResume"),
+                qualitySelectionExplicit = json.opt("qualitySelectionExplicit") == true,
             )
         }
     }

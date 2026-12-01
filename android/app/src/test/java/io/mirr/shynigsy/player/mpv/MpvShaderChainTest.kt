@@ -11,31 +11,29 @@ import org.junit.Test
 import org.junit.rules.TemporaryFolder
 
 class MpvShaderChainTest {
-    @Test fun hdrStyleAppliesOnlyToExplicitUnprotectedHdrAndRestoresCustomValues() {
+    @Test fun hdrAndProtectedVideoBypassPictureCorrectionsThenRestoreStoredSdrValues() {
         val saved = PictureSettings(brightness = 8, contrast = 3, saturation = 7,
-            redTone = -8, darkNoise = 2, libraryShaderId = "plezy/nvscaler", hdrStyle = true)
+            redTone = -8, darkNoise = 2, libraryShaderId = "plezy/nvscaler", balanced = true)
         val props = mutableMapOf<String, String>()
-        fun effective(eligible: Boolean = true) = hdrStylePicture(saved, hdrStyleApplies(saved, eligible, props::get))
-        assertEquals(saved, effective()) // no metadata
+        fun effective(eligible: Boolean = true) = effectiveMpvPictureSettings(saved, eligible, props::get)
+        assertEquals(saved, effective())
+        assertFalse(mpvBalancedSdrApplies(true, true, props::get)) // unknown transfer
         props["video-params/primaries"] = "bt.2020"
         props["video-params/colormatrix"] = "bt.2020-ncl"
         props["video-params/gamma"] = "pq"
-        assertEquals(saved.copy(brightness = 5, contrast = 0, saturation = -15), effective())
-        assertEquals(saved, effective(false)) // protected, unavailable surface, or not loaded
+        assertEquals(PictureSettings(), effective())
+        assertEquals(PictureSettings(), effective(false))
         props["video-params/gamma"] = "hlg"
-        assertEquals(saved.copy(brightness = 5, contrast = 0, saturation = -15), effective())
+        assertEquals(PictureSettings(), effective())
         props["video-params/colormatrix"] = "dolbyvision"
-        assertEquals(saved, effective())
-        props["video-params/colormatrix"] = "bt.2020-cl"
-        assertEquals(saved.copy(brightness = 5, contrast = 0, saturation = -15), effective())
         props["video-params/gamma"] = "bt.1886"
-        assertEquals(saved, effective()) // HDR to SDR
-        props.remove("video-params/colormatrix")
-        props["video-params/gamma"] = "pq"
-        assertEquals(saved, effective()) // next file / incomplete metadata
-        props["video-params/colormatrix"] = "bt.2020-ncl"
-        assertEquals(saved.copy(brightness = 5, contrast = 0, saturation = -15), effective())
-        assertFalse(hdrStyleApplies(saved.copy(hdrStyle = false), true, props::get))
+        assertEquals(PictureSettings(), effective()) // Dolby Vision independently disables corrections
+        props["video-params/colormatrix"] = "bt.709"
+        props["video-params/primaries"] = "bt.709"
+        assertEquals(saved, effective())
+        assertTrue(mpvBalancedSdrApplies(true, true, props::get))
+        assertEquals(PictureSettings(), effective(false))
+        assertEquals(saved, effective()) // bypass never rewrites the saved settings
     }
     @get:Rule val folder = TemporaryFolder()
     private val first = "shaders/plezy/anime4k/first.glsl"
@@ -78,34 +76,73 @@ class MpvShaderChainTest {
         assertEquals(0, sdrDarkNoise(2, props::get))
     }
 
-    @Test fun hdrNoiseRequiresAnExplicitKnownTransferAndBt2020Primaries() {
+    @Test fun balancedAndNoiseWaitForKnownSdrAndNeverRunOnHdrOrProtectedFrames() {
         val props = mutableMapOf("video-params/gamma" to "pq")
-        assertNull(darkNoiseTransfer(1, props::get))
-        props["video-params/primaries"] = "bt.2020"
-        assertEquals(DarkNoiseTransfer.PQ, darkNoiseTransfer(1, props::get))
-        props["video-params/gamma"] = "hlg"
-        assertEquals(DarkNoiseTransfer.HLG, darkNoiseTransfer(2, props::get))
-        assertNull(darkNoiseTransfer(0, props::get))
-        props["video-params/gamma"] = "unknown"
-        assertNull(darkNoiseTransfer(1, props::get))
+        for (gamma in listOf("pq", "hlg", "unknown", "v-log")) {
+            props["video-params/gamma"] = gamma
+            assertFalse(mpvBalancedSdrApplies(true, true, props::get))
+            assertEquals(0, sdrDarkNoise(2, props::get))
+        }
         props["video-params/gamma"] = "bt.1886"
-        assertNull(darkNoiseTransfer(1, props::get))
         props["video-params/primaries"] = "bt.709"
-        assertEquals(DarkNoiseTransfer.SDR, darkNoiseTransfer(1, props::get))
+        assertTrue(mpvBalancedSdrApplies(true, true, props::get))
+        assertFalse(mpvBalancedSdrApplies(true, false, props::get))
+        assertFalse(mpvBalancedSdrApplies(false, true, props::get))
+        props["video-params/primaries"] = "bt.2020"
+        assertFalse(mpvBalancedSdrApplies(true, true, props::get))
+        props.remove("video-params/primaries")
+        props["video-params/colormatrix"] = "dolbyvision"
+        assertFalse(mpvBalancedSdrApplies(true, true, props::get))
+        assertEquals(0, sdrDarkNoise(2, props::get))
+        props.clear()
+        assertFalse(mpvBalancedSdrApplies(true, true, props::get))
     }
 
-    @Test fun changingHdrTransferReplacesTheOldShaderAndPreservesThePreset() {
+    @Test fun noiseAndBalancedUseOneFiveSampleShaderAndCanBeDisabledIndependently() {
         val chain = newChain()
         try {
             chain.select("single"); next().invoke()
             val preset = applied.last().single()
-            chain.setDarkNoise(1, DarkNoiseTransfer.PQ); next().invoke()
-            assertTrue(applied.last().first().readText().contains("PQ BT.2020"))
-            chain.setDarkNoise(1, DarkNoiseTransfer.HLG)
-            assertEquals(listOf(preset), applied.last()) // no PQ shader on an HLG frame
-            next().invoke()
-            assertTrue(applied.last().first().readText().contains("HLG BT.2020"))
+            chain.setDarkNoise(0, balanced = true); next().invoke()
+            val balancedOnly = applied.last().first()
+            assertEquals(listOf(balancedOnly, preset), applied.last())
+            val source = balancedOnly.readText()
+            assertEquals(1, Regex("HOOKED_tex\\(").findAll(source).count())
+            assertEquals(4, Regex("HOOKED_texOff\\(").findAll(source).count())
+            assertTrue(source.contains("dark * 0.0"))
+            assertTrue(source.contains("balancedSdr(filtered, left, right, up, down)"))
+            assertTrue(source.contains("return vec4(filtered, c.a)"))
+            chain.setDarkNoise(1, balanced = true); next().invoke()
+            assertEquals(2, applied.last().size)
+            assertNotEquals(balancedOnly, applied.last().first())
+            assertTrue(applied.last().first().readText().contains("dark * 0.40"))
+            chain.setDarkNoise(1, balanced = false); next().invoke()
+            assertEquals(2, applied.last().size)
+            assertFalse(applied.last().first().readText().contains("balancedSdr("))
             chain.setDarkNoise(0)
+            assertEquals(listOf(preset), applied.last())
+        } finally { chain.close() }
+    }
+
+    @Test fun aStaleBalancedJobCannotReplaceANewerIdenticalChoiceOrRestoreDisabledFilters() {
+        val chain = newChain()
+        try {
+            chain.select("single"); next().invoke()
+            val preset = applied.last().single()
+            chain.setDarkNoise(0, balanced = true)
+            val first = next()
+            chain.setDarkNoise(1, balanced = true)
+            val middle = next()
+            chain.setDarkNoise(0, balanced = true)
+            val latest = next()
+            first(); middle()
+            assertEquals(listOf(preset), applied.last())
+            latest()
+            assertEquals(2, applied.last().size)
+            chain.setDarkNoise(2, balanced = true)
+            val pending = next()
+            chain.setDarkNoise(0, balanced = false)
+            pending()
             assertEquals(listOf(preset), applied.last())
         } finally { chain.close() }
     }

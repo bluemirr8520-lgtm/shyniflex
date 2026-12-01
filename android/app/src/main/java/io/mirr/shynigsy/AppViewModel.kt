@@ -2265,12 +2265,18 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             if (!current() || active.token != account) return
             removeLocalHomeCard(item)
         }
-        val playback = resolved.copy(sourceItem = resolved.sourceItem ?: item, navigationQuery = navigationQuery,
+        val prepared = resolved.copy(sourceItem = resolved.sourceItem ?: item, navigationQuery = navigationQuery,
+            resumeMs = if (startOver) 0 else resolved.resumeMs,
             multipartAutoResume = item.type == "movie" && !startOver && !explicitFile && item.navigationPartId == null)
+        val playback = applyPlaybackNetworkQuality(prepared, currentPlaybackNetwork(getApplication())) { source, height, position ->
+            active.convertPlayback(source, height, position)
+        }
+        currentCoroutineContext().ensureActive()
+        if (!current() || active.token != account) return
         playbackOwner = HomeContinueOwner(active, active.token)
         lastPlaybackItem = playback.sourceItem
         playbackGrantRevision = SpoilerAccessRegistry.changes.value
-        mutableState.update { it.copy(playback = if (startOver) playback.copy(resumeMs = 0) else playback) }
+        mutableState.update { it.copy(playback = playback) }
     }
 
     fun consumePlayback() { mutableState.update { it.copy(playback = null) } }

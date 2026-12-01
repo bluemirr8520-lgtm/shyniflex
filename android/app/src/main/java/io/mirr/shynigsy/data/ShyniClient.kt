@@ -3113,7 +3113,8 @@ class ShyniClient(
         } }
         val progress = progressObservation.first
         val streamUrl = if (mode != null) {
-            val parameters = mutableListOf("ticket=${encode(ticket)}", "mode=${encode(mode)}")
+            val parameters = mutableListOf("ticket=${encode(ticket)}", "mode=${encode(mode)}",
+                "client_session_id=${encode(sessionId)}")
             transcode?.intOrNull("max_height")?.let { parameters += "max_height=$it" }
             if (transcode != null && !transcode.isNull("audio_stream_index")) parameters += "audio_stream_index=${transcode.optInt("audio_stream_index")}"
             absoluteUrl("/transcode/$selectedPart?${parameters.joinToString("&")}")
@@ -3344,6 +3345,10 @@ class ShyniClient(
         val source = if (mode == "video" && isEac3Codec(current.selectedAudioCodec)) {
             aacVideoConversionContext(current, maxHeight ?: 1080, audioStreamIndex, requireAuthorization)
         } else current
+        // A fresh AAC/PIN decision owns its session. Other transport replacements
+        // deliberately rotate it; the stream and presence reports must use that SAME ID.
+        val sessionId = (if (preserveSessionId || source !== current) source.sessionId else null)
+            ?: UUID.randomUUID().toString()
         val selectedAudio = if (source.aacConversionContext && mode == "video") source.selectedAudioStreamIndex else audioStreamIndex
         val position = positionMs.coerceAtLeast(0).let {
             if (current.durationMs > 0) it.coerceAtMost(current.durationMs) else it
@@ -3389,7 +3394,8 @@ class ShyniClient(
         } }
         currentCoroutineContext().ensureActive(); requireAuthorization()
         val streamUrl = if (transcodeTicket != null) {
-            val parameters = mutableListOf("ticket=${encode(transcodeTicket)}", "mode=${encode(mode!!)}", "start_ms=$position")
+            val parameters = mutableListOf("ticket=${encode(transcodeTicket)}", "mode=${encode(mode!!)}", "start_ms=$position",
+                "client_session_id=${encode(sessionId)}")
             maxHeight?.let { parameters += "max_height=$it" }
             musicBitrateKbps?.let { parameters += "bitrate_kbps=$it" }
             selectedAudio?.let { parameters += "audio_stream_index=$it" }
@@ -3399,12 +3405,13 @@ class ShyniClient(
         return source.copy(
             url = streamUrl, headers = emptyMap(), libraryId = viewId, viewItemId = viewItemId,
             resumeMs = position, subtitles = subtitles.orEmpty(), subtitlesPending = subtitles == null,
-            sessionId = if (preserveSessionId || source !== current) source.sessionId else UUID.randomUUID().toString(),
+            sessionId = sessionId,
             decision = when (mode) { "video" -> "video_transcode"; "audio", "music" -> "audio_transcode"; "remux" -> "direct_stream"; else -> "direct_play" },
             selectedAudioStreamIndex = selectedAudio,
             selectedAudioStreamOrdinal = if (mode == null) null else 0,
             sourceItem = current.sourceItem?.copy(libraryId = viewId, viewItemId = viewItemId, resumeMs = position),
             conversionHeight = if (mode == "video") maxHeight else null,
+            qualitySelectionExplicit = current.qualitySelectionExplicit,
             streamStartPositionMs = if (mode == null) 0 else position,
             aacConversionContext = mode == "video" && source.aacConversionContext,
         )

@@ -270,6 +270,8 @@ class SpoilerClientTest {
             assertEquals(501, refreshed.viewItemId)
             assertEquals("fresh-context", refreshed.progressToken)
             assertEquals(decision.getString("client_session_id"), refreshed.sessionId)
+            assertEquals(if (mode == null) null else refreshed.sessionId,
+                refreshed.url.toHttpUrl().queryParameter("client_session_id"))
             assertNotEquals("old-session", refreshed.sessionId)
             assertEquals(45_000L, refreshed.resumeMs)
             assertEquals(5, refreshed.selectedAudioStreamIndex)
@@ -319,6 +321,7 @@ class SpoilerClientTest {
         requests.drop(2).forEach { assertTrue(it.path!!.contains("playback_context_token=fresh-aac-context")) }
         assertEquals("fresh-aac-context", refreshed.progressToken)
         assertEquals(selection.getString("client_session_id"), refreshed.sessionId)
+        assertEquals(refreshed.sessionId, refreshed.url.toHttpUrl().queryParameter("client_session_id"))
         assertTrue(refreshed.aacConversionContext)
         assertEquals(5, refreshed.selectedAudioStreamIndex)
         assertEquals(45_000L, refreshed.resumeMs)

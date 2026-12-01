@@ -2,6 +2,7 @@ package io.mirr.shynigsy.player.mpv
 
 import io.mirr.shynigsy.player.RED_TONE_RANGE
 import io.mirr.shynigsy.player.PictureSettings
+import io.mirr.shynigsy.player.BALANCED_SDR_GLSL
 import java.io.File
 import java.io.IOException
 import java.io.InputStream
@@ -18,15 +19,17 @@ import java.util.concurrent.atomic.AtomicLong
 internal const val PLEZY_NVSCALER_ID = "plezy/nvscaler"
 private val sdrTransfers = setOf("bt.1886", "bt.709", "srgb", "gamma1.8", "gamma2.0", "gamma2.2", "gamma2.4", "gamma2.6", "gamma2.8", "prophoto")
 
-/** Only use the HDR look when colour metadata is explicit and the stream is unprotected.
- * Unknown and explicitly reported Dolby Vision matrices keep the user's stored values. */
-internal fun hdrStyleApplies(settings: PictureSettings, eligible: Boolean, property: (String) -> String?): Boolean =
-    settings.hdrStyle && eligible && property("video-params/gamma") in setOf("pq", "hlg") &&
-        property("video-params/primaries") == "bt.2020" &&
-        property("video-params/colormatrix") in setOf("bt.2020-ncl", "bt.2020-cl")
+/** HDR retains mpv's normal color processing, without app-authored picture corrections. */
+internal fun mpvHdrVideo(property: (String) -> String?): Boolean =
+    property("video-params/gamma") in setOf("pq", "hlg") ||
+        property("video-params/colormatrix") == "dolbyvision"
 
-internal fun hdrStylePicture(settings: PictureSettings, active: Boolean): PictureSettings =
-    if (active) settings.copy(brightness = 5, contrast = 0, saturation = -15) else settings
+internal fun effectiveMpvPictureSettings(settings: PictureSettings, eligible: Boolean,
+    property: (String) -> String?): PictureSettings =
+    if (eligible && !mpvHdrVideo(property)) settings else PictureSettings()
+
+internal fun mpvBalancedSdrApplies(requested: Boolean, eligible: Boolean, property: (String) -> String?): Boolean =
+    requested && eligible && sdrRedTone(1, property) > 0
 
 /** Plezy skips NVScaler when decoded HDR colour information becomes available. Retain the requested
  * preset in preferences so a subsequent SDR title automatically restores it. */
@@ -42,7 +45,7 @@ internal fun effectivePlezyShader(requested: String?, property: (String) -> Stri
 internal fun sdrRedTone(requested: Int, property: (String) -> String?): Int {
     if (requested == 0) return 0
     val gamma = property("video-params/gamma") ?: return 0
-    if (gamma !in sdrTransfers) return 0
+    if (gamma !in sdrTransfers || mpvHdrVideo(property)) return 0
     if (property("video-params/primaries").orEmpty().contains("bt.2020") ||
         property("video-params/colormatrix").orEmpty().contains("bt.2020")) return 0
     return requested.coerceIn(RED_TONE_RANGE)
@@ -52,86 +55,36 @@ internal fun sdrRedTone(requested: Int, property: (String) -> String?): Int {
 internal fun sdrDarkNoise(requested: Int, property: (String) -> String?): Int =
     sdrRedTone(requested.coerceIn(0, 2), property)
 
-internal enum class DarkNoiseTransfer { SDR, PQ, HLG }
-
-/** Select HDR math only with an explicit known transfer and BT.2020 primaries. */
-internal fun darkNoiseTransfer(requested: Int, property: (String) -> String?): DarkNoiseTransfer? {
-    if (requested <= 0) return null
-    val gamma = property("video-params/gamma") ?: return null
-    if (gamma in sdrTransfers) return DarkNoiseTransfer.SDR.takeIf { sdrDarkNoise(requested, property) > 0 }
-    if (property("video-params/primaries")?.contains("bt.2020") != true) return null
-    return when (gamma) { "pq" -> DarkNoiseTransfer.PQ; "hlg" -> DarkNoiseTransfer.HLG; else -> null }
-}
-
 /** A light, edge-aware spatial filter. It does not average consecutive frames. */
-internal fun darkNoiseShaderSource(level: Int, transfer: DarkNoiseTransfer = DarkNoiseTransfer.SDR): String {
-    val strength = if (level.coerceIn(1, 2) == 1) "0.40" else "0.70"
-    if (transfer != DarkNoiseTransfer.SDR) return hdrDarkNoiseShaderSource(strength, transfer)
+internal fun darkNoiseShaderSource(level: Int, balanced: Boolean = false): String {
+    val strength = when (level.coerceIn(0, 2)) { 1 -> "0.40"; 2 -> "0.70"; else -> "0.0" }
+    val balancedFunctions = if (balanced) BALANCED_SDR_GLSL else ""
+    val balancedOutput = if (balanced) "filtered = balancedSdr(filtered, left, right, up, down);" else ""
     return """//!HOOK MAIN
         |//!BIND HOOKED
         |//!DESC SDR dark-area spatial noise reduction
+        |$balancedFunctions
         |float luminance(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }
-        |vec4 sampleNeighbor(vec2 off, float center) {
-        |    vec3 n = HOOKED_texOff(off).rgb;
+        |vec4 sampleNeighbor(vec3 n, float center) {
         |    float weight = 1.0 - smoothstep(0.015, 0.09, abs(luminance(n) - center));
         |    return vec4(n * weight, weight);
         |}
         |vec4 hook() {
         |    vec4 c = HOOKED_tex(HOOKED_pos);
+        |    vec3 left = HOOKED_texOff(vec2(-1.0, 0.0)).rgb;
+        |    vec3 right = HOOKED_texOff(vec2(1.0, 0.0)).rgb;
+        |    vec3 up = HOOKED_texOff(vec2(0.0, -1.0)).rgb;
+        |    vec3 down = HOOKED_texOff(vec2(0.0, 1.0)).rgb;
         |    float y = luminance(c.rgb);
         |    vec4 sum = vec4(c.rgb * 2.0, 2.0);
-        |    sum += sampleNeighbor(vec2(-1.0, 0.0), y);
-        |    sum += sampleNeighbor(vec2(1.0, 0.0), y);
-        |    sum += sampleNeighbor(vec2(0.0, -1.0), y);
-        |    sum += sampleNeighbor(vec2(0.0, 1.0), y);
+        |    sum += sampleNeighbor(left, y);
+        |    sum += sampleNeighbor(right, y);
+        |    sum += sampleNeighbor(up, y);
+        |    sum += sampleNeighbor(down, y);
         |    float dark = 1.0 - smoothstep(0.10, 0.38, y);
-        |    return vec4(mix(c.rgb, sum.rgb / sum.a, dark * $strength), c.a);
-        |}
-    """.trimMargin()
-}
-
-/** HDR RGB arrives at MAIN before linearization. Decode solely to classify shadows;
- * blend original extended RGB values without clamping them or touching alpha. */
-private fun hdrDarkNoiseShaderSource(strength: String, transfer: DarkNoiseTransfer): String {
-    val conversion = when (transfer) {
-        DarkNoiseTransfer.PQ -> """vec3 decodeForShadows(vec3 c) {
-            |    vec3 p = pow(clamp(c, 0.0, 1.0), vec3(1.0 / 78.84375));
-            |    return 10000.0 * pow(max(p - 0.8359375, vec3(0.0)) /
-            |        max(18.8515625 - 18.6875 * p, vec3(0.000001)), vec3(1.0 / 0.1593017578125));
-            |}""".trimMargin()
-        DarkNoiseTransfer.HLG -> """vec3 decodeForShadows(vec3 c) {
-            |    vec3 v = clamp(c, 0.0, 1.0);
-            |    vec3 lo = v * v / 3.0;
-            |    vec3 hi = (exp((v - 0.55991073) / 0.17883277) + 0.28466892) / 12.0;
-            |    return mix(lo, hi, step(vec3(0.5), v));
-            |}""".trimMargin()
-        DarkNoiseTransfer.SDR -> error("HDR transfer required")
-    }
-    // PQ uses absolute cd/m²; HLG is relative scene light and needs no assumed display peak.
-    val range = if (transfer == DarkNoiseTransfer.PQ) "0.5, 15.0" else "0.004, 0.04"
-    return """//!HOOK MAIN
-        |//!BIND HOOKED
-        |//!DESC ${transfer.name} BT.2020 dark-area spatial noise reduction
-        |$conversion
-        |const vec3 bt2020 = vec3(0.2627, 0.6780, 0.0593);
-        |float encodedLuma(vec3 c) { return dot(c, bt2020); }
-        |vec4 sampleNeighbor(vec2 off, float center) {
-        |    vec3 n = HOOKED_texOff(off).rgb;
-        |    float weight = 1.0 - smoothstep(0.008, 0.04, abs(encodedLuma(n) - center));
-        |    return vec4(n * weight, weight);
-        |}
-        |vec4 hook() {
-        |    vec4 c = HOOKED_tex(HOOKED_pos);
-        |    float y = dot(decodeForShadows(c.rgb), bt2020);
-        |    float dark = 1.0 - smoothstep($range, y);
-        |    if (dark <= 0.0) return c;
-        |    float encoded = encodedLuma(c.rgb);
-        |    vec4 sum = vec4(c.rgb * 2.0, 2.0);
-        |    sum += sampleNeighbor(vec2(-1.0, 0.0), encoded);
-        |    sum += sampleNeighbor(vec2(1.0, 0.0), encoded);
-        |    sum += sampleNeighbor(vec2(0.0, -1.0), encoded);
-        |    sum += sampleNeighbor(vec2(0.0, 1.0), encoded);
-        |    return vec4(mix(c.rgb, sum.rgb / sum.a, dark * $strength), c.a);
+        |    vec3 filtered = mix(c.rgb, sum.rgb / sum.a, dark * $strength);
+        |    $balancedOutput
+        |    return vec4(filtered, c.a);
         |}
     """.trimMargin()
 }
@@ -165,7 +118,8 @@ internal class MpvShaderChain(
     private var tone: File? = null
     private var noise: File? = null
     private var noiseValue = 0
-    private var noiseTransfer = DarkNoiseTransfer.SDR
+    private var noiseBalanced = false
+    private var noiseGeneration = 0L
     private var noisePending: Future<*>? = null
     private var omitNoise = false
     private var toneValue = 0
@@ -258,27 +212,28 @@ internal class MpvShaderChain(
         }
     }
 
-    fun setDarkNoise(value: Int, transfer: DarkNoiseTransfer = DarkNoiseTransfer.SDR) {
+    fun setDarkNoise(value: Int, balanced: Boolean = false) {
         val requested = value.coerceIn(0, 2)
-        if (closed || (requested == noiseValue && transfer == noiseTransfer)) return
+        if (closed || (requested == noiseValue && balanced == noiseBalanced)) return
         noiseValue = requested
-        noiseTransfer = transfer
+        noiseBalanced = balanced
+        val ticket = ++noiseGeneration
         omitNoise = false
         noisePending?.cancel(true)
-        // Never display the previous transfer's shader on a new color mode.
+        // Clear the previous spatial filter before an off/HDR transition or a new request.
         noise = null
         apply()
-        if (requested == 0) {
+        if (requested == 0 && !balanced) {
             return
         }
         noisePending = worker.submit {
             val file = try {
-                extracted.getOrPut("dark-noise:$requested:$transfer") {
-                    store(darkNoiseShaderSource(requested, transfer).toByteArray(Charsets.UTF_8))
+                extracted.getOrPut("dark-noise:$requested:$balanced") {
+                    store(darkNoiseShaderSource(requested, balanced).toByteArray(Charsets.UTF_8))
                 }
             } catch (_: IOException) { null }
             post {
-                if (!closed && requested == noiseValue && transfer == noiseTransfer) {
+                if (!closed && ticket == noiseGeneration && requested == noiseValue && balanced == noiseBalanced) {
                     noise = file
                     apply()
                     if (file == null) noiseUnavailable()

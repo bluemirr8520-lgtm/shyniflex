@@ -39,45 +39,68 @@ class PictureSettingsDialogTest {
     private var originalTouchMode = true
     private var changedInputMode = false
 
-    @Test fun activeHdrStyleShowsEffectiveValuesAndRequiresTurningItOffBeforeManualEditing() {
-        current = PictureSettings(brightness = 8, contrast = 2, saturation = 3, redTone = -8,
-            darkNoise = 2, hdrStyle = true)
-        scenario.onActivity { activity ->
-            helper = PictureSettingsDialog(activity, false, store, { current }, { value ->
-                current = value; store.writeCurrent(value)
-            }, hdrStyleActive = { current.hdrStyle })
-            helper.show()
-            for (tag in listOf("picture-brightness", "picture-contrast", "picture-saturation", "picture-red-tone")) {
-                assertFalse(view(tag).isEnabled)
-            }
-        }
-        click("picture-hdr-style")
+    @Test fun balancedTogglePreservesManualValuesAndSavedPresets() {
+        current = PictureSettings(8, 2, 3, libraryShaderId = "plezy/nvscaler", redTone = -8, darkNoise = 2)
+        val original = current
+        val saved = store.save("보관할 설정", current)
+        store.writeCurrent(current)
+        show()
         scenario.onActivity {
-            assertFalse(current.hdrStyle)
-            assertEquals(8, current.brightness)
-            assertEquals(2, current.contrast)
-            assertEquals(3, current.saturation)
-            assertEquals(2, current.darkNoise)
-            assertTrue(view("picture-brightness").isEnabled)
+            assertNull(helper.dialog.window!!.decorView.findViewWithTag<View>("picture-hdr-style"))
+        }
+        click("picture-balanced")
+        scenario.onActivity {
+            assertEquals(original.copy(balanced = true), current)
+            assertEquals(current, store.readCurrent())
+            assertEquals(listOf(saved), store.list())
+            assertTrue(view("picture-balanced").hasFocus())
+        }
+        click("picture-balanced")
+        scenario.onActivity { assertEquals(original, current) }
+    }
+
+    @Test fun optimizedDefaultAndOriginalResetRequireExplicitActionsAndKeepSavedPresets() {
+        current = PictureSettings(20, -3, 10, libraryShaderId = "plezy/nvscaler", redTone = -8, darkNoise = 2)
+        val original = current
+        val saved = store.save("사용자 설정", current)
+        store.writeCurrent(current)
+        show()
+        scenario.onActivity {
+            assertEquals(original, current)
+            assertTrue(applied.isEmpty())
+        }
+        click("picture-optimized-default")
+        scenario.onActivity {
+            assertEquals(PictureSettings(balanced = true), current)
+            assertEquals(defaultAndroidPicture, store.readCurrent())
+            assertEquals(listOf(saved), store.list())
+            assertTrue(view("picture-optimized-default").hasFocus())
+        }
+        click("picture-reset")
+        scenario.onActivity {
+            assertEquals(PictureSettings(), current)
+            assertEquals("builtin_original", store.currentPreset()?.id)
+            assertEquals(listOf(saved), store.list())
         }
     }
 
-    @Test fun changingHdrStylePreservesTheSelectedColorPresetAndNoise() {
-        val preset = lgInspiredPicturePresets().first { it.id == "lg_filmmaker" }
-        current = preset.settings.copy(darkNoise = 2, hdrStyle = true)
-        store.writeCurrent(current)
-        assertTrue(store.selectAppliedPreset(preset.id, current))
-        scenario.onActivity { activity ->
-            helper = PictureSettingsDialog(activity, false, store, { current }, { value ->
-                current = value; store.writeCurrent(value)
-            }, hdrStyleActive = { current.hdrStyle })
-            helper.show()
-        }
-        click("picture-hdr-style")
+    @Test fun applyingSavedBalancedLookRestoresItAfterDialogReopen() {
+        val saved = store.save("균형 설정", PictureSettings(3, 4, -2, balanced = true))
+        show()
+        click("picture-presets")
+        click("picture-custom-${saved.id}")
+        click("picture-apply")
         scenario.onActivity {
-            assertFalse(current.hdrStyle)
-            assertEquals(2, current.darkNoise)
-            assertEquals(preset.id, store.currentPreset(current)?.id)
+            assertEquals(saved.settings, current)
+            assertEquals(saved, store.currentPreset())
+            helper.dismiss()
+            current = PicturePresetStore(preferences).readCurrent()
+        }
+        show()
+        scenario.onActivity {
+            assertEquals(saved.settings, current)
+            assertEquals("균형 보정 · 켬", (view("picture-balanced") as TextView).text.toString())
+            assertEquals(saved, PicturePresetStore(preferences).currentPreset())
         }
     }
 
@@ -85,7 +108,8 @@ class PictureSettingsDialogTest {
     @Before fun launchIsolatedApplication() {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val context = instrumentation.targetContext
-        assertEquals("Only the isolated QA application may show picture fixtures", "io.mirr.shyniflex.spoilerqa", context.packageName)
+        assertTrue("Only an isolated QA application may show picture fixtures", context.packageName in setOf(
+            "io.mirr.shyniflex.spoilerqa", "io.mirr.shyniflex.plex.spoilerqa", "io.mirr.shyniflex.plex.renewed.spoilerqa"))
         preferences = context.getSharedPreferences("picture-dialog-fixture", Context.MODE_PRIVATE)
         preferences.edit().clear().commit()
         store = PicturePresetStore(preferences)
@@ -133,11 +157,11 @@ class PictureSettingsDialogTest {
         press(KeyEvent.KEYCODE_DPAD_LEFT)
         scenario.onActivity { assertEquals(-1, current.redTone) }
         press(KeyEvent.KEYCODE_DPAD_DOWN)
-        scenario.onActivity { assertTrue(view("picture-hdr-style").hasFocus()) }
-        press(KeyEvent.KEYCODE_DPAD_DOWN)
         scenario.onActivity { assertTrue(view("picture-library").hasFocus()) }
         press(KeyEvent.KEYCODE_DPAD_DOWN)
         scenario.onActivity { assertTrue(view("picture-dark-noise").hasFocus()) }
+        press(KeyEvent.KEYCODE_DPAD_DOWN)
+        scenario.onActivity { assertTrue(view("picture-optimized-default").hasFocus()) }
         press(KeyEvent.KEYCODE_DPAD_DOWN)
         scenario.onActivity { assertTrue(view("picture-reset").hasFocus()) }
     }
@@ -178,7 +202,7 @@ class PictureSettingsDialogTest {
         val baseline = PictureSettings(brightness = 5, saturation = 8)
         val scaler = "plezy/nvscaler"
         val denoise = "plezy/artcnn_c4f16_dn"
-        assertEquals(defaultAndroidPicture.copy(hdrStyle = true), store.readCurrent())
+        assertEquals(defaultAndroidPicture, store.readCurrent())
         current = baseline
         store.writeCurrent(baseline)
         show(television = false)

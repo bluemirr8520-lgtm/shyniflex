@@ -37,9 +37,10 @@ internal fun exoEmbeddedSubtitle(subtitle: SubtitleTrack): Boolean = subtitle.is
 internal fun requiresMpvForEmbeddedTextResume(subtitles: List<SubtitleTrack>, positionMs: Long): Boolean =
     positionMs > 0 && subtitles.any { exoEmbeddedSubtitle(it) && exoNativeSubtitleKind(it.format) in setOf("srt", "vtt") }
 
-/** Ignore in-band text only when explicitly disabled or replaced by a verified overlay. */
-internal fun manualExoMayIgnoreInBandText(subtitlesEnabled: Boolean, manuallySelected: Boolean,
-    verifiedOverlay: Boolean): Boolean = if (subtitlesEnabled) verifiedOverlay else manuallySelected
+/** Disabled text needs no native probe, whether disabled manually or by the work's default.
+ * If the subtitle policy later enables it, runtime track validation checks it again. */
+internal fun manualExoMayIgnoreInBandText(subtitlesEnabled: Boolean,
+    verifiedOverlay: Boolean): Boolean = !subtitlesEnabled || verifiedOverlay
 
 /** A candidate still requires an independent native track probe before Exo can start. */
 internal fun isPotentialExoCandidate(spec: PlaybackSpec, info: PlaybackCodecInfo?, subtitles: List<SubtitleTrack>?,
