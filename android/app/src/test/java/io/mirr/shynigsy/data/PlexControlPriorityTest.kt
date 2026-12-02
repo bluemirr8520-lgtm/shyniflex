@@ -15,8 +15,8 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class PlexControlPriorityTest {
-    @Test fun playbackStateAndWatchedWritesBypassFourSlowCatalogRequests() = runBlocking {
-        val blocked = CountDownLatch(4)
+    @Test fun playbackStateAndWatchedWritesBypassRunningAndQueuedCatalogRequests() = runBlocking {
+        val blocked = CountDownLatch(2)
         val release = CountDownLatch(1)
         val writes = AtomicInteger()
         MockWebServer().use { server ->

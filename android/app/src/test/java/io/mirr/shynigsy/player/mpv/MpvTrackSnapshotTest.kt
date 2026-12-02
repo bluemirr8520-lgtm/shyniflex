@@ -4,6 +4,18 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class MpvTrackSnapshotTest {
+    @Test fun liveHandoffCountsTheMovieWithoutCountingItsUnselectedCover() {
+        val movie = """{"id":1,"type":"video","codec":"hevc","selected":true}"""
+        val cover = """{"id":2,"type":"video","albumart":true,"selected":false}"""
+        fun evidence(rows: String) = MpvTrackSnapshot.manualExoEvidence(
+            rows, emptyList(), null, null, ignoreText = true, allowUnselectedAlbumArt = true)
+        assertEquals(MpvManualExoEvidence(false), evidence("[$movie,$cover]"))
+        assertNull(evidence("[$cover]"))
+        assertNull(evidence("[$movie,${cover.replace("albumart", "image")}]"))
+        assertNull(evidence("[$movie,${cover.replace("false", "true")}]"))
+        assertNull(MpvTrackSnapshot.manualExoEvidence("[$movie,$cover]", emptyList(), null, null, ignoreText = true))
+    }
+
     @Test fun manualEvidenceMayIgnoreOnlyUnneededTextAndStillChecksAudio() {
         val video = """{"id":1,"type":"video","codec":"h264","selected":true}"""
         val audio = """{"id":2,"type":"audio","codec":"aac","ff-index":1,"selected":true}"""

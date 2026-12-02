@@ -1,10 +1,48 @@
 package io.mirr.shynigsy.player
 
 import io.mirr.shynigsy.data.SubtitleTrack
+import io.mirr.shynigsy.player.subtitles.ManualSubtitleCue
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.Locale
+
+internal data class LiveSubripIdentity(val streamIndex: Int?, val trackNumber: Int?, val onlySubrip: Boolean) {
+    fun resolve(formatIds: List<String?>): Int? {
+        if (trackNumber != null) return formatIds.indices.singleOrNull { formatIds[it] == trackNumber.toString() }
+        return formatIds.indices.singleOrNull().takeIf { onlySubrip }
+    }
+}
+internal data class LiveSubripHandoff(val identity: LiveSubripIdentity, val hasAudio: Boolean, val cue: ManualSubtitleCue?)
+
+internal fun nativeSubripMatchesServerChoice(identity: LiveSubripIdentity, selectedId: Int?,
+    tracks: List<SubtitleTrack>): Boolean {
+    if (selectedId == null) return true
+    val track = tracks.singleOrNull { it.id == selectedId } ?: return false
+    return track.source?.lowercase(Locale.ROOT) in setOf("embedded", "internal") &&
+        manualEmbeddedTextKind(track.format) == "srt" && track.streamIndex?.let { it >= 0 } == true &&
+        track.streamIndex == identity.streamIndex
+}
+
+
+/** The native MKV demuxer's src-id is the Matroska TrackNumber. Other demuxers
+ * can use a different ID, so require a unique SubRip track at both ends there. */
+internal fun selectedLiveSubrip(raw: String?, nativeMkv: Boolean): LiveSubripIdentity? {
+    if (raw == null || raw.length > 1_048_576) return null
+    return try {
+        val tracks = JSONArray(raw)
+        if (tracks.length() !in 1..256) return null
+        val rows = (0 until tracks.length()).map { tracks.getJSONObject(it) }
+        val subs = rows.filter { it.optString("type") == "sub" }
+        val selected = subs.singleOrNull { it.opt("selected") == true } ?: return null
+        if (selected.optBoolean("external") || manualEmbeddedTextKind(selected.optString("codec")) != "srt") return null
+        val only = subs.count { !it.optBoolean("external") && manualEmbeddedTextKind(it.optString("codec")) == "srt" } == 1
+        val number = selected.manualExactNativeInt("src-id")?.takeIf { id -> nativeMkv && id > 0 &&
+            rows.count { !it.optBoolean("external") && it.manualExactNativeInt("src-id") == id } == 1 }
+        if (number == null && !only) return null
+        LiveSubripIdentity(selected.manualExactNativeInt("ff-index")?.takeIf { it >= 0 }, number, only)
+    } catch (_: org.json.JSONException) { null }
+}
 
 /** Text codecs whose selected MPV stream can be rendered from server VTT. */
 private fun manualEmbeddedTextKind(codec: String?): String? = when (codec?.trim()?.lowercase(Locale.ROOT)) {

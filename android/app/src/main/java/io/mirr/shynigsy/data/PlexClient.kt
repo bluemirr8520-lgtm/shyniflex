@@ -80,6 +80,7 @@ class PlexClient(server: String, token: String, deviceId: String) {
         expectContainer: Boolean = true,
         maximumResponseBytes: Long? = null,
         playbackControl: Boolean = false,
+        playbackPreparation: Boolean = false,
     ): JSONObject {
         val url = requireNotNull(resource(path)).newBuilder().apply {
             query.forEach { (key, value) -> addQueryParameter(key, value) }
@@ -87,7 +88,12 @@ class PlexClient(server: String, token: String, deviceId: String) {
         val request = Request.Builder().url(url).header("Accept", "application/json").apply {
             this@PlexClient.headers.forEach { (key, value) -> header(key, value) }
         }.build()
-        val call = (if (playbackControl) controlHttp else http).newCall(request)
+        val transport = when {
+            playbackControl -> controlHttp
+            playbackPreparation -> playbackHttp
+            else -> http
+        }
+        val call = transport.newCall(request)
         return suspendCancellableCoroutine { cont ->
             cont.invokeOnCancellation { call.cancel() }
             call.enqueue(object : Callback {
@@ -338,9 +344,9 @@ class PlexClient(server: String, token: String, deviceId: String) {
         return searchResults(container, term, libraries, onCatalogReady)
     }
 
-    private suspend fun metadata(id: Int): JSONObject {
+    private suspend fun metadata(id: Int, playbackPreparation: Boolean = false): JSONObject {
         val container = request("/library/metadata/$id", mapOf("includeMedia" to "1", "includeStreams" to "1",
-            "includeExternalMedia" to "1", "includeMarkers" to "1"))
+            "includeExternalMedia" to "1", "includeMarkers" to "1"), playbackPreparation = playbackPreparation)
         val row = container.rows("Metadata").firstOrNull { it.intOrNull("ratingKey") == id }
             ?: throw IOException("Plex 서버에서 작품을 찾을 수 없습니다.")
         if (row.intOrNull("librarySectionID") == null) container.intOrNull("librarySectionID")?.let { row.put("librarySectionID", it) }
@@ -555,8 +561,21 @@ class PlexClient(server: String, token: String, deviceId: String) {
     }
 
     suspend fun playback(item: MediaItem, selectedPartId: Int? = null): PlaybackSpec {
-        val row = metadata(item.id)
+        val row = metadata(item.id, playbackPreparation = true)
         return originalPlayback(row, item, selectVersion(row.rows("Media"), selectedPartId))
+    }
+
+    /** One fresh authenticated snapshot belongs only to this start, including its data-saving decision. */
+    internal suspend fun preparePlayback(item: MediaItem, selectedPartId: Int?, fromStart: Boolean,
+        network: () -> PlaybackNetwork, requireCurrent: () -> Unit = {}): PlaybackSpec {
+        val row = metadata(item.id, playbackPreparation = true)
+        requireCurrent()
+        val original = originalPlayback(row, item, selectVersion(row.rows("Media"), selectedPartId))
+        val prepared = original.copy(resumeMs = if (fromStart) 0L else original.resumeMs)
+        return applyPlaybackNetworkQuality(prepared, network()) { source, height, position ->
+            requireCurrent()
+            convertPlaybackFromMetadata(source, height, position, source.selectedAudioStreamIndex, null, row)
+        }
     }
 
     private fun selectVersion(versions: List<JSONObject>, selectedPartId: Int?): JSONObject {
@@ -629,8 +648,15 @@ class PlexClient(server: String, token: String, deviceId: String) {
         audioIndex: Int?, subtitleIndex: Int?): PlaybackSpec {
         val source = spec.sourceItem?.takeIf { it.id == spec.itemId }
             ?: throw ApiException("재생 중인 Plex 항목을 확인할 수 없습니다.")
+        val row = metadata(source.id, playbackPreparation = true)
+        return convertPlaybackFromMetadata(spec, height, positionMs, audioIndex, subtitleIndex, row)
+    }
+
+    private suspend fun convertPlaybackFromMetadata(spec: PlaybackSpec, height: Int?, positionMs: Long,
+        audioIndex: Int?, subtitleIndex: Int?, row: JSONObject): PlaybackSpec {
+        val source = spec.sourceItem?.takeIf { it.id == spec.itemId && row.intOrNull("ratingKey") == it.id }
+            ?: throw ApiException("재생 중인 Plex 항목을 확인할 수 없습니다.")
         val profile = height?.let { plexResolution(it) }
-        val row = metadata(source.id)
         val versions = row.rows("Media")
         val media = selectVersion(versions, spec.partId)
         val original = originalPlayback(row, source, media, audioIndex)
@@ -675,7 +701,7 @@ class PlexClient(server: String, token: String, deviceId: String) {
                 "add-transcode-target(type=videoProfile&context=streaming&protocol=http&container=mkv&videoCodec=h264&audioCodec=aac&subtitleCodec=srt,ass,pgs,vobsub&replace=true)",
         )
         selectedAudio?.intOrNull("id")?.let { params["audioStreamID"] = it.toString() }
-        val decision = try { request("/video/:/transcode/universal/decision", params) }
+        val decision = try { request("/video/:/transcode/universal/decision", params, playbackPreparation = true) }
             catch (error: PlexRequestException) { throw ApiException(error.message ?: "Plex 서버가 변환을 거부했습니다.", error.status) }
         val general = decision.optInt("generalDecisionCode")
         val transcode = decision.optInt("transcodeDecisionCode")
@@ -785,12 +811,14 @@ class PlexClient(server: String, token: String, deviceId: String) {
 
     private companion object {
         val http = OkHttpClient.Builder().followRedirects(false).followSslRedirects(false)
-            .dispatcher(okhttp3.Dispatcher().apply { maxRequestsPerHost = 4 })
+            .dispatcher(okhttp3.Dispatcher().apply { maxRequestsPerHost = 2 })
             .callTimeout(30, TimeUnit.SECONDS).build()
-        // Reserve one of the previous five per-host requests for playback state. A slow
-        // library scan/search must not consume the player's bounded progress-write budget.
-        // Sharing the pool preserves existing authenticated connections, not call queues.
-        val controlHttp = http.newBuilder().dispatcher(okhttp3.Dispatcher().apply {
+        // Keep five slots per origin: two browsing, two preparation, one progress.
+        // Shared connections do not make a slow library/search queue block starting a video.
+        val playbackHttp = http.newBuilder().dispatcher(okhttp3.Dispatcher(http.dispatcher.executorService).apply {
+            maxRequestsPerHost = 2
+        }).build()
+        val controlHttp = http.newBuilder().dispatcher(okhttp3.Dispatcher(http.dispatcher.executorService).apply {
             maxRequestsPerHost = 1
         }).build()
         val videoTypes = setOf("movie", "show", "season", "episode")

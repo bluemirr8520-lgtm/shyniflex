@@ -38,6 +38,9 @@ import com.google.common.util.concurrent.ListenableFuture
 import `is`.xyz.mpv.MPVLib
 import io.mirr.shynigsy.data.SubtitleTrack
 import io.mirr.shynigsy.player.BundledShaderCatalog
+import io.mirr.shynigsy.player.LiveSubripHandoff
+import io.mirr.shynigsy.player.selectedLiveSubrip
+import io.mirr.shynigsy.player.subtitles.ManualSubtitleCue
 import io.mirr.shynigsy.player.PictureSettings
 import io.mirr.shynigsy.player.mpvSelectedEmbeddedTextMatches
 import java.io.File
@@ -551,6 +554,25 @@ class MpvPlayer(
         mpvSelectedEmbeddedTextMatches(MPVLib.getPropertyString("track-list"), track)
 
     /** A finite, seekable header-indexed original; never infer this from its URL suffix. */
+    internal fun liveSubripHandoff(rejected: (String) -> Unit): LiveSubripHandoff? {
+        fun reject(reason: String): LiveSubripHandoff? { rejected(reason); return null }
+        if (!hasFixedTrackHeaders()) return reject("source_headers")
+        val rows = MPVLib.getPropertyString("track-list")
+        val identity = selectedLiveSubrip(rows, nativeMkv = MPVLib.getPropertyString("file-format") == "mkv")
+            ?: return reject("native_text_identity")
+        val tracks = MpvTrackSnapshot.manualExoEvidence(rows, emptyList(), selectedAudioStreamIndex(), null,
+            ignoreText = true, allowUnselectedAlbumArt = true) ?: return reject("native_av_layout")
+        val text = MPVLib.getPropertyString("sub-text").orEmpty()
+        val cue = if (text.isEmpty()) null else {
+            val start = MPVLib.getPropertyDouble("sub-start") ?: return reject("cue_timing")
+            val end = MPVLib.getPropertyDouble("sub-end") ?: return reject("cue_timing")
+            if (!start.isFinite() || !end.isFinite() || end <= start ||
+                MPVLib.getPropertyString("sub-text") != text) return reject("cue_timing")
+            ManualSubtitleCue((start * 1000).toLong(), (end * 1000).toLong(), text)
+        }
+        return LiveSubripHandoff(identity, tracks.hasAudio, cue)
+    }
+
     internal fun hasFixedTrackHeaders(): Boolean {
         if (!alive || !loaded || released || stopRequested || isServerConverted) return false
         val expected = expectedNativePath ?: return false

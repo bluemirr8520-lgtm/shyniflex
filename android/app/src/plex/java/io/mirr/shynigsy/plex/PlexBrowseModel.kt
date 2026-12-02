@@ -22,7 +22,6 @@ import io.mirr.shynigsy.data.MediaWatchState
 import io.mirr.shynigsy.data.RecentLibraryStatus
 import io.mirr.shynigsy.data.MediaItem
 import io.mirr.shynigsy.data.PlaybackSpec
-import io.mirr.shynigsy.data.applyPlaybackNetworkQuality
 import io.mirr.shynigsy.data.currentPlaybackNetwork
 import io.mirr.shynigsy.data.PlexClient
 import io.mirr.shynigsy.data.SessionStore
@@ -806,11 +805,9 @@ internal class PlexBrowseModel(application: Application) : AndroidViewModel(appl
         busy = true
         error = null
         return try {
-            val original = active.playback(item, sourceDetail?.takeIf { it.item.id == item.id }?.selectedPartId)
-            if (!current()) return null
-            val prepared = original.copy(resumeMs = if (fromStart) 0L else original.resumeMs)
-            val spec = applyPlaybackNetworkQuality(prepared, currentPlaybackNetwork(getApplication())) { stream, height, position ->
-                active.convertPlayback(stream, height, position, stream.selectedAudioStreamIndex, null)
+            val spec = active.preparePlayback(item, sourceDetail?.takeIf { it.item.id == item.id }?.selectedPartId,
+                fromStart, { currentPlaybackNetwork(getApplication()) }) {
+                if (!current()) throw CancellationException("Playback source changed")
             }
             currentCoroutineContext().ensureActive()
             if (!current()) return null
