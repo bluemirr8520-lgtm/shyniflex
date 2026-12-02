@@ -2978,7 +2978,8 @@ class ShyniClient(
         catalog.map { it.copy(watched = watched, resumeMs = 0) }
     }
 
-    suspend fun playback(item: MediaItem, partId: Int? = null, deferSubtitles: Boolean = false): PlaybackSpec {
+    suspend fun playback(item: MediaItem, partId: Int? = null, deferSubtitles: Boolean = false,
+        deferHlsTransport: Boolean = false): PlaybackSpec {
         // Capture authorization before the first dispatcher hop or network suspension.
         val accountToken = token
         val privateIdentity = if (item.isSpoiler) spoilerKey() else null
@@ -3141,10 +3142,10 @@ class ShyniClient(
         val resume = if (invalidHistoryPart || (historyPart != null && historyPart != selectedPart)) 0L
             else progress?.optLong("position_ms")?.coerceAtLeast(0) ?: item.resumeMs
         val effectiveResume = if ((progress?.watchedState() ?: item.watched) || (duration > 0 && resume >= duration)) 0L else resume
-        val hls = if (mode in SHYNI_HLS_VIDEO_MODES) startHlsPlayback(selectedPart, mode!!,
+        val hls = if (!deferHlsTransport && mode in SHYNI_HLS_VIDEO_MODES) startHlsPlayback(selectedPart, mode!!,
             transcode?.intOrNull("max_height"), effectiveResume, transcode?.indexOrNull("audio_stream_index"),
             sessionId, ticket, ::requireCurrentAuthorization) else null
-        return PlaybackSpec(item.title, hls?.url ?: streamUrl, emptyMap(), item.id, viewId, selectedPart,
+        val prepared = PlaybackSpec(item.title, hls?.url ?: streamUrl, emptyMap(), item.id, viewId, selectedPart,
             effectiveResume,
             duration, subs, sessionId, context, viewItemId,
             if (nativeOriginal || recovered != null) "direct_play" else decision?.stringOrNull("decision"),
@@ -3172,6 +3173,31 @@ class ShyniClient(
             multipartServerPartId = if (progressObservation.second != null) progress?.intOrNull("part_id")?.takeIf { it > 0 } else null,
             hlsSessionId = hls?.id, hlsMode = mode.takeIf { hls != null }, hlsSegmentFormat = hls?.segmentFormat,
             hlsIdleTtlSeconds = hls?.idleTtlSeconds ?: 90)
+        return if (deferHlsTransport && mode in SHYNI_HLS_VIDEO_MODES) prepared.copy(
+            pendingHlsTransport = PendingHlsTransport(this, prepared, mode!!, transcode?.intOrNull("max_height"),
+                transcode?.indexOrNull("audio_stream_index"), ticket, ::requireCurrentAuthorization)) else prepared
+    }
+
+    /** Start only the final transport after part, restart/resume and network quality have settled. */
+    suspend fun preparePlaybackTransport(current: PlaybackSpec): PlaybackSpec {
+        val pending = current.pendingHlsTransport ?: return current
+        return withHlsResultHandoff {
+            if (pending.owner !== this || !pending.matches(current)) {
+                throw ApiException("재생 준비의 파일 또는 로그인 정보가 변경되었습니다.", 403)
+            }
+            pending.authorize()
+            val position = current.resumeMs.coerceAtLeast(0).let {
+                if (current.durationMs > 0) it.coerceAtMost(current.durationMs) else it
+            }
+            val hls = startHlsPlayback(current.partId, pending.mode, pending.height, position, pending.audioIndex,
+                current.sessionId ?: throw ApiException("재생 세션 정보가 없습니다."), pending.ticket, pending.authorize)
+            current.copy(url = hls?.url ?: current.url.toHttpUrl().newBuilder()
+                .setQueryParameter("start_ms", position.toString()).build().toString(),
+                resumeMs = position, streamStartPositionMs = position,
+                sourceItem = current.sourceItem?.copy(resumeMs = position), pendingHlsTransport = null,
+                hlsSessionId = hls?.id, hlsMode = pending.mode.takeIf { hls != null },
+                hlsSegmentFormat = hls?.segmentFormat, hlsIdleTtlSeconds = hls?.idleTtlSeconds ?: 90)
+        }
     }
 
     /** Load subtitles for the exact source already authorized by playback(). */
@@ -3235,6 +3261,12 @@ class ShyniClient(
     ): PlaybackSpec {
         val authorization = playbackTransportAuthorization(current)
         return withHlsResultHandoff {
+            current.pendingHlsTransport?.let { pending ->
+                if (pending.owner !== this || !pending.matches(current)) {
+                    throw ApiException("재생 준비의 파일 또는 로그인 정보가 변경되었습니다.", 403)
+                }
+                pending.authorize()
+            }
             if (maxHeight != null && maxHeight !in setOf(480, 720, 1080)) {
                 throw ApiException("변환 화질은 480p, 720p, 1080p 중에서 선택하세요.")
             }
@@ -3381,6 +3413,10 @@ class ShyniClient(
             mediaGrant.exactPositiveInt("view_item_id") == source.viewItemId &&
             (!mediaGrant.has("part_id") || mediaGrant.exactPositiveInt("part_id") == source.partId) &&
             source.sourceItem?.let { it.id == source.itemId && it.libraryId == source.libraryId && it.viewItemId == source.viewItemId } == true
+        // Initial cellular quality selection must preserve playback()'s deferred
+        // subtitle path. A verified media grant already authorizes this exact source.
+        // Manual selections with loaded tracks still refresh their original ticket.
+        val keepSubtitlesDeferred = canDeferSubtitles && source.subtitlesPending && originalStreamTicket == null
         // A verified video ticket can start while a temporarily unavailable subtitle service recovers.
         suspend fun <T> subtitleRequest(read: suspend () -> T): T? = try {
             read()
@@ -3392,7 +3428,8 @@ class ShyniClient(
         }
         currentCoroutineContext().ensureActive(); requireAuthorization()
         // A transcode-only ticket cannot authorize original subtitle endpoints.
-        val original = if (originalStreamTicket != null && source === current) originalStreamTicket else subtitleRequest {
+        val original = if (keepSubtitlesDeferred) null
+            else if (originalStreamTicket != null && source === current) originalStreamTicket else subtitleRequest {
             request("/stream-ticket/${current.partId}?$context", JSONObject(), spoiler = current.sourceItem?.isSpoiler == true,
                 singleAttempt = canDeferSubtitles).objectValue()
         }
@@ -3438,6 +3475,7 @@ class ShyniClient(
             aacConversionContext = mode == "video" && source.aacConversionContext,
             hlsSessionId = hls?.id, hlsMode = mode.takeIf { hls != null }, hlsSegmentFormat = hls?.segmentFormat,
             hlsIdleTtlSeconds = hls?.idleTtlSeconds ?: 90,
+            pendingHlsTransport = null,
         )
     }
 

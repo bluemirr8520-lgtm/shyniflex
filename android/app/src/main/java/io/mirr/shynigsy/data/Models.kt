@@ -237,6 +237,8 @@ data class PlaybackSpec(
     val hlsMode: String? = null,
     val hlsSegmentFormat: String? = null,
     val hlsIdleTtlSeconds: Int = 90,
+    /** In-process preparation only; final position/quality must be selected before starting an encoder. */
+    internal val pendingHlsTransport: PendingHlsTransport? = null,
 ) {
     /** Show the work name in playback controls while keeping the episode's own metadata intact. */
     val controllerTitle: String
@@ -258,6 +260,7 @@ data class PlaybackSpec(
         }
 
     fun toJson(): String = JSONObject().apply {
+        check(pendingHlsTransport == null) { "Finalize playback transport before launching the player" }
         put("title", title); put("url", url); put("headers", JSONObject(headers))
         put("itemId", itemId); put("libraryId", libraryId); put("partId", partId)
         put("resumeMs", resumeMs); put("durationMs", durationMs)

@@ -11,6 +11,25 @@ internal fun validShyniHlsSessionId(value: String?): Boolean = value?.matches(Re
 
 internal data class ShyniHlsSession(val id: String, val url: String, val startMs: Long, val segmentFormat: String, val idleTtlSeconds: Int)
 
+/** Never serialized: the account/PIN grant which authorized the ticket remains bound to its creator. */
+class PendingHlsTransport internal constructor(
+    internal val owner: ShyniClient,
+    internal val source: PlaybackSpec,
+    internal val mode: String,
+    internal val height: Int?,
+    internal val audioIndex: Int?,
+    internal val ticket: String,
+    internal val authorize: suspend () -> Unit,
+) {
+    internal fun matches(candidate: PlaybackSpec): Boolean = source.url == candidate.url &&
+        source.itemId == candidate.itemId && source.partId == candidate.partId &&
+        source.libraryId == candidate.libraryId && source.viewItemId == candidate.viewItemId &&
+        source.sessionId == candidate.sessionId && source.progressToken == candidate.progressToken &&
+        source.conversionHeight == candidate.conversionHeight &&
+        source.selectedAudioStreamIndex == candidate.selectedAudioStreamIndex &&
+        source.sourceItem?.isSpoiler == candidate.sourceItem?.isSpoiler
+}
+
 /** Server paths are validated before attaching the ticket; a response cannot choose another origin. */
 internal fun parseShyniHlsSession(response: JSONObject, origin: HttpUrl, ticket: String, expectedStartMs: Long): ShyniHlsSession {
     val id = response.opt("session_id") as? String

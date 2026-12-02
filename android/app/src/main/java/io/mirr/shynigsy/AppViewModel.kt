@@ -2157,7 +2157,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         if (!current() || active.token != account) return
         val preparedSessions = mutableListOf<PlaybackSpec>()
         var publishedSessionId: String? = null
-        suspend fun prepare(part: Int?): PlaybackSpec = active.playback(item, part, deferSubtitles = true).also { preparedSessions += it }
+        suspend fun prepare(part: Int?): PlaybackSpec = active.playback(item, part, deferSubtitles = true,
+            deferHlsTransport = true).also { preparedSessions += it }
         try {
             var resolved = prepare(partId)
             currentCoroutineContext().ensureActive()
@@ -2272,9 +2273,12 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             val prepared = resolved.copy(sourceItem = resolved.sourceItem ?: item, navigationQuery = navigationQuery,
                 resumeMs = if (startOver) 0 else resolved.resumeMs,
                 multipartAutoResume = item.type == "movie" && !startOver && !explicitFile && item.navigationPartId == null)
-            val playback = applyPlaybackNetworkQuality(prepared, currentPlaybackNetwork(getApplication())) { source, height, position ->
+            val quality = applyPlaybackNetworkQuality(prepared, currentPlaybackNetwork(getApplication())) { source, height, position ->
                 active.convertPlayback(source, height, position).also { preparedSessions += it }
             }
+            currentCoroutineContext().ensureActive()
+            if (!current() || active.token != account) return
+            val playback = active.preparePlaybackTransport(quality).also { preparedSessions += it }
             currentCoroutineContext().ensureActive()
             if (!current() || active.token != account) return
             playbackOwner = HomeContinueOwner(active, active.token)

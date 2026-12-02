@@ -7,6 +7,24 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class ManualExoEmbeddedSubtitleTest {
+    @Test fun incompleteServerInventoryCanUseSelectedNativeSubripButCannotReplaceASavedChoice() {
+        val identity = LiveSubripIdentity(4, 9, false)
+        val selected = SubtitleTrack(12, "selected", "https://media.example.test/subtitles/12",
+            "text/vtt", source = "embedded", streamIndex = 4, format = "srt")
+        assertTrue(nativeSubripMatchesServerChoice(identity, null, emptyList()))
+        assertTrue(nativeSubripMatchesServerChoice(identity, 12, listOf(selected)))
+        assertFalse(nativeSubripMatchesServerChoice(identity, 13, listOf(selected)))
+        assertFalse(nativeSubripMatchesServerChoice(identity, 12, listOf(selected.copy(streamIndex = 5))))
+        assertFalse(nativeSubripMatchesServerChoice(identity, 12, listOf(selected.copy(format = "ass"))))
+        assertFalse(nativeSubripMatchesServerChoice(identity, 12, listOf(selected.copy(source = "external"))))
+        assertFalse(nativeSubripMatchesServerChoice(identity, 12, listOf(selected, selected)))
+        assertTrue(hasNativeSubripChoice(12, listOf(selected, selected.copy(id = 13, format = "ass"))))
+        assertTrue(hasNativeSubripChoice(null, listOf(selected)))
+        assertFalse(hasNativeSubripChoice(null, listOf(selected, selected.copy(id = 13))))
+        assertFalse(hasNativeSubripChoice(12, listOf(selected.copy(format = "mov_text"))))
+        assertFalse(hasNativeSubripChoice(12, listOf(selected.copy(source = "external"))))
+    }
+
     @Test fun subtitlePrerollOnlyReadsANearbyEarlierCluster() {
         assertTrue(withinSubripPreroll(30_000_000L, 25_000_000L, 10_000_000L, 8_000_000L))
         assertFalse(withinSubripPreroll(30_000_000L, 31_000_000L, 10_000_000L, 8_000_000L))

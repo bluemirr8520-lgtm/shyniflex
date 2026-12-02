@@ -16,6 +16,25 @@ internal data class LiveSubripIdentity(val streamIndex: Int?, val trackNumber: I
 }
 internal data class LiveSubripHandoff(val identity: LiveSubripIdentity, val hasAudio: Boolean, val cue: ManualSubtitleCue?)
 
+internal fun hasNativeSubripChoice(selectedId: Int?, tracks: List<SubtitleTrack>): Boolean {
+    val selected = if (selectedId == null) tracks.filter {
+        it.source?.lowercase(Locale.ROOT) in setOf("embedded", "internal")
+    }.singleOrNull() else tracks.singleOrNull { it.id == selectedId }
+    return selected?.source?.lowercase(Locale.ROOT) in setOf("embedded", "internal") &&
+        manualEmbeddedTextKind(selected?.format) == "srt"
+}
+
+/** A remembered server choice must name the same selected native stream. An
+ * absent server choice allows the independently selected original SubRip track. */
+internal fun nativeSubripMatchesServerChoice(identity: LiveSubripIdentity, selectedId: Int?,
+    tracks: List<SubtitleTrack>): Boolean {
+    if (selectedId == null) return true
+    val track = tracks.singleOrNull { it.id == selectedId } ?: return false
+    return track.source?.lowercase(Locale.ROOT) in setOf("embedded", "internal") &&
+        manualEmbeddedTextKind(track.format) == "srt" && track.streamIndex?.let { it >= 0 } == true &&
+        track.streamIndex == identity.streamIndex
+}
+
 /** The native MKV demuxer's src-id is the Matroska TrackNumber. Other demuxers
  * can use a different ID, so require a unique SubRip track at both ends there. */
 internal fun selectedLiveSubrip(raw: String?, nativeMkv: Boolean): LiveSubripIdentity? {

@@ -6,6 +6,19 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class PlaybackEnginePreferenceTest {
+    @Test fun knownNonCandidateStartsWithoutTheAutomaticMetadataRoundTrip() {
+        fun initial(preference: PlaybackEnginePreference, video: String?, audio: String?) =
+            engineStart(preference, false, false, false, false, false, false,
+                sourceVideoCodec = video, selectedAudioCodec = audio)
+        for ((video, audio) in listOf("hevc" to "aac", "av1" to "aac", "h264" to "dts", "h264" to "eac3")) {
+            assertEquals(EngineStart.MPV, initial(PlaybackEnginePreference.AUTO, video, audio))
+            assertEquals(EngineStart.MANUAL_EXO, initial(PlaybackEnginePreference.EXO, video, audio))
+        }
+        for ((video, audio) in listOf(null to null, "" to " ", "H264" to " AAC ", "avc1" to "mp4a")) {
+            assertEquals(EngineStart.AUTO, initial(PlaybackEnginePreference.AUTO, video, audio))
+        }
+    }
+
     private fun start(preference: PlaybackEnginePreference, forced: Boolean = false,
         converted: Boolean = false, spoiler: Boolean = false, software: Boolean = false,
         textRestore: Boolean = false, noSession: Boolean = false, shader: Boolean = false) =
