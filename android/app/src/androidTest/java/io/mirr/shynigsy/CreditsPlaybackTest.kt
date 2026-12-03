@@ -16,6 +16,7 @@ import android.view.WindowManager
 import android.widget.Button
 import androidx.lifecycle.Lifecycle
 import androidx.media3.common.Player
+import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.PlayerView
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -378,6 +379,9 @@ class CreditsPlaybackTest {
     @Test fun continuousPlaybackStartsTheVerifiedNextEpisodeAtNaturalEndOnce() =
         assertContinuousHandoff(shaderId = null)
 
+    @Test fun continuousPlaybackKeepsExoThroughTheNextEpisodeFirstFrame() =
+        assertContinuousHandoff(shaderId = null, engine = "exo")
+
     @Test fun continuousPlaybackKeepsTheSelectedShaderThroughTheNextFirstFrame() =
         assertContinuousHandoff(shaderId = "plezy/nvscaler")
 
@@ -413,9 +417,13 @@ class CreditsPlaybackTest {
             fixture.assertHealthy()
         }
 
-    private fun assertContinuousHandoff(shaderId: String?) =
-        withFixture(continuous = true, nextDecisionDelayMs = 1_000, shaderId = shaderId) { fixture, scenario ->
+    private fun assertContinuousHandoff(shaderId: String?, engine: String = "mpv") =
+        withFixture(continuous = true, nextDecisionDelayMs = 1_000, shaderId = shaderId, engine = engine) { fixture, scenario ->
             preparePaused(scenario)
+            scenario.onActivity {
+                assertEquals(engine == "exo", player(it) is ExoPlayer)
+                assertEquals(engine == "mpv", player(it) is MpvPlayer)
+            }
             if (shaderId != null) waitFor(scenario, "MPV must install the selected shader before EOF") {
                 player(it) is MpvPlayer && !MPVLib.getPropertyString("glsl-shaders").isNullOrBlank()
             }
@@ -445,6 +453,12 @@ class CreditsPlaybackTest {
                 assertEquals(0L, spec(it).resumeMs)
                 assertTrue(player(it).currentPosition < 3_000)
                 assertNull(it.window.decorView.findViewWithTag<View>("continuous_loading"))
+                assertEquals(engine == "exo", player(it) is ExoPlayer)
+                assertEquals(engine == "mpv", player(it) is MpvPlayer)
+                assertEquals(engine, it.getSharedPreferences("gsy_settings", Context.MODE_PRIVATE)
+                    .getString("playback_engine", null))
+                assertFalse(field<Boolean>(it, "mpvProbePending"))
+                assertNull(field<String?>(it, "exoSubtitleUnavailable"))
                 if (shaderId != null) {
                     assertTrue(player(it) is MpvPlayer)
                     assertEquals(shaderId, field<PictureSettings>(it, "pictureSettings").libraryShaderId)
@@ -566,6 +580,7 @@ class CreditsPlaybackTest {
     private fun withFixture(includeNextEpisode: Boolean = true, denyNextDecision: Boolean = false,
         includeThirdEpisode: Boolean = false,
         continuous: Boolean = false, nextDecisionDelayMs: Long = 0, shaderId: String? = null,
+        engine: String = "mpv",
         test: (Fixture, ActivityScenario<NativePlayerActivity>) -> Unit) {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val context = instrumentation.targetContext
@@ -585,7 +600,7 @@ class CreditsPlaybackTest {
         Fixture(clip, includeNextEpisode, includeThirdEpisode, denyNextDecision, nextDecisionDelayMs).use { fixture ->
             try {
                 settings.edit().putString("device_id", DEVICE).putFloat("playback_speed", 1f)
-                    .putBoolean("continuous_playback", continuous).apply {
+                    .putBoolean("continuous_playback", continuous).putString("playback_engine", engine).apply {
                         if (shaderId != null) {
                             putString("playback_engine", "auto")
                             putString("picture_settings_v1", encodePictureSettings(PictureSettings(libraryShaderId = shaderId)))
@@ -608,10 +623,8 @@ class CreditsPlaybackTest {
                     if (oldDevice == null) remove("device_id") else putString("device_id", oldDevice)
                     putFloat("playback_speed", oldSpeed)
                     if (hadContinuous) putBoolean("continuous_playback", oldContinuous) else remove("continuous_playback")
-                    if (shaderId != null) {
-                        putString("picture_settings_v1", oldPicture)
-                        putString("playback_engine", oldEngine)
-                    }
+                    if (shaderId != null) putString("picture_settings_v1", oldPicture)
+                    if (oldEngine == null) remove("playback_engine") else putString("playback_engine", oldEngine)
                 }.commit()
             }
         }
