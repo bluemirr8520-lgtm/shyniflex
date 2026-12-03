@@ -91,7 +91,8 @@ class ExoServerHlsPlaybackTest {
                         })
                     }
                     fixture.releaseSegments.countDown()
-                    await(scenario, "Exo must render HLS and advance from the source resume position") { activity ->
+                    await(scenario, "Exo must render HLS and advance from the source resume position",
+                        diagnostic = { "firstFrame=${firstFrame.get()} ${fixture.diagnostic()}" }) { activity ->
                         val player = field<Player?>(activity, "player")
                         firstFrame.get() && player is ExoServerHlsPlayer && player.isPlaying &&
                             player.currentPosition in (ORIGIN + 250)..(ORIGIN + 10_000) &&
@@ -162,16 +163,37 @@ class ExoServerHlsPlaybackTest {
         NativePlayerActivity::class.java.getDeclaredMethod("enqueueProgress", String::class.java)
             .apply { isAccessible = true }.invoke(activity, state)
     }
-    private fun await(scenario: ActivityScenario<NativePlayerActivity>, message: String, predicate: (NativePlayerActivity) -> Boolean) {
-        waitUntil(message) { var result = false; scenario.onActivity { result = predicate(it) }; result }
+    private fun await(scenario: ActivityScenario<NativePlayerActivity>, message: String,
+        diagnostic: () -> String = { "" }, predicate: (NativePlayerActivity) -> Boolean) {
+        var lastState = "no Activity snapshot"
+        waitUntil(message, diagnostic = { "$lastState ${diagnostic()}" }) {
+            var result = false
+            scenario.onActivity { activity ->
+                result = predicate(activity)
+                val player = field<Player?>(activity, "player")
+                // The fixture has synthetic identity only. Do not print URLs, request headers,
+                // Throwable messages, media IDs or account data when this assertion fails.
+                lastState = if (player == null) "player=null" else buildString {
+                    append("player=${player.javaClass.simpleName} state=${player.playbackState}")
+                    append(" playing=${player.isPlaying} intent=${player.playWhenReady}")
+                    append(" pos=${player.currentPosition} duration=${player.duration} buffered=${player.bufferedPosition}")
+                    append(" video=${player.currentTracks.groups.any { it.type == C.TRACK_TYPE_VIDEO && it.isSelected }}")
+                    append(" audio=${player.currentTracks.groups.any { it.type == C.TRACK_TYPE_AUDIO && it.isSelected }}")
+                    append(" tracks=${player.currentTracks.groups.size} error=${player.playerError?.errorCode}")
+                    append(" cause=${player.playerError?.cause?.javaClass?.simpleName}")
+                    append(" visible=${field<Boolean>(activity, "visible")} validated=${field<Boolean>(activity, "exoValidated")}")
+                }
+            }
+            result
+        }
     }
-    private fun waitUntil(message: String, predicate: () -> Boolean) {
+    private fun waitUntil(message: String, diagnostic: () -> String = { "" }, predicate: () -> Boolean) {
         val end = SystemClock.elapsedRealtime() + 12_000
         while (SystemClock.elapsedRealtime() < end) {
             if (predicate()) return
             Thread.sleep(40)
         }
-        fail(message)
+        fail("$message; ${diagnostic()}")
     }
     @Suppress("UNCHECKED_CAST")
     private fun <T> field(activity: NativePlayerActivity, name: String): T =
@@ -196,6 +218,9 @@ class ExoServerHlsPlaybackTest {
         private val sockets = Collections.synchronizedSet(mutableSetOf<Socket>())
         private val failure = AtomicReference<Throwable?>()
         private val created = AtomicInteger(1)
+        private val playlistRequests = AtomicInteger()
+        private val segmentRequests = AtomicInteger()
+        private val servedSegments = AtomicInteger()
         val progress = java.util.concurrent.CopyOnWriteArrayList<JSONObject>()
         val seekStarts = java.util.concurrent.CopyOnWriteArrayList<Long>()
         val firstPlaylist = CountDownLatch(1)
@@ -212,6 +237,7 @@ class ExoServerHlsPlaybackTest {
             }
         }
         fun assertHealthy() { failure.get()?.let { throw AssertionError("Synthetic HLS fixture failed", it) } }
+        fun diagnostic() = "playlists=${playlistRequests.get()} segments=${segmentRequests.get()} served=${servedSegments.get()} fixtureError=${failure.get()?.javaClass?.simpleName}"
 
         private fun respond(socket: Socket) {
             var media = false
@@ -266,6 +292,7 @@ class ExoServerHlsPlaybackTest {
                     }
                     path.startsWith("/transcode/hls/") && path.endsWith("index.m3u8") -> {
                         media = true
+                        playlistRequests.incrementAndGet()
                         check(uri.getQueryParameter("ticket") == TICKET)
                         firstPlaylist.countDown()
                         val playlist = buildString {
@@ -278,9 +305,11 @@ class ExoServerHlsPlaybackTest {
                         reply(connection, "application/vnd.apple.mpegurl", playlist.toByteArray())
                     }
                     path.startsWith("/transcode/hls/") && path.endsWith(".ts") -> {
+                        segmentRequests.incrementAndGet()
                         media = true; check(uri.getQueryParameter("ticket") == TICKET)
                         check(releaseSegments.await(20, TimeUnit.SECONDS))
                         reply(connection, "video/mp2t", segment)
+                        servedSegments.incrementAndGet()
                     }
                     else -> reply(connection, "application/json", "{}".toByteArray(), "404 Not Found")
                 }

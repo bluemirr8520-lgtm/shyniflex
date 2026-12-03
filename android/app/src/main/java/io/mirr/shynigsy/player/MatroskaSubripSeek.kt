@@ -26,6 +26,7 @@ import io.mirr.shynigsy.player.subtitles.ManualSubtitleCue
  * active SRT cue. Retain Media3's timed text samples while they are being read. */
 internal class MatroskaSubripSeek {
     private val cues = LinkedHashSet<Pair<Int, ManualSubtitleCue>>()
+    private val subripTracks = LinkedHashSet<Int>()
     @Volatile private var matroska = false
     @Volatile private var selectedTrack: Int? = null
     val hasSelectedSubrip: Boolean get() = matroska && selectedTrack != null
@@ -52,6 +53,12 @@ internal class MatroskaSubripSeek {
         }.map { it.second }.sortedBy { it.startMs }.joinToString("\n\n") { it.text }
     }
 
+    @Synchronized
+    private fun registerSubripTrack(track: Int) { subripTracks.add(track) }
+
+    @Synchronized
+    private fun prerollTrack(): Int? = selectedTrack ?: subripTracks.singleOrNull()
+
     fun extractors(): ExtractorsFactory {
         val defaults = DefaultExtractorsFactory()
         return object : ExtractorsFactory by defaults {
@@ -75,7 +82,10 @@ internal class MatroskaSubripSeek {
                         super.seekMap(object : ForwardingSeekMap(seekMap) {
                             override fun getSeekPoints(timeUs: Long): SeekMap.SeekPoints {
                                 val original = seekMap.getSeekPoints(timeUs)
-                                val track = selectedTrack ?: return original
+                                // The first resume seek can run before the main thread receives
+                                // its selected-track event. One known SRT stream is enough to
+                                // read its preceding cluster; it does not enable that subtitle.
+                                val track = prerollTrack() ?: return original
                                 if (textAt(timeUs / 1000).isNotEmpty()) return original
                                 val earlier = subtitleCluster(seekMap, timeUs, original.first, track) ?: return original
                                 return SeekMap.SeekPoints(SeekPoint(original.first.timeUs, earlier.position), original.second)
@@ -94,6 +104,7 @@ internal class MatroskaSubripSeek {
 
         override fun format(format: Format) {
             isSubrip = format.sampleMimeType == MimeTypes.APPLICATION_MEDIA3_CUES && format.codecs == MimeTypes.APPLICATION_SUBRIP
+            if (isSubrip) registerSubripTrack(id)
             super.format(format)
         }
 

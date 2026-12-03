@@ -6,6 +6,17 @@ import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.Timeline
 import androidx.media3.common.FlagSet
+import androidx.media3.common.AudioAttributes
+import androidx.media3.common.DeviceInfo
+import androidx.media3.common.MediaMetadata
+import androidx.media3.common.Metadata
+import androidx.media3.common.MimeTypes
+import androidx.media3.common.PlaybackParameters
+import androidx.media3.common.TrackSelectionParameters
+import androidx.media3.common.Tracks
+import androidx.media3.common.VideoSize
+import androidx.media3.common.text.Cue
+import androidx.media3.common.text.CueGroup
 import androidx.media3.exoplayer.ExoPlaybackException
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.ForwardingTimeline
@@ -123,19 +134,28 @@ internal class ExoServerHlsPlayer(
         if (sourcePositionMs == C.TIME_UNSET) 0 else
             (clock.clamp(sourcePositionMs) - clock.streamStartPositionMs).coerceAtLeast(0)
 
-    override fun setMediaItem(mediaItem: MediaItem) = delegate.setMediaItem(mediaItem, 0L)
+    private fun sourcePlaybackItem(mediaItem: MediaItem): MediaItem {
+        if (mediaItem.localConfiguration?.mimeType != MimeTypes.APPLICATION_M3U8) return mediaItem
+        // MaskingMediaSource replaces an intentional initial zero with the HLS window's
+        // default start. EVENT defaults to duration - 3 segments, which skips the start
+        // of this fixed-origin conversion. Make that default zero too, without changing
+        // the decoder/playlist time axis or allowing live catch-up speed adjustments.
+        return mediaItem.buildUpon().setLiveConfiguration(sourceHlsLiveConfiguration(clock.duration())).build()
+    }
+
+    override fun setMediaItem(mediaItem: MediaItem) = delegate.setMediaItem(sourcePlaybackItem(mediaItem), 0L)
     override fun setMediaItem(mediaItem: MediaItem, startPositionMs: Long) =
-        delegate.setMediaItem(mediaItem, localStart(startPositionMs))
+        delegate.setMediaItem(sourcePlaybackItem(mediaItem), localStart(startPositionMs))
     override fun setMediaItem(mediaItem: MediaItem, resetPosition: Boolean) =
-        delegate.setMediaItem(mediaItem, if (resetPosition) 0 else delegate.currentPosition)
+        delegate.setMediaItem(sourcePlaybackItem(mediaItem), if (resetPosition) 0 else delegate.currentPosition)
     override fun setMediaItems(mediaItems: MutableList<MediaItem>) = setMediaItems(mediaItems, true)
     override fun setMediaItems(mediaItems: MutableList<MediaItem>, resetPosition: Boolean) {
         require(mediaItems.size <= 1) { "One server HLS lease owns one source file" }
-        delegate.setMediaItems(mediaItems, 0, if (resetPosition) 0 else delegate.currentPosition)
+        delegate.setMediaItems(mediaItems.map(::sourcePlaybackItem), 0, if (resetPosition) 0 else delegate.currentPosition)
     }
     override fun setMediaItems(mediaItems: MutableList<MediaItem>, startIndex: Int, startPositionMs: Long) {
         require(mediaItems.size <= 1 && startIndex <= 0) { "One server HLS lease owns one source file" }
-        delegate.setMediaItems(mediaItems, startIndex, localStart(startPositionMs))
+        delegate.setMediaItems(mediaItems.map(::sourcePlaybackItem), startIndex, localStart(startPositionMs))
     }
     override fun setMediaSource(mediaSource: MediaSource) = delegate.setMediaSource(mediaSource, 0L)
     override fun setMediaSource(mediaSource: MediaSource, startPositionMs: Long) =
@@ -154,7 +174,10 @@ internal class ExoServerHlsPlayer(
 
     override fun addListener(listener: Player.Listener) {
         if (released || listeners.containsKey(listener)) return
-        val wrapped = object : Player.Listener by listener {
+        // Kotlin delegation does not forward Media3's Java default listener methods.
+        // Forward every callback explicitly; silently dropping first-frame, tracks or
+        // errors leaves PlayerView's shutter visible and breaks subtitles/recovery.
+        val wrapped = object : Player.Listener {
             private var deliveredEarlyError: ExoPlaybackException? = null
 
             private fun deliverEarlyError() {
@@ -168,6 +191,34 @@ internal class ExoServerHlsPlayer(
 
             override fun onTimelineChanged(timeline: Timeline, reason: Int) =
                 listener.onTimelineChanged(sourceTimeline(timeline), reason)
+
+            override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) = listener.onMediaItemTransition(mediaItem, reason)
+            override fun onTracksChanged(tracks: Tracks) = listener.onTracksChanged(tracks)
+            override fun onMediaMetadataChanged(mediaMetadata: MediaMetadata) = listener.onMediaMetadataChanged(mediaMetadata)
+            override fun onPlaylistMetadataChanged(mediaMetadata: MediaMetadata) = listener.onPlaylistMetadataChanged(mediaMetadata)
+            override fun onTrackSelectionParametersChanged(parameters: TrackSelectionParameters) = listener.onTrackSelectionParametersChanged(parameters)
+            override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) = listener.onPlayWhenReadyChanged(playWhenReady, reason)
+            override fun onPlaybackSuppressionReasonChanged(reason: Int) = listener.onPlaybackSuppressionReasonChanged(reason)
+            override fun onRepeatModeChanged(repeatMode: Int) = listener.onRepeatModeChanged(repeatMode)
+            override fun onShuffleModeEnabledChanged(enabled: Boolean) = listener.onShuffleModeEnabledChanged(enabled)
+            override fun onPlayerError(error: PlaybackException) = listener.onPlayerError(error)
+            override fun onPlayerErrorChanged(error: PlaybackException?) = listener.onPlayerErrorChanged(error)
+            override fun onPlaybackParametersChanged(parameters: PlaybackParameters) = listener.onPlaybackParametersChanged(parameters)
+            override fun onSeekBackIncrementChanged(increment: Long) = listener.onSeekBackIncrementChanged(increment)
+            override fun onSeekForwardIncrementChanged(increment: Long) = listener.onSeekForwardIncrementChanged(increment)
+            override fun onMaxSeekToPreviousPositionChanged(position: Long) = listener.onMaxSeekToPreviousPositionChanged(position)
+            override fun onAudioSessionIdChanged(id: Int) = listener.onAudioSessionIdChanged(id)
+            override fun onAudioAttributesChanged(attributes: AudioAttributes) = listener.onAudioAttributesChanged(attributes)
+            override fun onVolumeChanged(volume: Float) = listener.onVolumeChanged(volume)
+            override fun onSkipSilenceEnabledChanged(enabled: Boolean) = listener.onSkipSilenceEnabledChanged(enabled)
+            override fun onDeviceInfoChanged(deviceInfo: DeviceInfo) = listener.onDeviceInfoChanged(deviceInfo)
+            override fun onDeviceVolumeChanged(volume: Int, muted: Boolean) = listener.onDeviceVolumeChanged(volume, muted)
+            override fun onVideoSizeChanged(videoSize: VideoSize) = listener.onVideoSizeChanged(videoSize)
+            override fun onSurfaceSizeChanged(width: Int, height: Int) = listener.onSurfaceSizeChanged(width, height)
+            override fun onRenderedFirstFrame() = listener.onRenderedFirstFrame()
+            override fun onCues(cues: MutableList<Cue>) = listener.onCues(cues)
+            override fun onCues(cueGroup: CueGroup) = listener.onCues(cueGroup)
+            override fun onMetadata(metadata: Metadata) = listener.onMetadata(metadata)
 
             override fun onPositionDiscontinuity(oldPosition: Player.PositionInfo, newPosition: Player.PositionInfo, reason: Int) {
                 if (replacementPosition == null)
@@ -255,3 +306,9 @@ internal class ExoServerHlsPlayer(
     private fun saturatingAdd(left: Long, right: Long): Long =
         if (right > 0 && left > Long.MAX_VALUE - right) Long.MAX_VALUE else left + right
 }
+
+/** Target >= the whole source makes an EVENT playlist start at its beginning, even without EXT-X-START. */
+internal fun sourceHlsLiveConfiguration(durationMs: Long?): MediaItem.LiveConfiguration =
+    MediaItem.LiveConfiguration.Builder()
+        .setTargetOffsetMs((durationMs?.takeIf { it > 0 } ?: (Long.MAX_VALUE / 1_000)).coerceAtMost(Long.MAX_VALUE / 1_000))
+        .setMinPlaybackSpeed(1f).setMaxPlaybackSpeed(1f).build()

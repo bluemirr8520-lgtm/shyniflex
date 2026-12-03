@@ -4096,7 +4096,8 @@ class NativePlayerActivity : AppCompatActivity() {
         if (!route.showOverlay) subtitleOverlay.subtitleText = ""
         else if (externalSubtitleId == null && localSubtitleActiveId == null && !manualEmbeddedOverlayActive()) subtitleOverlay.subtitleText =
             cues.cues.mapNotNull { it.text?.toString() }.joinToString("\n\n")
-        if (carriedSubripCue != null || recoveringSubripAfterSeek) updateSubtitleText()
+        if (carriedSubripCue != null || recoveringSubripAfterSeek ||
+            (active is ExoPlayer && matroskaSubripSeek?.hasSelectedSubrip == true)) updateSubtitleText()
     }
 
     private fun selectEmbeddedSubtitleFallback() {
@@ -4132,7 +4133,9 @@ class NativePlayerActivity : AppCompatActivity() {
 
     private fun updateSubtitleText() {
         if (::gestures.isInitialized && gestures.isSubtitleGestureActive) return
-        if (recoveringSubripAfterSeek && subtitlesEnabled && localSubtitleActiveId == null &&
+        // A resumed or re-enabled native SRT cue can precede the current video
+        // keyframe too. The source-owned cache is valid without a gesture flag.
+        if (subtitlesEnabled && localSubtitleActiveId == null &&
             externalSubtitleId == null && !manualEmbeddedOverlayActive()) {
             val active = player
             if (active is ExoPlayer && matroskaSubripSeek?.hasSelectedSubrip == true && active.currentCues.cues.isEmpty()) {

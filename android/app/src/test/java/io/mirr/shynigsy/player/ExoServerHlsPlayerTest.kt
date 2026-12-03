@@ -4,12 +4,50 @@ import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
 import androidx.media3.common.Timeline
+import androidx.media3.common.Tracks
+import androidx.media3.common.VideoSize
 import androidx.media3.exoplayer.ExoPlayer
 import org.junit.Assert.*
 import org.junit.Test
 import java.lang.reflect.Proxy
 
 class ExoServerHlsPlayerTest {
+    @Test fun everyJavaDefaultListenerCallbackIsExplicitlyForwarded() {
+        val native = Native()
+        val player = native.wrap(100_000, 30_000)
+        val received = mutableListOf<String>()
+        player.addListener(object : Player.Listener {
+            override fun onRenderedFirstFrame() { received += "frame" }
+            override fun onTracksChanged(tracks: Tracks) { received += "tracks" }
+            override fun onVideoSizeChanged(videoSize: VideoSize) { received += "size" }
+            override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) { received += "intent" }
+        })
+        val wrapped = native.listeners.single()
+        // A Java default method silently inherited here would discard the Activity or
+        // PlayerView callback; reflection protects all callbacks, not just this sample.
+        for (method in Player.Listener::class.java.declaredMethods) {
+            if (!java.lang.reflect.Modifier.isStatic(method.modifiers))
+                assertEquals(method.name, wrapped.javaClass,
+                    wrapped.javaClass.getMethod(method.name, *method.parameterTypes).declaringClass)
+        }
+        wrapped.onRenderedFirstFrame()
+        wrapped.onTracksChanged(Tracks.EMPTY)
+        wrapped.onVideoSizeChanged(VideoSize.UNKNOWN)
+        wrapped.onPlayWhenReadyChanged(true, Player.PLAY_WHEN_READY_CHANGE_REASON_USER_REQUEST)
+        assertEquals(listOf("frame", "tracks", "size", "intent"), received)
+        player.release()
+        assertTrue(native.listeners.isEmpty())
+    }
+
+    @Test fun eventPlaylistStartsAtOriginWithoutLiveSpeedAdjustmentOrOverflow() {
+        val known = sourceHlsLiveConfiguration(100_000)
+        assertEquals(100_000L, known.targetOffsetMs)
+        assertEquals(1f, known.minPlaybackSpeed, 0f)
+        assertEquals(1f, known.maxPlaybackSpeed, 0f)
+        assertEquals(Long.MAX_VALUE / 1_000, sourceHlsLiveConfiguration(null).targetOffsetMs)
+        assertEquals(Long.MAX_VALUE / 1_000, sourceHlsLiveConfiguration(Long.MAX_VALUE).targetOffsetMs)
+    }
+
     @Test fun resumeAndGrowingPlaylistExposeOnlyTheSourceClock() {
         val native = Native().apply { position = 5_000; buffered = 17_000; duration = 20_000 }
         val player = native.wrap(100_000, 30_000)
