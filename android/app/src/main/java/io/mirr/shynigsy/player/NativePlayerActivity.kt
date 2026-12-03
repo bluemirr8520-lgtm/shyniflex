@@ -94,8 +94,6 @@ import kotlinx.coroutines.withTimeoutOrNull
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.TimeUnit
-import okhttp3.OkHttpClient
 
 private fun Player.reconcilePlaybackCompletion(): Boolean =
     (this as? MpvPlayer)?.reconcilePlaybackCompletion() ?: (playbackState == Player.STATE_ENDED)
@@ -1218,8 +1216,7 @@ class NativePlayerActivity : AppCompatActivity() {
                 // Media3 normally logs exception stack traces that can include signed URLs.
                 // Keep its logs off; this activity reports only sanitized error codes.
                 androidx.media3.common.util.Log.setLogLevel(androidx.media3.common.util.Log.LOG_LEVEL_OFF)
-                val http = OkHttpClient.Builder().followRedirects(false).followSslRedirects(false)
-                    .connectTimeout(20, TimeUnit.SECONDS).readTimeout(20, TimeUnit.SECONDS).build()
+                val http = ExoPlaybackHttpTransport.client
                 val data = DefaultDataSource.Factory(this, OkHttpDataSource.Factory(http).setDefaultRequestProperties(headers))
                 // The source may contain SRT even if the server omitted its row.
                 val subripSeek = if (!spec.isServerConversion) MatroskaSubripSeek() else null
