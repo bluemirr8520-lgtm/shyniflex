@@ -4,6 +4,8 @@ import android.content.Intent
 import android.content.Context
 import android.os.SystemClock
 import androidx.media3.common.Player
+import androidx.media3.exoplayer.ExoPlayer
+import io.mirr.shynigsy.player.mpv.MpvPlayer
 import androidx.media3.ui.PlayerView
 import androidx.test.core.app.ActivityScenario
 import androidx.test.espresso.Espresso.onView
@@ -38,7 +40,13 @@ import kotlin.math.abs
 
 @RunWith(AndroidJUnit4::class)
 class PlexResolutionPlaybackTest {
-    @Test fun naturalEofStartsTheNextPlexFileWithContinuousPlaybackEnabled() {
+    @Test fun naturalEofStartsTheNextPlexFileWithContinuousPlaybackEnabled() =
+        assertContinuousPlayback(engine = "auto")
+
+    @Test fun naturalEofKeepsExoThroughTheNextPlexEpisodeFirstFrame() =
+        assertContinuousPlayback(engine = "exo")
+
+    private fun assertContinuousPlayback(engine: String) {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val context = instrumentation.targetContext
         check(context.packageName.endsWith(".debug"))
@@ -87,21 +95,34 @@ class PlexResolutionPlaybackTest {
             val spec = runBlocking { PlexClient(server, token, "fixture-device").playback(MediaItem(11, 1, "First", "episode")) }
             try {
                 sessions.save(server, token, "fixture")
-                prefs.edit().putBoolean("continuous_playback", true).putString("playback_engine", "auto").commit()
+                prefs.edit().putBoolean("continuous_playback", true).putString("playback_engine", engine).commit()
                 val intent = Intent(context, NativePlayerActivity::class.java).putExtra("server", server)
                     .putExtra("spec", spec.toJson()).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 ActivityScenario.launch<NativePlayerActivity>(intent).use { scenario ->
                     var originalPlayer: Player? = null
-                    waitForPlayer(scenario, "First Plex episode playing") { player ->
+                    waitForPlayer(scenario, "First Plex episode playing", requireFirstFrame = true) { player ->
                         player.volume = 0f
                         (player.isPlaying && player.videoSize.width > 0 && player.currentPosition > 150).also {
-                            if (it) originalPlayer = player
+                            if (it) {
+                                originalPlayer = player
+                                assertEquals(engine == "exo", player is ExoPlayer)
+                                assertEquals(engine != "exo", player is MpvPlayer)
+                            }
                         }
                     }
-                    waitForPlayer(scenario, "Next Plex episode plays without a seek or button press") { player ->
+                    waitForPlayer(scenario, "Next Plex episode plays without a seek or button press", requireFirstFrame = true) { player ->
                         player.volume = 0f
                         nextFileOpened.get() && player !== originalPlayer && player.isPlaying &&
                             player.videoSize.width > 0 && player.currentPosition > 150
+                    }
+                    scenario.onActivity { activity ->
+                        val current = activity.findViewById<PlayerView>(R.id.media_player_view).player
+                        assertEquals(engine == "exo", current is ExoPlayer)
+                        assertEquals(engine != "exo", current is MpvPlayer)
+                        assertEquals(if (engine == "auto") "mpv" else engine,
+                            prefs.getString("playback_engine", null))
+                        assertFalse(nativeField<Boolean>(activity, "mpvProbePending"))
+                        assertNull(nativeField<String?>(activity, "exoSubtitleUnavailable"))
                     }
                 }
             } finally {
@@ -204,7 +225,12 @@ class PlexResolutionPlaybackTest {
         onView(withText(label)).inRoot(isDialog()).perform(click())
     }
 
-    private fun waitForPlayer(scenario: ActivityScenario<NativePlayerActivity>, reason: String, check: (Player) -> Boolean) {
+    @Suppress("UNCHECKED_CAST")
+    private fun <T> nativeField(activity: NativePlayerActivity, name: String): T =
+        NativePlayerActivity::class.java.getDeclaredField(name).apply { isAccessible = true }.get(activity) as T
+
+    private fun waitForPlayer(scenario: ActivityScenario<NativePlayerActivity>, reason: String,
+        requireFirstFrame: Boolean = false, check: (Player) -> Boolean) {
         val deadline = SystemClock.elapsedRealtime() + 30_000
         var state = ""
         while (SystemClock.elapsedRealtime() < deadline) {
@@ -213,7 +239,8 @@ class PlexResolutionPlaybackTest {
                 val active = activity.findViewById<PlayerView>(R.id.media_player_view).player
                 if (active != null) {
                     state = "state=${active.playbackState} playing=${active.playWhenReady} pos=${active.currentPosition} width=${active.videoSize.width}"
-                    ready = active.playbackState == Player.STATE_READY && check(active)
+                    ready = active.playbackState == Player.STATE_READY &&
+                        (!requireFirstFrame || nativeField<Boolean>(activity, "playbackFirstFrameReported")) && check(active)
                 }
             }
             if (ready) return
