@@ -66,7 +66,7 @@ class ExoEmbeddedSubtitlePlaybackTest {
         verify("subrip", "Embedded SubRip cue", resumeMs = 600, switchFromMpv = true)
     @Test fun manualSwitchKeepsSecondNativeSubripWhenServerListsNoSubtitles() =
         verify("subrip", "Second same-language caption", resumeMs = 600, switchFromMpv = true, unlisted = true)
-    @Test fun webmWebvttKeepsTheChosenExoEngine() = verify("webvtt", "Embedded WebVTT cue")
+    @Test fun unsupportedWebmWebvttReportsCaptionFailureAndKeepsExo() = verify("webvtt", "Embedded WebVTT cue")
     @Test fun mismatchedServerSubtitleMetadataKeepsExoAndReportsTheCaption() = verify("subrip", "Embedded SubRip cue", reportedFormat = "webvtt")
     @Test fun manualInitialUnlistedSubripResumesAndSeeksInExoWithoutServerVtt() =
         verify("subrip", "Embedded SubRip cue", resumeMs = 600, seekOnly = true, unsafeInventory = "missing")
@@ -157,21 +157,32 @@ class ExoEmbeddedSubtitlePlaybackTest {
                         fixture.assertHealthy()
                         return@use
                     }
-                    if (reportedFormat != format || unsafeInventory == "multiple") {
+                    // D_WEBVTT/SUBTITLES is not exposed by Media3's Matroska extractor;
+                    // this fixture also refuses the server's extracted VTT fallback.
+                    if (format == "webvtt" || reportedFormat != format || unsafeInventory == "multiple") {
                         await(scenario, "Ambiguous server subtitles must not replace the selected Exo engine") { activity ->
                             val active = field<Player?>(activity, "player")
                             active is ExoPlayer && active.playbackState == Player.STATE_READY &&
                                 field<Boolean>(activity, "playbackFirstFrameReported") &&
                                 (field<String?>(activity, "exoSubtitleUnavailable") != null ||
-                                    field<PlexSubtitleOverlayView>(activity, "subtitleOverlay").subtitleText == cue)
+                                    (format != "webvtt" && field<PlexSubtitleOverlayView>(activity, "subtitleOverlay").subtitleText == cue))
                         }
                         scenario.onActivity { activity ->
                             val active = field<Player>(activity, "player")
                             assertTrue(active is ExoPlayer)
                             assertFalse(field<Boolean>(activity, "mpvProbePending"))
                             assertEquals("exo", settings.getString("playback_engine", null))
+                            if (format == "webvtt") {
+                                // Keep the selected embedded row's extraction failure; never
+                                // silently replace it with the separately available external SRT.
+                                assertEquals(EMBEDDED, field<Int?>(activity, "externalSubtitleId"))
+                                assertNull(field<Any?>(activity, "subtitleTimeline"))
+                                assertEquals("", field<PlexSubtitleOverlayView>(activity, "subtitleOverlay").subtitleText)
+                                assertTrue(active.currentTracks.groups.none { it.type == C.TRACK_TYPE_TEXT && it.isSelected })
+                            }
                             active.pause()
                         }
+                        fixture.assertHealthy()
                         return@use
                     }
                     await(scenario, "Exo must decode and display the selected embedded cue") { activity ->
@@ -349,7 +360,10 @@ class ExoEmbeddedSubtitlePlaybackTest {
                         "${row.optString("type")}:${row.optString("codec")}:${row.opt("ff-index")}"
                     } }.joinToString()
                 }.getOrDefault("unavailable") else ""
-                diagnostics = "engine=${active?.javaClass?.simpleName}, state=${active?.playbackState}, " +
+                val cached = field<io.mirr.shynigsy.player.MatroskaSubripSeek?>(activity, "matroskaSubripSeek")
+                val cachedCount = cached?.let { cache -> cache.javaClass.getDeclaredField("cues")
+                    .apply { isAccessible = true }.get(cache) as Collection<*> }?.size ?: 0
+                diagnostics = "cache=$cachedCount selected=${cached?.hasSelectedSubrip}, engine=${active?.javaClass?.simpleName}, state=${active?.playbackState}, " +
                     "playing=${active?.isPlaying}, position=${active?.currentPosition}, error=${active?.playerError?.errorCodeName}, " +
                     "probe=${field<Boolean>(activity, "mpvProbePending")}, exoValidated=${field<Boolean>(activity, "exoValidated")}, " +
                     "text=$text, currentCues=${active?.currentCues?.cues?.map { it.text?.toString() }}, " +
