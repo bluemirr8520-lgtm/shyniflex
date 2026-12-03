@@ -148,6 +148,8 @@ androidx.media3:media3-effect:1.10.1 - The Apache Software License, Version 2.0
 https://dl.google.com/dl/android/maven2/androidx/media3/media3-effect/1.10.1/media3-effect-1.10.1.pom
 androidx.media3:media3-exoplayer:1.10.1 - The Apache Software License, Version 2.0
 https://dl.google.com/dl/android/maven2/androidx/media3/media3-exoplayer/1.10.1/media3-exoplayer-1.10.1.pom
+androidx.media3:media3-exoplayer-hls:1.10.1 - The Apache Software License, Version 2.0
+https://dl.google.com/dl/android/maven2/androidx/media3/media3-exoplayer-hls/1.10.1/media3-exoplayer-hls-1.10.1.pom
 androidx.media3:media3-extractor:1.10.1 - The Apache Software License, Version 2.0
 https://dl.google.com/dl/android/maven2/androidx/media3/media3-extractor/1.10.1/media3-extractor-1.10.1.pom
 androidx.media3:media3-ui:1.10.1 - The Apache Software License, Version 2.0

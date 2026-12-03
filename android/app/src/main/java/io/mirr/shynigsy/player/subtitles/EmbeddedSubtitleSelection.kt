@@ -71,6 +71,28 @@ internal fun embeddedSubtitleIndex(track: SubtitleTrack, options: List<EmbeddedS
         ?: candidates.first()
 }
 
+/** A server-selected track may not be replaced by a default or first same-language Exo track. */
+internal fun explicitEmbeddedSubtitleIndex(track: SubtitleTrack, options: List<EmbeddedSubtitleOption>): Int? {
+    if (!track.isEmbedded) return null
+    var candidates = options.indices.filter { options[it].supported }
+    originalSubtitleMimeType(track.format)?.let { mime ->
+        candidates = candidates.filter { options[it].originalMimeType.equals(mime, ignoreCase = true) }
+    }
+    subtitleLanguage(track.language)?.let { language ->
+        val tagged = candidates.filter { subtitleLanguage(options[it].language) == language }
+        candidates = if (tagged.isNotEmpty()) tagged else candidates.filter {
+            options.size == 1 && subtitleLanguage(options[it].language) == null
+        }
+    }
+    val title = track.title?.trim()?.takeIf { it.isNotEmpty() } ?: track.label.trim()
+    val labels = candidates.filter { !options[it].label.isNullOrBlank() &&
+        options[it].label?.trim().equals(title, ignoreCase = true) }
+    if (labels.isNotEmpty()) candidates = labels
+    track.forced?.let { forced -> candidates = candidates.filter { options[it].isForced == forced } }
+    track.sdh?.let { sdh -> candidates = candidates.filter { options[it].isSdh == sdh } }
+    return candidates.singleOrNull()
+}
+
 private fun originalSubtitleMimeType(format: String?): String? = when (format?.lowercase(Locale.ROOT)) {
     "srt", "subrip" -> "application/x-subrip"
     "ass", "ssa" -> "text/x-ssa"

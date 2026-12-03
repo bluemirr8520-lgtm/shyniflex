@@ -13,6 +13,7 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import io.mirr.shynigsy.isTelevision
 import io.mirr.shynigsy.ui.tvOnlyFocus
+import io.mirr.shynigsy.ui.AppVersionLabel
 
 @Composable
 internal fun UpdateDialog(state: UpdateState, onInstall: () -> Unit, onCheck: () -> Unit, onDismiss: () -> Unit) {
@@ -25,6 +26,7 @@ internal fun UpdateDialog(state: UpdateState, onInstall: () -> Unit, onCheck: ()
             color = MaterialTheme.colorScheme.surfaceContainer) {
             Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Text("업데이트", style = MaterialTheme.typography.titleLarge)
+                AppVersionLabel()
                 state.version?.let { Text(it, style = MaterialTheme.typography.labelLarge) }
                 Text(state.message, style = MaterialTheme.typography.bodyMedium)
                 if (state.phase in setOf(UpdatePhase.CHECKING, UpdatePhase.INSTALLING)) LinearProgressIndicator(Modifier.fillMaxWidth())

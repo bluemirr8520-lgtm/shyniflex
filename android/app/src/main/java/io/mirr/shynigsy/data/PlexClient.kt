@@ -26,7 +26,9 @@ data class PlexLibraryPage(val items: List<MediaItem>, val total: Int, val nextO
     val personSearchIncomplete: Boolean = false)
 data class PlexItemInfo(val item: MediaItem, val versions: List<MediaVersion>, val cast: List<CastMember>, val files: List<MediaFileInfo>)
 
-internal class PlexRequestException(val status: Int, message: String) : IOException(message)
+internal class PlexRequestException(val status: Int, message: String) : IOException(message), HttpStatusFailure {
+    override val httpStatus: Int get() = status
+}
 
 /** Plex local library IDs (ratingKey, section ID and part ID) are distinct namespaces. */
 class PlexClient(server: String, token: String, deviceId: String) {
@@ -98,7 +100,7 @@ class PlexClient(server: String, token: String, deviceId: String) {
             cont.invokeOnCancellation { call.cancel() }
             call.enqueue(object : Callback {
                 override fun onFailure(call: Call, e: IOException) {
-                    if (cont.isActive) cont.resumeWithException(IOException("Plex 서버에 연결하지 못했습니다. 서버 주소와 네트워크를 확인해 주세요."))
+                    if (cont.isActive) cont.resumeWithException(IOException("Plex 서버에 연결하지 못했습니다. 서버 주소와 네트워크를 확인해 주세요.", e))
                 }
 
                 override fun onResponse(call: Call, response: Response) {

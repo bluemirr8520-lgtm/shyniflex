@@ -329,18 +329,17 @@ class KoreanSubtitlePlaybackTest {
             }
         }
 
-    @Test fun manualCaptionOnKoreanAudioSurvivesExoMpvHandoffAndRecreation() =
+    @Test fun manualCaptionOnKoreanAudioKeepsExoAfterReselectionAndRecreation() =
         fixture(PlaybackEnginePreference.EXO, KOREAN_AUDIO_ASSET) { f ->
             f.launch(f.unknownEmbeddedEpisode()).use { scenario ->
                 awaitReady(scenario, PlaybackEnginePreference.EXO, minimumPosition = 1_000)
                 scenario.onActivity(::assertOff)
-                // SubRip reselection inside its active cue uses the existing Exo-to-MPV
-                // handoff so the decoder can recover a sample preceding the current cluster.
+                // Reselecting a native caption and recreating the Activity must retain Exo.
                 select(scenario) { it.contains("서버 내장") }
-                awaitReady(scenario, PlaybackEnginePreference.MPV, minimumPosition = 500)
+                awaitReady(scenario, PlaybackEnginePreference.EXO, minimumPosition = 500)
                 awaitCue(scenario, "Embedded SubRip cue")
                 scenario.recreate()
-                awaitReady(scenario, PlaybackEnginePreference.MPV, minimumPosition = 500)
+                awaitReady(scenario, PlaybackEnginePreference.EXO, minimumPosition = 500)
                 awaitCue(scenario, "Embedded SubRip cue")
                 scenario.onActivity { assertTrue(field(it, "subtitleManuallySelected")) }
             }
