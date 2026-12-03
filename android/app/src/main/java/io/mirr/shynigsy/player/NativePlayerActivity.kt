@@ -3709,7 +3709,9 @@ class NativePlayerActivity : AppCompatActivity() {
             if (pictureSettings.darkNoise != 0) "어두운 화면 노이즈 감소" else null).joinToString(" · ")
     }
 
-    private fun pictureSupportNote(): String =
+    private fun pictureSupportNote(): String = if (player is ExoPlayer)
+        "ExoPlayer는 밝기·대비·채도·균형 보정·노이즈 감소를 지원합니다. 선택한 셰이더는 저장되며 MPV에서만 적용됩니다. HDR·Dolby Vision·보호된 영상은 보정 없이 재생합니다."
+    else
         "균형 보정은 SDR 영상의 중간 밝기와 윤곽을 조금 보완하며 원래 색감을 유지합니다. HDR·Dolby Vision·보호된 영상은 보정 없이 재생합니다."
 
     private fun showPictureSettings() {
