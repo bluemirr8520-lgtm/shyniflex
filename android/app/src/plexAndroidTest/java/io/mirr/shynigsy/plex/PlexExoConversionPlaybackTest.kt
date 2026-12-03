@@ -234,7 +234,11 @@ class PlexExoConversionPlaybackTest {
                                 field<Boolean>(activity, "playbackFirstFrameReported")
                         }
                         scenario.onActivity { activity ->
-                            assertEquals(sourcePosition, field<PlaybackSpec>(activity, "spec").streamStartPositionMs)
+                            // Pausing and changing speed can settle the source clock one
+                            // millisecond later. Keep the same 2 ms precision as the
+                            // converter request below, not the wider render tolerance.
+                            assertTrue("Conversion start must preserve the paused source clock to millisecond precision",
+                                kotlin.math.abs(sourcePosition - field<PlaybackSpec>(activity, "spec").streamStartPositionMs) <= 2L)
                             assertEquals("exo", settings.getString("playback_engine", null))
                             assertNotEquals(previousTransport, sessions.last())
                             assertEquals(sourcePosition / 1000.0, decisions.last().toDouble(), 0.002)
