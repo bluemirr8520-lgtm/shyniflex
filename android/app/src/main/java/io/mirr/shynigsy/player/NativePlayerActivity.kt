@@ -4857,6 +4857,12 @@ class NativePlayerActivity : AppCompatActivity() {
     }
 
     private fun releasePlayer() {
+        // An EGL producer and a direct MediaCodec output must not inherit the same
+        // BufferQueue when leaving correction. Record this before clearing its owner.
+        val recreateDirectExoOutput = player is ExoPlayer && exoPictureOwner === player &&
+            enginePreferenceForContent == PlaybackEnginePreference.EXO && !exiting && !isFinishing && !isDestroyed &&
+            ::spec.isInitialized && exoPictureGraphPlan(pictureSettings,
+                exoPictureEffectsBypassed(subtitlePlaybackContentKey(spec), exoPictureBypassContent)) == ExoPictureGraphPlan.NONE
         hlsKeepaliveJob?.cancel(); hlsKeepaliveJob = null
         studyDialog?.dismiss(); studyDialog = null
         studyRepeat.resetPending()
@@ -4916,8 +4922,26 @@ class NativePlayerActivity : AppCompatActivity() {
         player = null
         playerTransportSpec = null
         previous?.release()
+        if (recreateDirectExoOutput) recreateExoPictureOutputSurface()
         retireUnusedHlsTransports()
         hideSegmentActions()
+    }
+
+    private fun recreateExoPictureOutputSurface() {
+        if (!::playerView.isInitialized) return
+        val surface = playerView.videoSurfaceView as? android.view.SurfaceView ?: return
+        val parent = surface.parent as? ViewGroup ?: return
+        val index = parent.indexOfChild(surface)
+        if (index < 0) return
+        val params = surface.layoutParams
+        // PlayerView and the released player have already detached their callbacks.
+        // Reattach the same view to create a fresh output queue; Media3 will observe
+        // its new holder surface without a sleep, a seek or an engine change.
+        try {
+            parent.removeView(surface)
+        } finally {
+            if (surface.parent == null) parent.addView(surface, index.coerceAtMost(parent.childCount), params)
+        }
     }
 
     private fun leavePlayer() {

@@ -209,7 +209,8 @@ class PicturePlaybackRegressionTest {
         settings.edit().putString("playback_engine", "mpv").commit()
         launch(fixture).use { scenario ->
             awaitVisibleAndPause(scenario, useExo = false)
-            val selected = BRIGHT.copy(libraryShaderId = "plezy/anime4k_fast_modeA")
+            // This checks the original ordered files, not the optional realtime substitute.
+            val selected = BRIGHT.copy(libraryShaderId = "plezy/anime4k_fast_modeA", shaderRealtime = false)
             lateinit var original: MpvPlayer
             scenario.onActivity { activity ->
                 original = field<MpvPlayer>(activity, "player")
@@ -237,7 +238,8 @@ class PicturePlaybackRegressionTest {
         }
     }
 
-    @Test fun pausedExoColorUpdatesKeepRendererAndNeutralRestoresDirectOutput() = withFixture { fixture, settings ->
+    @Test fun pausedExoColorUpdatesKeepRendererAndNeutralRestoresDirectOutput() =
+        withFixture(assetName = "picture-static-h264.mp4") { fixture, settings ->
         val store = PicturePresetStore(settings)
         val neutral = store.save("원본 픽셀 검사", PictureSettings())
         val brightness = store.save("밝기 픽셀 검사", PictureSettings(brightness = 30))
@@ -246,7 +248,10 @@ class PicturePlaybackRegressionTest {
         launch(fixture, withCaption = true).use { scenario ->
             awaitVisibleAndPause(scenario, useExo = true)
             awaitSyntheticCaption(scenario)
+            // A static source isolates color restoration from a decoder seek presenting
+            // the adjacent frame of the otherwise animated testsrc2 fixture.
             val original = awaitFrame(scenario, "Original paused frame must be visible") { it.coloredSamples > 15 }
+            val originalPosition = pictureState(scenario).position
             assertTrue(original.meanChroma > 20)
             assertTrue(original.lumaDeviation > 20)
             fun applyPreset(preset: PicturePreset, replaced: Boolean) {
@@ -267,8 +272,15 @@ class PicturePlaybackRegressionTest {
                 it.coloredSamples > 15 && it.meanChroma < 6
             }
             applyPreset(neutral, replaced = true)
-            awaitFrame(scenario, "Direct output must restore the same original paused pixels") {
-                it.coloredSamples > 15 && it.meanDifference(original) < 6
+            var lastDifference = Double.NaN
+            try {
+                awaitFrame(scenario, "Direct output must restore the same original paused pixels") {
+                    lastDifference = it.meanDifference(original)
+                    it.coloredSamples > 15 && lastDifference < 6
+                }
+            } catch (error: AssertionError) {
+                throw AssertionError("Static reference=$original; originalPosition=$originalPosition; " +
+                    "restoredPosition=${pictureState(scenario).position}; meanDifference=$lastDifference; ${error.message}", error)
             }
             // Repeat the boundary: a previously removed graph must be re-creatable.
             applyPreset(brightness, replaced = true)
@@ -412,7 +424,9 @@ class PicturePlaybackRegressionTest {
 
     private fun awaitPictureTransition(scenario: ActivityScenario<NativePlayerActivity>, before: PictureState,
         expected: PictureSettings, replaced: Boolean, settings: SharedPreferences) {
-        waitFor(scenario, "The requested Exo graph transition must finish and render its first frame") { activity ->
+        waitFor(scenario, "The requested Exo graph transition must finish and render its first frame; " +
+            "expectedPlan=${exoPictureGraphPlan(expected)}, expected=$expected, replaced=$replaced, " +
+            "beforePosition=${before.position}, beforePlaying=${before.playing}") { activity ->
             val active = field<Player?>(activity, "player")
             active is ExoPlayer && (if (replaced) active !== before.player else active === before.player) &&
                 active.playbackState == Player.STATE_READY && field<Boolean>(activity, "playbackFirstFrameReported") &&
@@ -637,7 +651,8 @@ class PicturePlaybackRegressionTest {
         assertEquals(settings.saturation.toDouble(), property("saturation"), 0.01)
     }
 
-    private fun withFixture(initial: PictureSettings = PictureSettings(), action: (VideoFixture, SharedPreferences) -> Unit) {
+    private fun withFixture(initial: PictureSettings = PictureSettings(), assetName: String = "gesture-av.mp4",
+        action: (VideoFixture, SharedPreferences) -> Unit) {
         val context = instrumentation.targetContext
         assertTrue("Synthetic playback must never run in the real account application", context.packageName in setOf(
             "io.mirr.shyniflex.spoilerqa", "io.mirr.shyniflex.renewed.spoilerqa",
@@ -651,7 +666,7 @@ class PicturePlaybackRegressionTest {
         val encrypted = context.getSharedPreferences("encrypted_sessions", Context.MODE_PRIVATE)
         val previousServer = encrypted.getString("last_server", null)
         val sessions = SessionStore(context)
-        VideoFixture(instrumentation.context.assets.open("media3/gesture-av.mp4").use { it.readBytes() }).use { fixture ->
+        VideoFixture(instrumentation.context.assets.open("media3/$assetName").use { it.readBytes() }).use { fixture ->
             try {
                 settings.edit().putString("playback_engine", "exo").putFloat("playback_speed", SPEED)
                     .putInt("resize_mode", 0).putFloat("resize_scale", 1f).putBoolean("subtitle_vertical", false)
@@ -717,7 +732,20 @@ class PicturePlaybackRegressionTest {
             "content=${content?.width}x${content?.height}, " +
             "prepared=${field<Boolean>(activity, "prepared")}, validated=${field<Boolean>(activity, "exoValidated")}, " +
             "frame=${field<Boolean>(activity, "playbackFirstFrameReported")}, ready=${active.playWhenReady}, " +
-            "playing=${active.isPlaying}, position=${active.currentPosition}, error=${active.playerError?.errorCode}"
+            "playing=${active.isPlaying}, position=${active.currentPosition}, error=${active.playerError?.errorCode}, " +
+            "causes=${errorDiagnostics(active.playerError)}"
+    }
+
+    /** Synthetic loopback fixture only; strip URLs and bound exception diagnostics. */
+    private fun errorDiagnostics(error: Throwable?): String = generateSequence(error) { it.cause }.take(6).joinToString(" -> ") {
+        val diagnostic = runCatching { it.javaClass.getField("diagnosticInfo").get(it)?.toString() }.getOrNull()
+        val code = when (it) {
+            is androidx.media3.common.PlaybackException -> it.errorCode.toString()
+            is android.media.MediaCodec.CodecException -> it.errorCode.toString()
+            else -> diagnostic.orEmpty()
+        }
+        val message = it.message.orEmpty().replace(Regex("https?://\\S+"), "[url]").replace(Regex("[\\r\\n\\t]"), " ").take(300)
+        "${it.javaClass.simpleName.take(80)}(code=${code.take(120)}, message=$message)"
     }
 
     @Suppress("UNCHECKED_CAST")
