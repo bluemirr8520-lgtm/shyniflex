@@ -15,7 +15,8 @@ internal fun diagnosticDecoder(value: String?): String = when (value) {
 
 /** Closed fields prevent native/server strings from escaping into diagnostics. */
 internal fun playbackDiagnosticLog(engine: String, state: Int, firstFrame: Boolean,
-    playing: Boolean, snapshot: MpvStreamDiagnostics?, bufferedDurationMs: Long? = null): String =
+    playing: Boolean, snapshot: MpvStreamDiagnostics?, bufferedDurationMs: Long? = null,
+    exoRenderedFrames: Long? = null, exoDroppedFrames: Long? = null): String =
     "engine=${if (engine == "mpv") "mpv" else "exo"} state=${state.coerceIn(1, 4)} " +
         "frame=$firstFrame playing=$playing " +
         "cache_s=${diagnosticNumber(snapshot?.cacheSeconds ?: bufferedDurationMs?.takeIf { it >= 0 }?.div(1000.0))} " +
@@ -24,4 +25,5 @@ internal fun playbackDiagnosticLog(engine: String, state: Int, firstFrame: Boole
         "video_mbps=${diagnosticNumber(snapshot?.videoBitsPerSecond?.div(1_000_000))} " +
         "wait_s=${snapshot?.rebufferTargetSeconds?.coerceIn(1, 6) ?: 1} " +
         "decoder=${when (snapshot?.hardwareDecoder) { "no" -> "sw"; "mediacodec", "mediacodec-copy" -> "hw"; else -> "unknown" }} " +
-        "drops=${snapshot?.droppedFrames?.takeIf { it in 0..Int.MAX_VALUE.toLong() } ?: -1}"
+        "drops=${(snapshot?.droppedFrames ?: exoDroppedFrames?.takeIf { engine == "exo" })?.takeIf { it in 0..Int.MAX_VALUE.toLong() } ?: -1} " +
+        "rendered=${exoRenderedFrames?.takeIf { engine == "exo" && it in 0..Int.MAX_VALUE.toLong() } ?: -1}"

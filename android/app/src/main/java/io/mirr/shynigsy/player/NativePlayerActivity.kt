@@ -197,8 +197,11 @@ class NativePlayerActivity : AppCompatActivity() {
     private var exoPictureEffect: ExoPictureEffect? = null
     private var exoNoiseEffect: ExoDarkNoiseEffect? = null
     private var exoPictureOwner: ExoPlayer? = null
+    private var exoPicturePlan = ExoPictureGraphPlan.NONE
     private var exoPictureSurfaceRebinder: CorrectedExoSurfaceRebinder? = null
     private var exoPictureRestartPending: ExoPlayer? = null
+    private var exoPictureRestart: Runnable? = null
+    private var exoPictureTextRestore: Pair<String, String>? = null
     private var exoPictureRedraw: Runnable? = null
     private var exoPictureFrameTimeout: Runnable? = null
     private var exoPictureBypassContent: String? = null
@@ -1206,9 +1209,9 @@ class NativePlayerActivity : AppCompatActivity() {
         }
         val headers = client.playbackHeaders(spec)
         val exoEffectContentKey = subtitlePlaybackContentKey(spec)
-        val attemptingExoEffects = useExo &&
-            (pictureSettings.hasBuiltInEffects || pictureSettings.hasSpatialEffects) &&
-            exoPictureBypassContent != exoEffectContentKey
+        val picturePlan = exoPictureGraphPlan(pictureSettings,
+            exoPictureEffectsBypassed(exoEffectContentKey, exoPictureBypassContent))
+        val attemptingExoEffects = useExo && picturePlan != ExoPictureGraphPlan.NONE
         var initializingExo: ExoPlayer? = null
         val created: Player = try {
             if (useExo) try {
@@ -1224,7 +1227,7 @@ class NativePlayerActivity : AppCompatActivity() {
                 val mediaSource = if (subripSeek == null) DefaultMediaSourceFactory(data)
                     else DefaultMediaSourceFactory(data, subripSeek.extractors())
                 ExoPlayer.Builder(this).apply {
-                    if ((pictureSettings.hasBuiltInEffects || pictureSettings.hasSpatialEffects) && exoPictureBypassContent != subtitlePlaybackContentKey(spec))
+                    if (picturePlan != ExoPictureGraphPlan.NONE)
                         setRenderersFactory(ExoPictureRenderersFactory(this@NativePlayerActivity))
                 }.setMediaSourceFactory(mediaSource)
                     .setHandleAudioBecomingNoisy(true).build().apply {
@@ -1232,12 +1235,11 @@ class NativePlayerActivity : AppCompatActivity() {
                         setAudioAttributes(AudioAttributes.DEFAULT, true)
                         // A neutral first playback keeps Exo's direct surface. Install a real effect
                         // before prepare only when needed; never activate an empty effects pipeline.
-                        if ((pictureSettings.hasBuiltInEffects || pictureSettings.hasSpatialEffects) && exoPictureBypassContent != subtitlePlaybackContentKey(spec)) {
-                            val effect = ExoPictureEffect(pictureSettings)
-                            val noise = ExoDarkNoiseEffect(pictureSettings.darkNoise, pictureSettings.balanced)
-                            setVideoEffects(listOf(noise, effect))
-                            exoPictureEffect = effect; exoPictureOwner = this
-                            exoNoiseEffect = noise
+                        if (picturePlan != ExoPictureGraphPlan.NONE) {
+                            val pipeline = ExoPicturePipeline(pictureSettings, picturePlan)
+                            setVideoEffects(pipeline.effects)
+                            exoPictureEffect = pipeline.color; exoPictureOwner = this
+                            exoNoiseEffect = pipeline.noise; exoPicturePlan = pipeline.plan
                         }
                     }.let { raw ->
                         if (!spec.isServerConversion) raw else {
@@ -1260,7 +1262,7 @@ class NativePlayerActivity : AppCompatActivity() {
             } catch (_: Exception) {
                 initializingExo?.release()
                 initializingExo = null
-                exoPictureEffect = null; exoNoiseEffect = null; exoPictureOwner = null
+                exoPictureEffect = null; exoNoiseEffect = null; exoPictureOwner = null; exoPicturePlan = ExoPictureGraphPlan.NONE
                 if (mayRetryExoWithoutPictureEffects(attemptingExoEffects, exoEffectContentKey, exoPictureBypassContent)) {
                     exoPictureBypassContent = exoEffectContentKey
                     toast("이 영상은 보정 없이 재생합니다.")
@@ -1275,7 +1277,7 @@ class NativePlayerActivity : AppCompatActivity() {
                 serverConversion = spec.isServerConversion, sourceDurationMs = lastDuration)
         } catch (_: LinkageError) {
             initializingExo?.release()
-            exoPictureEffect = null; exoNoiseEffect = null; exoPictureOwner = null
+            exoPictureEffect = null; exoNoiseEffect = null; exoPictureOwner = null; exoPicturePlan = ExoPictureGraphPlan.NONE
             if (mayRetryExoWithoutPictureEffects(attemptingExoEffects, exoEffectContentKey, exoPictureBypassContent)) {
                 exoPictureBypassContent = exoEffectContentKey
                 toast("이 영상은 보정 없이 재생합니다.")
@@ -1286,7 +1288,7 @@ class NativePlayerActivity : AppCompatActivity() {
             return
         } catch (_: Exception) {
             initializingExo?.release()
-            exoPictureEffect = null; exoNoiseEffect = null; exoPictureOwner = null
+            exoPictureEffect = null; exoNoiseEffect = null; exoPictureOwner = null; exoPicturePlan = ExoPictureGraphPlan.NONE
             onPlayerInitializationFailure()
             return
         }
@@ -1713,9 +1715,13 @@ class NativePlayerActivity : AppCompatActivity() {
 
     private fun refreshTicketAndRestart() = refreshTicketAndRestart(true)
 
-    private fun refreshTicketAndRestart(autoStart: Boolean) {
+    private fun refreshTicketAndRestart(autoStart: Boolean, positionOverrideMs: Long? = null) {
         if (refreshing || navigationLoading || exiting || closeLockedSpoilerPlayback()) return
-        capturePosition(); captureTrackPreferencesForReplacement(); settleWatchTime(false); enqueueProgress("paused")
+        if (positionOverrideMs == null) capturePosition()
+        val restartPosition = positionOverrideMs?.coerceAtLeast(0) ?: lastPosition
+        lastPosition = restartPosition
+        captureTrackPreferencesForReplacement(); settleWatchTime(false)
+        enqueueProgress("paused", restartPosition)
         val previous = specWithCurrentSourceAudioCodec()
         val audioIndex = if (previous.isServerConversion) previous.selectedAudioStreamIndex else
             player?.selectedAudioStreamIndex() ?: previous.selectedAudioStreamIndex
@@ -1723,9 +1729,9 @@ class NativePlayerActivity : AppCompatActivity() {
         showError("서버에서 재생 정보를 새로 받고 있습니다…")
         scope.launch {
             try {
-                val refreshed = client.renewPlayback(previous, lastPosition, audioIndex)
+                val refreshed = client.renewPlayback(previous, restartPosition, audioIndex)
                 if (exiting || isDestroyed) return@launch
-                spec = refreshed.copy(resumeMs = lastPosition, requestedPartId = spec.requestedPartId); watchedMs = 0
+                spec = refreshed.copy(resumeMs = restartPosition, requestedPartId = spec.requestedPartId); watchedMs = 0
                 updatePlaybackButtons()
                 refreshing = false; pendingSeek = null
                 preparePlayback(autoStart)
@@ -1791,9 +1797,12 @@ class NativePlayerActivity : AppCompatActivity() {
         if (spec.sourceItem?.isSpoiler != false || now - lastDiagnosticAt < 5_000 ||
             (now - diagnosticStartedAt > 120_000 && active.playbackState != Player.STATE_BUFFERING)) return
         lastDiagnosticAt = now
+        val exoCounters = (active as? ExoPlayer)?.videoDecoderCounters?.apply { ensureUpdated() }
         Log.i("ShyniflexPlayback", playbackDiagnosticLog(if (active is MpvPlayer) "mpv" else "exo",
             active.playbackState, playbackFirstFrameReported, active.isPlaying,
-            (active as? MpvPlayer)?.streamDiagnostics(), active.totalBufferedDuration))
+            (active as? MpvPlayer)?.streamDiagnostics(), active.totalBufferedDuration,
+            exoRenderedFrames = exoCounters?.renderedOutputBufferCount?.toLong(),
+            exoDroppedFrames = exoCounters?.droppedBufferCount?.toLong()))
     }
 
     private fun showPlaybackDiagnostics() {
@@ -1806,6 +1815,7 @@ class NativePlayerActivity : AppCompatActivity() {
                 if (!dialog.isShowing || !visible || exiting || isDestroyed) return
                 val active = player ?: return
                 val native = (active as? MpvPlayer)?.streamDiagnostics()
+                val exoCounters = (active as? ExoPlayer)?.videoDecoderCounters?.apply { ensureUpdated() }
                 val cache = native?.cacheSeconds ?: (active.totalBufferedDuration.coerceAtLeast(0) / 1000.0)
                 val state = when (active.playbackState) {
                     Player.STATE_BUFFERING -> "불러오는 중"
@@ -1817,6 +1827,7 @@ class NativePlayerActivity : AppCompatActivity() {
                     appendLine("${playbackModeLabel(spec)} · ${if (active is MpvPlayer) "MPV" else "ExoPlayer"}")
                     appendLine(state)
                     appendLine("미리 받은 영상: ${diagnosticNumber(cache)}초")
+                    if (exoCounters != null) appendLine("누적 영상 프레임: 출력 ${exoCounters.renderedOutputBufferCount} · 손실 ${exoCounters.droppedBufferCount}")
                     if (native != null) {
                         appendLine("디코딩: ${diagnosticDecoder(native.hardwareDecoder)}")
                         appendLine("수신 속도: ${diagnosticNumber(native.inputBytesPerSecond?.times(8)?.div(1_000_000))} Mbps")
@@ -2102,6 +2113,7 @@ class NativePlayerActivity : AppCompatActivity() {
         subtitleManuallySelected = false; restoredLocalSubtitleId = null
         clearExternalSubtitle(); externalSubtitleId = if (subtitlesEnabled) preferredSubtitle(spec)?.id else null
         pendingTextPreference = null; deferredSubtitlePreference = null
+        exoPictureTextRestore = null
     }
 
     private fun ensureLocalSubtitleSource(forceReload: Boolean = false) {
@@ -2630,16 +2642,23 @@ class NativePlayerActivity : AppCompatActivity() {
         val preference = pendingTextPreference ?: return
         val active = player ?: return
         if (!subtitlesEnabled || externalSubtitleId != null || embeddedServerSubtitleId != null || localSubtitleActiveId != null) {
-            pendingTextPreference = null; return
+            pendingTextPreference = null; exoPictureTextRestore = null; return
         }
         val tracks = active.currentTracks.groups.filter { it.type == C.TRACK_TYPE_TEXT }.flatMap { group ->
             (0 until group.length).filter { group.isTrackSupported(it) }.map { group to it }
         }
         if (tracks.isEmpty() && active.playbackState != Player.STATE_READY) return
         pendingTextPreference = null
-        val index = matchingPlaybackTrack(preference, tracks.map { (group, index) ->
+        val exactId = exoPictureTextRestore?.takeIf {
+            active is ExoPlayer && !spec.isServerConversion && it.first == subtitlePlaybackContentKey(spec)
+        }?.second
+        exoPictureTextRestore = null
+        val index = (if (exactId != null) tracks.indices.singleOrNull { i ->
+            val (group, track) = tracks[i]
+            group.getTrackFormat(track).id == exactId
+        } else matchingPlaybackTrack(preference, tracks.map { (group, index) ->
             group.getTrackFormat(index).let { PlaybackTrackPreference(it.language, it.label) }
-        }) ?: run {
+        })) ?: run {
             if (active is ExoPlayer) reportExoSubtitleUnavailable()
             return
         }
@@ -3341,11 +3360,24 @@ class NativePlayerActivity : AppCompatActivity() {
                     handleUnsupportedExoPicture(active)) return
                 // The route check may have bypassed HDR without an installed effect to restart.
                 if (exoPictureEffectsBypassed(contentKey, exoPictureBypassContent)) return
-                val effect = exoPictureEffect.takeIf { exoPictureOwner === active }
-                if (effect == null) {
-                    if (pictureSettings.hasBuiltInEffects || pictureSettings.hasSpatialEffects) scheduleExoPictureRestart(active)
-                    return
+                val desiredPlan = exoPictureGraphPlan(pictureSettings)
+                val installedPlan = if (exoPictureOwner === active) exoPicturePlan else ExoPictureGraphPlan.NONE
+                if (desiredPlan != installedPlan) {
+                    if (installedPlan != ExoPictureGraphPlan.NONE && desiredPlan != ExoPictureGraphPlan.NONE) {
+                        // The existing graph supports live effect-list changes. Keep the decoder,
+                        // buffered stream, current frame and selected tracks for spatial toggles.
+                        val pipeline = ExoPicturePipeline(pictureSettings, desiredPlan)
+                        try { active.setVideoEffects(pipeline.effects) }
+                        catch (_: Exception) { handleExoPictureFailure(active); return }
+                        exoPictureEffect = pipeline.color; exoNoiseEffect = pipeline.noise
+                        exoPicturePlan = pipeline.plan
+                    } else {
+                        // Only entering/leaving the effect renderer needs a new decoder.
+                        scheduleExoPictureRestart(active, debounce = true)
+                        return
+                    }
                 }
+                val effect = exoPictureEffect.takeIf { exoPictureOwner === active } ?: return
                 effect.update(pictureSettings)
                 exoNoiseEffect?.update(pictureSettings.darkNoise, pictureSettings.balanced)
                 exoPictureRedraw?.let(handler::removeCallbacks)
@@ -3406,14 +3438,19 @@ class NativePlayerActivity : AppCompatActivity() {
         return true
     }
 
-    private fun scheduleExoPictureRestart(active: ExoPlayer) {
+    private fun scheduleExoPictureRestart(active: ExoPlayer, debounce: Boolean = false) {
         if (exoPictureRestartPending === active) return
         exoPictureRestartPending = active
-        handler.post {
-            if (player !== active || exoPictureRestartPending !== active) return@post
-            exoPictureRestartPending = null
+        val restart = Runnable {
+            if (player !== active || exoPictureRestartPending !== active) return@Runnable
+            exoPictureRestartPending = null; exoPictureRestart = null
             if (exiting || isDestroyed || refreshing || navigationLoading || conversionLoading ||
-                closeLockedSpoilerPlayback()) return@post
+                closeLockedSpoilerPlayback()) return@Runnable
+            val desiredPlan = exoPictureGraphPlan(pictureSettings,
+                exoPictureEffectsBypassed(subtitlePlaybackContentKey(spec), exoPictureBypassContent))
+            val installedPlan = if (exoPictureOwner === active) exoPicturePlan else ExoPictureGraphPlan.NONE
+            // A quick toggle back to the installed mode needs no stream/decoder replacement.
+            if (desiredPlan == installedPlan) return@Runnable
             val wasPlaying = if (exoValidated && visible) active.playWhenReady else resumeWhenVisible
             lastPosition = gestures.cancelSeekGesture() ?: exoFallbackPosition(lastPosition,
                 active.currentPosition, exoValidated, playbackFirstFrameReported)
@@ -3427,7 +3464,17 @@ class NativePlayerActivity : AppCompatActivity() {
             val chapterCarry = chapterCreditsEvidence.takeIf { chapterCreditsOwner === active }
             val pendingSubtitles = exoRestoreSubtitlePending || spec.subtitlesPending
             captureTrackPreferencesForReplacement()
-            if (savedLiveSubrip != null) pendingTextPreference = null
+            exoPictureTextRestore = if (!spec.isServerConversion && pendingTextPreference != null)
+                active.currentTracks.groups.filter { it.type == C.TRACK_TYPE_TEXT }.flatMap { group ->
+                    (0 until group.length).filter(group::isTrackSelected).mapNotNull { group.getTrackFormat(it).id }
+                }.singleOrNull()?.let { subtitlePlaybackContentKey(spec) to it } else null
+            if (savedLiveSubrip != null) { pendingTextPreference = null; exoPictureTextRestore = null }
+            // A converter's zero-based stream and its source clock belong to one session.
+            // Use the established source-position renewal instead of reopening that URL.
+            if (spec.isServerConversion) {
+                refreshTicketAndRestart(wasPlaying, lastPosition)
+                return@Runnable
+            }
             settleWatchTime(false)
             prepared = false
             releasePlayer()
@@ -3439,6 +3486,8 @@ class NativePlayerActivity : AppCompatActivity() {
                 sourceHasAudio = hadAudio, headerExo = header, manualIgnoreText = savedManualIgnoreText,
                 preparedEmbedded = savedEmbeddedOverlay, liveSubrip = savedLiveSubrip)
         }
+        exoPictureRestart = restart
+        handler.postDelayed(restart, if (debounce) 150 else 0)
     }
 
     private fun watchExoPictureFirstFrame(active: ExoPlayer) {
@@ -4003,10 +4052,14 @@ class NativePlayerActivity : AppCompatActivity() {
         watchingSince = if (running) now else null
     }
 
-    private fun enqueueProgress(state: String) {
+    private fun enqueueProgress(state: String) = enqueueProgress(state, null)
+
+    private fun enqueueProgress(state: String, positionOverrideMs: Long?) {
         if (endingAfterCompletion || (continuousPlaybackGate.isActive() && completed) ||
             !prepared || !::spec.isInitialized || (completed && state != "completed")) return
-        capturePosition(); settleWatchTime(visible && !exiting && player?.isPlaying == true)
+        // A renewal target may differ from a seek-preview frame still held by the old decoder.
+        if (positionOverrideMs == null) capturePosition() else lastPosition = positionOverrideMs.coerceAtLeast(0)
+        settleWatchTime(visible && !exiting && player?.isPlaying == true)
         submitProgress(ProgressUpdate(spec, lastPosition, lastDuration, state, watchedMs))
     }
 
@@ -4281,7 +4334,8 @@ class NativePlayerActivity : AppCompatActivity() {
         exoPictureRedraw?.let(handler::removeCallbacks); exoPictureRedraw = null
         exoPictureFrameTimeout?.let(handler::removeCallbacks); exoPictureFrameTimeout = null
         exoPictureSurfaceRebinder?.close(); exoPictureSurfaceRebinder = null
-        exoPictureEffect = null; exoNoiseEffect = null; exoPictureOwner = null; exoPictureRestartPending = null
+        exoPictureRestart?.let(handler::removeCallbacks); exoPictureRestart = null
+        exoPictureEffect = null; exoNoiseEffect = null; exoPictureOwner = null; exoPicturePlan = ExoPictureGraphPlan.NONE; exoPictureRestartPending = null
         chapterCreditsOwner = null
         chapterCreditsEvidence = null
         chapterCreditsRetry?.let(handler::removeCallbacks)

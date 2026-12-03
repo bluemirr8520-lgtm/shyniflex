@@ -15,6 +15,8 @@ import io.mirr.shynigsy.data.MediaItem
 import io.mirr.shynigsy.data.PlaybackSpec
 import io.mirr.shynigsy.data.PlexClient
 import io.mirr.shynigsy.data.SessionStore
+import io.mirr.shynigsy.player.PictureSettings
+import io.mirr.shynigsy.player.encodePictureSettings
 import io.mirr.shynigsy.player.NativePlayerActivity
 import kotlinx.coroutines.runBlocking
 import okhttp3.mockwebserver.Dispatcher
@@ -38,7 +40,13 @@ import java.util.concurrent.atomic.AtomicReference
 class PlexExoConversionPlaybackTest {
     private val instrumentation get() = InstrumentationRegistry.getInstrumentation()
 
-    @Test fun convertedMkvResumesSeeksAndReportsSourceTimeInExo() {
+    @Test fun convertedMkvResumesSeeksAndReportsSourceTimeInExo() = verifyConversion(false)
+
+    @Test fun disablingColorEffectsRenewsPlexAtTheSourcePositionAndPause() = verifyConversion(true)
+
+    @Test fun renewalKeepsAnExplicitTargetWhenTheOldDecoderShowsAnotherPosition() = verifyConversion(false, true)
+
+    private fun verifyConversion(disableColorEffects: Boolean, explicitRenewal: Boolean = false) {
         val context = instrumentation.targetContext
         assumeTrue("Use only the isolated QA package", context.packageName.endsWith(".spoilerqa"))
         assertFalse((context.getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager).isKeyguardLocked)
@@ -107,7 +115,10 @@ class PlexExoConversionPlaybackTest {
             try {
                 settings.edit().putString("playback_engine", "exo").putFloat("playback_speed", 1f)
                     .putBoolean("continuous_playback", false).putBoolean("language_study_auto_open", false)
-                    .putInt("resize_mode", 0).putFloat("resize_scale", 1f).remove("picture_settings_v1").commit()
+                    .putInt("resize_mode", 0).putFloat("resize_scale", 1f).apply {
+                        if (disableColorEffects) putString("picture_settings_v1", encodePictureSettings(PictureSettings(brightness = 8)))
+                        else remove("picture_settings_v1")
+                    }.commit()
                 store.save(origin, TOKEN, "Plex 변환 합성 검사")
                 val item = MediaItem(ITEM, VIEW, "Plex 변환 합성 회차", "episode", durationMs = DURATION,
                     playbackPartId = PART, viewItemId = ITEM)
@@ -134,7 +145,8 @@ class PlexExoConversionPlaybackTest {
                     releaseStream.countDown()
                     await(scenario, "Converted MKV must render in Exo at the source offset") { activity ->
                         val player = field<Player?>(activity, "player")
-                        firstFrame.get() && player is ExoPlayer && player.isPlaying && player.videoSize.width > 0 &&
+                        firstFrame.get() && player is ExoPlayer && player.isPlaying &&
+                            (player.videoSize.width > 0 || (player.videoFormat?.width ?: 0) > 0) &&
                             player.currentPosition in (ORIGIN + 250)..(ORIGIN + 8_000)
                     }
                     lateinit var initial: Player
@@ -174,6 +186,68 @@ class PlexExoConversionPlaybackTest {
                     assertEquals(setOf("30", "60"), offsets.map { it.toDouble().toLong().toString() }.toSet())
                     assertEquals(listOf("30", "60"), decisions.map { it.toDouble().toLong().toString() })
                     waitUntil("The prior Plex encoder must be stopped") { sessions.first() in closedSessions }
+                    if (explicitRenewal) {
+                        val requestedPosition = 72_000L
+                        lateinit var oldPlayer: Player
+                        scenario.onActivity { activity ->
+                            oldPlayer = field(activity, "player")
+                            assertTrue(kotlin.math.abs(oldPlayer.currentPosition - requestedPosition) > 3_000)
+                            NativePlayerActivity::class.java.getDeclaredMethod("refreshTicketAndRestart",
+                                Boolean::class.javaPrimitiveType, Long::class.javaObjectType)
+                                .apply { isAccessible = true }.invoke(activity, false, requestedPosition)
+                        }
+                        await(scenario, "Renewal must use the explicit source target, not the old decoder position") { activity ->
+                            val active = field<Player?>(activity, "player")
+                            active is ExoPlayer && active !== oldPlayer && active.playbackState == Player.STATE_READY &&
+                                !active.playWhenReady && kotlin.math.abs(active.currentPosition - requestedPosition) < 400 &&
+                                field<PlaybackSpec>(activity, "spec").resumeMs == requestedPosition
+                        }
+                        assertEquals(72.0, decisions.last().toDouble(), 0.002)
+                        waitUntil("The paused handoff must save the requested source position") {
+                            reports.any { it.first == requestedPosition && it.second == DURATION }
+                        }
+                    }
+                    if (disableColorEffects) {
+                        lateinit var corrected: Player
+                        var sourcePosition = 0L
+                        var previousTransport: String? = null
+                        scenario.onActivity { activity ->
+                            corrected = field(activity, "player")
+                            corrected.pause()
+                            sourcePosition = corrected.currentPosition
+                            assertNotNull(field<ExoPlayer?>(activity, "exoPictureOwner"))
+                            NativePlayerActivity::class.java.getDeclaredField("speed").apply { isAccessible = true }.setFloat(activity, 1.25f)
+                            corrected.setPlaybackSpeed(1.25f)
+                            previousTransport = sessions.last()
+                            NativePlayerActivity::class.java.getDeclaredField("pictureSettings")
+                                .apply { isAccessible = true }.set(activity, PictureSettings())
+                            settings.edit().putString("picture_settings_v1", encodePictureSettings(PictureSettings())).commit()
+                            NativePlayerActivity::class.java.getDeclaredMethod("applyPictureToPlayer")
+                                .apply { isAccessible = true }.invoke(activity)
+                        }
+                        await(scenario, "Disabling effects must retain Exo, pause, speed and the original clock") { activity ->
+                            val active = field<Player?>(activity, "player")
+                            active is ExoPlayer && active !== corrected && active.playbackState == Player.STATE_READY &&
+                                !active.playWhenReady && kotlin.math.abs(active.currentPosition - sourcePosition) < 400 &&
+                                active.duration == DURATION && active.playbackParameters.speed == 1.25f &&
+                                field<ExoPlayer?>(activity, "exoPictureOwner") == null &&
+                                field<Boolean>(activity, "playbackFirstFrameReported")
+                        }
+                        scenario.onActivity { activity ->
+                            assertEquals(sourcePosition, field<PlaybackSpec>(activity, "spec").streamStartPositionMs)
+                            assertEquals("exo", settings.getString("playback_engine", null))
+                            assertNotEquals(previousTransport, sessions.last())
+                            assertEquals(sourcePosition / 1000.0, decisions.last().toDouble(), 0.002)
+                            field<Player>(activity, "player").play()
+                        }
+                        await(scenario, "Direct output must resume from that same conversion source position") { activity ->
+                            val active = field<Player?>(activity, "player")
+                            active is ExoPlayer && active.isPlaying && active.currentPosition > sourcePosition + 200
+                        }
+                        waitUntil("The superseded Plex encoder must retire without stopping the new one") {
+                            previousTransport in closedSessions && sessions.last() !in closedSessions
+                        }
+                    }
                     failure.get()?.let { throw AssertionError("Plex conversion fixture failed", it) }
                 }
             } finally {

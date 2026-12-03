@@ -29,6 +29,7 @@ import androidx.test.platform.app.InstrumentationRegistry
 import io.mirr.shynigsy.data.MediaItem
 import io.mirr.shynigsy.data.PlaybackSpec
 import io.mirr.shynigsy.data.SessionStore
+import io.mirr.shynigsy.data.SubtitleTrack
 import io.mirr.shynigsy.player.mpv.MpvPlayer
 import `is`.xyz.mpv.MPVLib
 import org.json.JSONArray
@@ -57,6 +58,18 @@ import kotlin.math.sqrt
 @RunWith(AndroidJUnit4::class)
 class PicturePlaybackRegressionTest {
     private val instrumentation get() = InstrumentationRegistry.getInstrumentation()
+
+    @Test fun darkNoiseDisableReturnsToDirectExoAndPreservesPausedPlayback() =
+        withFixture(PictureSettings(darkNoise = 1)) { fixture, settings ->
+            launch(fixture, withCaption = true).use { scenario ->
+                awaitVisibleAndPause(scenario, useExo = true)
+                awaitSyntheticCaption(scenario)
+                val before = pictureState(scenario)
+                pictureActions(scenario, "picture-dark-noise", "picture-dark-noise-0")
+                awaitPictureTransition(scenario, before, PictureSettings(), replaced = true, settings)
+                assertRenderedColor(scenario)
+            }
+        }
 
     @Test fun firstBrightPresetEnablesVisibleExoEffectsAndPreservesPausedPlayback() = withFixture { fixture, settings ->
         launch(fixture).use { scenario ->
@@ -223,68 +236,77 @@ class PicturePlaybackRegressionTest {
         }
     }
 
-    @Test fun pausedExoUpdatesBrightnessContrastSaturationAndNeutralWithoutReplacingItsRenderer() = withFixture(BRIGHT) { fixture, settings ->
+    @Test fun pausedExoColorUpdatesKeepRendererAndNeutralRestoresDirectOutput() = withFixture { fixture, settings ->
         val store = PicturePresetStore(settings)
         val neutral = store.save("원본 픽셀 검사", PictureSettings())
         val brightness = store.save("밝기 픽셀 검사", PictureSettings(brightness = 30))
         val contrast = store.save("대비 픽셀 검사", PictureSettings(contrast = -35))
         val saturation = store.save("채도 픽셀 검사", PictureSettings(saturation = -100))
-        launch(fixture).use { scenario ->
+        launch(fixture, withCaption = true).use { scenario ->
             awaitVisibleAndPause(scenario, useExo = true)
-            lateinit var initial: Player
-            var position = 0L
-            scenario.onActivity { activity ->
-                initial = field(activity, "player")
-                position = initial.currentPosition
+            awaitSyntheticCaption(scenario)
+            val original = awaitFrame(scenario, "Original paused frame must be visible") { it.coloredSamples > 15 }
+            assertTrue(original.meanChroma > 20)
+            assertTrue(original.lumaDeviation > 20)
+            fun applyPreset(preset: PicturePreset, replaced: Boolean) {
+                val before = pictureState(scenario)
+                selectPicturePreset(scenario, preset)
+                awaitPictureTransition(scenario, before, preset.settings, replaced, settings)
             }
-            val corrected = awaitFrame(scenario, "Saved correction must produce visible video") { it.coloredSamples > 15 }
-            selectPicturePreset(scenario, neutral)
-            val original = awaitFrame(scenario, "Restoring original must redraw the paused video") {
-                it.coloredSamples > 15 && it.meanLuma < corrected.meanLuma - 3
-            }
-            assertTrue("The synthetic fixture must contain colors for saturation comparison", original.meanChroma > 20)
-            assertTrue("The synthetic fixture must contain contrast for comparison", original.lumaDeviation > 20)
-
-            fun assertPreserved(expected: PictureSettings) = scenario.onActivity { activity ->
-                val active = field<Player>(activity, "player")
-                assertSame("Changing an existing effect must keep the same Exo renderer", initial, active)
-                assertTrue(active is ExoPlayer)
-                assertFalse("A paused frame must redraw without resuming playback", active.playWhenReady)
-                assertTrue("Live image correction must not seek the video", abs(active.currentPosition - position) < 150)
-                assertEquals(SPEED, active.playbackParameters.speed, .001f)
-                assertEquals(expected, field<PictureSettings>(activity, "pictureSettings"))
-                assertEquals(expected, store.readCurrent())
-                assertNull(active.playerError)
-            }
-            fun restoreOriginal() {
-                selectPicturePreset(scenario, neutral)
-                awaitFrame(scenario, "Original must remove the correction from the same paused frame") {
-                    it.coloredSamples > 15 && it.meanDifference(original) < 6
-                }
-                assertPreserved(PictureSettings())
-            }
-            assertPreserved(PictureSettings())
-
-            selectPicturePreset(scenario, brightness)
-            awaitFrame(scenario, "Brightness must visibly increase the paused frame luminance") {
+            applyPreset(brightness, replaced = true)
+            awaitFrame(scenario, "Brightness must visibly increase paused luminance") {
                 it.coloredSamples > 15 && it.meanLuma > original.meanLuma + 8
             }
-            assertPreserved(brightness.settings)
-            restoreOriginal()
-
-            selectPicturePreset(scenario, contrast)
-            awaitFrame(scenario, "Lower contrast must reduce the paused frame luminance spread") {
+            applyPreset(contrast, replaced = false)
+            awaitFrame(scenario, "Contrast must update the same paused renderer") {
                 it.coloredSamples > 15 && it.lumaDeviation < original.lumaDeviation * .85
             }
-            assertPreserved(contrast.settings)
-            restoreOriginal()
-
-            selectPicturePreset(scenario, saturation)
-            awaitFrame(scenario, "Zero saturation must make the paused video grayscale") {
+            applyPreset(saturation, replaced = false)
+            awaitFrame(scenario, "Saturation must update the same paused renderer") {
                 it.coloredSamples > 15 && it.meanChroma < 6
             }
-            assertPreserved(saturation.settings)
-            restoreOriginal()
+            applyPreset(neutral, replaced = true)
+            awaitFrame(scenario, "Direct output must restore the same original paused pixels") {
+                it.coloredSamples > 15 && it.meanDifference(original) < 6
+            }
+            // Repeat the boundary: a previously removed graph must be re-creatable.
+            applyPreset(brightness, replaced = true)
+            applyPreset(neutral, replaced = true)
+            assertRenderedColor(scenario)
+        }
+    }
+
+    @Test fun liveColorAndSpatialControlsKeepPlayerWhileNeutralBoundaryKeepsEngineAndCaption() = withFixture(BRIGHT) { fixture, settings ->
+        launch(fixture, withCaption = true).use { scenario ->
+            awaitVisibleAndPause(scenario, useExo = true)
+            awaitSyntheticCaption(scenario)
+            var before = pictureState(scenario)
+            var matrix: Any? = null
+            scenario.onActivity { matrix = field<Any?>(it, "exoPictureEffect") }
+            pictureActions(scenario, "picture-brightness-plus")
+            val color = BRIGHT.copy(brightness = BRIGHT.brightness + 1)
+            awaitPictureTransition(scenario, before, color, replaced = false, settings)
+            scenario.onActivity { assertSame("Color-only slider updates retain their matrix", matrix, field<Any?>(it, "exoPictureEffect")) }
+
+            before = pictureState(scenario)
+            pictureActions(scenario, "picture-balanced", "picture-dark-noise", "picture-dark-noise-2")
+            awaitPictureTransition(scenario, before, color.copy(balanced = true, darkNoise = 2), replaced = false, settings)
+            before = pictureState(scenario)
+            pictureActions(scenario, "picture-balanced", "picture-dark-noise", "picture-dark-noise-0")
+            awaitPictureTransition(scenario, before, color, replaced = false, settings)
+
+            // Returning to COLOR before the debounce deadline cancels the obsolete NONE rebuild.
+            before = pictureState(scenario)
+            pictureActions(scenario, "picture-optimized-default", "picture-brightness-plus")
+            awaitPictureTransition(scenario, before, PictureSettings(brightness = 1), replaced = false, settings)
+
+            scenario.onActivity { field<Player>(it, "player").play() }
+            waitFor(scenario, "Video must be running before leaving the graph") { field<Player>(it, "player").isPlaying }
+            before = pictureState(scenario)
+            pictureActions(scenario, "picture-optimized-default")
+            awaitPictureTransition(scenario, before, PictureSettings(), replaced = true, settings)
+            scenario.onActivity { field<Player>(it, "player").pause() }
+            assertRenderedColor(scenario)
         }
     }
 
@@ -367,6 +389,87 @@ class PicturePlaybackRegressionTest {
         }
     }
 
+    private data class PictureState(val player: ExoPlayer, val position: Long, val playing: Boolean, val speed: Float,
+        val subtitlesEnabled: Boolean, val external: Int?, val local: String?, val caption: String)
+
+    private fun pictureState(scenario: ActivityScenario<NativePlayerActivity>): PictureState {
+        lateinit var result: PictureState
+        scenario.onActivity { activity ->
+            val active = field<ExoPlayer>(activity, "player")
+            result = PictureState(active, active.currentPosition, active.playWhenReady, active.playbackParameters.speed,
+                field(activity, "subtitlesEnabled"), field(activity, "externalSubtitleId"), field(activity, "localSubtitleActiveId"),
+                field<PlexSubtitleOverlayView>(activity, "subtitleOverlay").subtitleText)
+        }
+        return result
+    }
+
+    private fun awaitSyntheticCaption(scenario: ActivityScenario<NativePlayerActivity>) =
+        waitFor(scenario, "The selected real synthetic caption must be visible") { activity ->
+            field<Boolean>(activity, "subtitlesEnabled") && field<Int?>(activity, "externalSubtitleId") == CAPTION_ID &&
+                field<PlexSubtitleOverlayView>(activity, "subtitleOverlay").subtitleText == CAPTION_TEXT
+        }
+
+    private fun awaitPictureTransition(scenario: ActivityScenario<NativePlayerActivity>, before: PictureState,
+        expected: PictureSettings, replaced: Boolean, settings: SharedPreferences) {
+        waitFor(scenario, "The requested Exo graph transition must finish and render its first frame") { activity ->
+            val active = field<Player?>(activity, "player")
+            active is ExoPlayer && (if (replaced) active !== before.player else active === before.player) &&
+                active.playbackState == Player.STATE_READY && field<Boolean>(activity, "playbackFirstFrameReported") &&
+                field<Boolean>(activity, "exoValidated") && field<Any?>(activity, "exoPictureRestartPending") == null &&
+                field<Any?>(activity, "exoPictureRestart") == null && field<PictureSettings>(activity, "pictureSettings") == expected
+        }
+        if (before.caption.isNotEmpty()) waitFor(scenario, "Graph transition must retain the selected caption and its visible text") {
+            field<PlexSubtitleOverlayView>(it, "subtitleOverlay").subtitleText == before.caption
+        }
+        val after = pictureState(scenario)
+        // Go beyond both the 150ms decoder debounce and 80ms paused redraw. An
+        // immediate assertSame would otherwise miss a delayed accidental restart.
+        val stableUntil = SystemClock.elapsedRealtime() + 350
+        do {
+            scenario.onActivity { activity ->
+                val active = field<Player>(activity, "player")
+                assertSame("No delayed second renderer replacement is allowed", after.player, active)
+                if (replaced) assertNotSame(before.player, active) else assertSame(before.player, active)
+                assertTrue(active is ExoPlayer)
+                assertEquals("The explicit engine remains Exo", "exo", settings.getString("playback_engine", null))
+                assertEquals(before.playing, active.playWhenReady)
+                assertEquals(before.speed, active.playbackParameters.speed, .001f)
+                if (!before.playing) assertTrue("Paused position must survive graph changes", abs(active.currentPosition - before.position) < if (replaced) 800 else 150)
+                else assertTrue("Playing position must not reset", active.currentPosition >= before.position - 250)
+                assertEquals(expected, field<PictureSettings>(activity, "pictureSettings"))
+                assertEquals(expected, PicturePresetStore(settings).readCurrent())
+                assertEquals(before.subtitlesEnabled, field<Boolean>(activity, "subtitlesEnabled"))
+                assertEquals(before.external, field<Int?>(activity, "externalSubtitleId"))
+                assertEquals(before.local, field<String?>(activity, "localSubtitleActiveId"))
+                if (before.caption.isNotEmpty()) assertEquals(before.caption, field<PlexSubtitleOverlayView>(activity, "subtitleOverlay").subtitleText)
+                assertNull(active.playerError)
+                val plan = exoPictureGraphPlan(expected)
+                assertEquals(plan, field<ExoPictureGraphPlan>(activity, "exoPicturePlan"))
+                if (plan == ExoPictureGraphPlan.NONE) {
+                    assertNull("Direct output must release its color graph", field<Any?>(activity, "exoPictureEffect"))
+                    assertNull("Direct output must release its spatial graph", field<Any?>(activity, "exoNoiseEffect"))
+                    assertNull(field<Any?>(activity, "exoPictureOwner"))
+                } else {
+                    assertNotNull(field<Any?>(activity, "exoPictureEffect"))
+                    if (plan == ExoPictureGraphPlan.COLOR) assertNull(field<Any?>(activity, "exoNoiseEffect"))
+                    else assertNotNull(field<Any?>(activity, "exoNoiseEffect"))
+                }
+            }
+            Thread.sleep(40)
+        } while (SystemClock.elapsedRealtime() < stableUntil)
+    }
+
+    private fun pictureActions(scenario: ActivityScenario<NativePlayerActivity>, vararg tags: String) {
+        scenario.onActivity { activity ->
+            NativePlayerActivity::class.java.getDeclaredMethod("showPictureSettings").apply { isAccessible = true }.invoke(activity)
+            val dialog = field<PictureSettingsDialog>(activity, "pictureDialog").dialog
+            for (tag in tags + "picture-close") {
+                val view = requireNotNull(dialog.window!!.decorView.findViewWithTag<View>(tag)) { "Missing picture action: $tag" }
+                assertTrue("Picture action must be enabled: $tag", view.performClick())
+            }
+        }
+    }
+
     private fun selectPicturePreset(scenario: ActivityScenario<NativePlayerActivity>, preset: PicturePreset) {
         scenario.onActivity { activity ->
             NativePlayerActivity::class.java.getDeclaredMethod("showPictureSettings")
@@ -408,13 +511,16 @@ class PicturePlaybackRegressionTest {
         }
     }
 
-    private fun launch(fixture: VideoFixture): ActivityScenario<NativePlayerActivity> {
+    private fun launch(fixture: VideoFixture, withCaption: Boolean = false): ActivityScenario<NativePlayerActivity> {
         val item = MediaItem(ITEM, LIBRARY, "합성 영상 보정 검사", "movie", durationMs = 6_000,
             viewItemId = VIEW_ITEM, playbackPartId = PART)
         val spec = PlaybackSpec(item.title, "${fixture.origin}/stream/$PART?ticket=picture-synthetic-ticket",
             itemId = ITEM, libraryId = LIBRARY, partId = PART, viewItemId = VIEW_ITEM,
             resumeMs = 1_000, durationMs = 6_000, sessionId = "picture-synthetic-session",
-            progressToken = "picture-synthetic-context", sourceItem = item, subtitlesPending = true)
+            progressToken = "picture-synthetic-context", sourceItem = item, subtitlesPending = !withCaption,
+            subtitles = if (withCaption) listOf(SubtitleTrack(CAPTION_ID, "Synthetic picture caption", "${fixture.origin}/synthetic-caption.srt",
+                mimeType = "application/x-subrip", source = "external", language = "eng", format = "srt")) else emptyList(),
+            selectedSubtitleId = CAPTION_ID.takeIf { withCaption })
         return ActivityScenario.launch<NativePlayerActivity>(Intent(instrumentation.targetContext, NativePlayerActivity::class.java)
             .putExtra("server", fixture.origin).putExtra("spec", spec.toJson())).also { scenario ->
             scenario.onActivity { it.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) }
@@ -532,7 +638,9 @@ class PicturePlaybackRegressionTest {
 
     private fun withFixture(initial: PictureSettings = PictureSettings(), action: (VideoFixture, SharedPreferences) -> Unit) {
         val context = instrumentation.targetContext
-        assertEquals("Synthetic playback must never run in the real account application", "io.mirr.shyniflex.spoilerqa", context.packageName)
+        assertTrue("Synthetic playback must never run in the real account application", context.packageName in setOf(
+            "io.mirr.shyniflex.spoilerqa", "io.mirr.shyniflex.renewed.spoilerqa",
+            "io.mirr.shyniflex.plex.spoilerqa", "io.mirr.shyniflex.plex.renewed.spoilerqa"))
         assertFalse("Unlock the device before checking video output", (context.getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager).isKeyguardLocked)
         assertTrue(NetworkSecurityPolicy.getInstance().isCleartextTrafficPermitted("127.0.0.1"))
         val settings = context.getSharedPreferences("gsy_settings", Context.MODE_PRIVATE)
@@ -655,6 +763,7 @@ class PicturePlaybackRegressionTest {
                     repeat(length) { check(input.read() >= 0) }
                     when (Uri.parse(request[1]).path) {
                         "/stream/$PART" -> { video = true; streamRequested.countDown(); stream(connection, request[0], headers["range"]) }
+                        "/synthetic-caption.srt" -> bytes(connection, "application/x-subrip", CAPTION_SRT.toByteArray())
                         "/subtitles/$PART" -> json(connection, JSONArray())
                         "/libraries/$LIBRARY/media_info/$PART" -> json(connection, JSONObject()
                             .put("item", JSONObject().put("id", ITEM)).put("markers", JSONArray())
@@ -718,6 +827,9 @@ class PicturePlaybackRegressionTest {
         const val LIBRARY = 5
         const val VIEW_ITEM = 17
         const val PART = 77
+        const val CAPTION_ID = 787
+        const val CAPTION_TEXT = "Picture transition caption"
+        const val CAPTION_SRT = "1\n00:00:00,000 --> 00:00:06,000\nPicture transition caption\n"
         const val SPEED = 1.25f
         val BRIGHT = PictureSettings(8, 2, 2)
     }
