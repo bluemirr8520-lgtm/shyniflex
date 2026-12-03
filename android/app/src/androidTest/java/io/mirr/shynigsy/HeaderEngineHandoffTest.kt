@@ -58,9 +58,9 @@ import kotlin.concurrent.thread
 class HeaderEngineHandoffTest {
     private val instrumentation get() = InstrumentationRegistry.getInstrumentation()
 
-    @Test fun manualExoStartsFromHeadersBeforeMpvCanRenderTheResumeFrame() = handoff("exo")
+    @Test fun manualExoStartsDirectlyWithoutOpeningMpv() = handoff("exo")
 
-    @Test fun automaticExoStartsFromHeadersBeforeMpvCanRenderTheResumeFrame() = handoff("auto")
+    @Test fun legacyAutomaticSettingMigratesToMpvAndNeverSwitches() = handoff("auto")
 
     @Test fun savedZoomKeepsExoAndResizeControlsNeverReplaceThePlayingEngine() = handoff("exo", verifyResize = true)
 
@@ -88,43 +88,27 @@ class HeaderEngineHandoffTest {
                     progressToken = "synthetic-header-context", sourceItem = item, subtitlesPending = true)
                 val intent = Intent(context, NativePlayerActivity::class.java)
                     .putExtra("server", fixture.origin).putExtra("spec", spec.toJson())
-                val mpvFirstFrame = AtomicBoolean()
-                val exoFirstFrame = AtomicBoolean()
-                val headerTracksSeen = AtomicBoolean()
+                val firstFrame = AtomicBoolean()
                 ActivityScenario.launch<NativePlayerActivity>(intent).use { scenario ->
-                    assertTrue("The native probe must request the synthetic original", fixture.streamRequested.await(10, TimeUnit.SECONDS))
+                    assertTrue("The selected engine must request the original", fixture.streamRequested.await(10, TimeUnit.SECONDS))
                     scenario.onActivity { activity ->
                         activity.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-                        val native = field<Player>(activity, "player") as MpvPlayer
-                        native.volume = 0f
-                        native.addListener(object : Player.Listener {
-                            override fun onRenderedFirstFrame() { mpvFirstFrame.set(true) }
-                            override fun onTracksChanged(tracks: Tracks) {
-                                if (native.manualExoEvidence(emptyList(), null, null) != null)
-                                    headerTracksSeen.set(true)
-                            }
+                        val selected = field<Player>(activity, "player")
+                        assertEquals(preference == "exo", selected is ExoPlayer)
+                        assertFalse("No native engine probe is allowed", field<Boolean>(activity, "mpvProbePending"))
+                        assertEquals(if (preference == "exo") "exo" else "mpv",
+                            settings.getString("playback_engine", null))
+                        selected.volume = 0f
+                        selected.addListener(object : Player.Listener {
+                            override fun onRenderedFirstFrame() { firstFrame.set(true) }
                         })
                     }
                     fixture.releaseHeaders.countDown()
-                    waitFor(scenario, "The real Activity must choose Exo while the resume-frame bytes remain withheld", 7_000) {
-                        field<Player?>(it, "player") is ExoPlayer
-                    }
-                    assertEquals("No resumed video data is released before the engine handoff", 1L, fixture.releaseTail.count)
-                    assertFalse("MPV must not render the resumed first frame as an Exo prerequisite", mpvFirstFrame.get())
-                    assertTrue("MPV must independently enumerate the audio/video headers", headerTracksSeen.get())
-                    scenario.onActivity { activity ->
-                        val exo = field<Player>(activity, "player") as ExoPlayer
-                        exo.volume = 0f
-                        assertEquals("The requested original resume point must survive replacement", RESUME_MS, exo.currentPosition)
-                        assertEquals("The source identity must survive replacement", PART, field<PlaybackSpec>(activity, "spec").partId)
-                        exo.addListener(object : Player.Listener {
-                            override fun onRenderedFirstFrame() { exoFirstFrame.set(true) }
-                        })
-                    }
+                    assertEquals("Playback remains in the selected engine before media data arrives", 1L, fixture.releaseTail.count)
                     fixture.releaseTail.countDown()
-                    waitFor(scenario, "Exo must decode the same source, advance from its resume point and retain external Korean subtitles", 12_000) { activity ->
+                    waitFor(scenario, "The selected engine must decode the source, advance from its resume point and retain external Korean subtitles", 12_000) { activity ->
                         val active = field<Player?>(activity, "player")
-                        active is ExoPlayer && exoFirstFrame.get() && active.isPlaying &&
+                        active != null && (if (preference == "exo") active is ExoPlayer else active is MpvPlayer) && firstFrame.get() && active.isPlaying &&
                             active.currentPosition >= RESUME_MS + 300 && active.currentPosition < 5_500 &&
                             active.currentTracks.groups.any { it.type == C.TRACK_TYPE_VIDEO && it.isSelected } &&
                             active.currentTracks.groups.any { it.type == C.TRACK_TYPE_AUDIO && it.isSelected } &&
@@ -136,7 +120,7 @@ class HeaderEngineHandoffTest {
                         active.pause()
                         assertTrue(field<PlaybackSpec>(activity, "spec").subtitles.any { it.id == SUBTITLE_ID })
                     }
-                    if (verifyResize) verifyExoResizeAndFallback(scenario)
+                    if (verifyResize) verifyExoResizeAndExplicitEngineChange(scenario)
                     fixture.assertHealthy()
                 }
             } finally {
@@ -150,7 +134,7 @@ class HeaderEngineHandoffTest {
         }
     }
 
-    private fun verifyExoResizeAndFallback(scenario: ActivityScenario<NativePlayerActivity>) {
+    private fun verifyExoResizeAndExplicitEngineChange(scenario: ActivityScenario<NativePlayerActivity>) {
         lateinit var original: ExoPlayer
         var sourcePosition = 0L
         scenario.onActivity {
@@ -231,7 +215,15 @@ class HeaderEngineHandoffTest {
             NativePlayerActivity::class.java.getDeclaredMethod("fallbackFromExo", Player::class.java)
                 .apply { isAccessible = true }.invoke(activity, original)
         }
-        waitFor(scenario, "A real engine fallback must restore MPV without double-applying Exo zoom", 10_000) {
+        scenario.onActivity { activity ->
+            assertSame("An Exo error must not automatically start MPV", original, field<Player>(activity, "player"))
+            assertTrue(field<android.widget.LinearLayout>(activity, "errorPanel").isShown)
+            assertEquals("exo", activity.getSharedPreferences("gsy_settings", Context.MODE_PRIVATE).getString("playback_engine", null))
+            NativePlayerActivity::class.java.getDeclaredMethod("applyPlaybackEnginePreference",
+                io.mirr.shynigsy.player.PlaybackEnginePreference::class.java).apply { isAccessible = true }
+                .invoke(activity, io.mirr.shynigsy.player.PlaybackEnginePreference.MPV)
+        }
+        waitFor(scenario, "Only an explicit engine selection starts MPV and restores zoom once", 10_000) {
             val active = field<Player?>(it, "player")
             active is MpvPlayer && active.playbackState == Player.STATE_READY
         }

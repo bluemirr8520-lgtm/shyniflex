@@ -16,7 +16,7 @@ class NativePlaybackFormatsTest {
             assertTrue(codec, sourceNeedsNativeEngine(null, codec, null))
         for (codec in listOf("wmav1", "wmav2", "WMAPRO", "wmalossless", "wmavoice"))
             assertTrue(codec, sourceNeedsNativeEngine(null, null, codec))
-        assertEquals(EngineStart.SAFE_MPV, engineStart(PlaybackEnginePreference.EXO, false, false,
+        assertEquals(EngineStart.MANUAL_EXO, engineStart(PlaybackEnginePreference.EXO, false, false,
             false, false, false, false, nativeFormat = true))
     }
 

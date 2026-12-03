@@ -52,7 +52,9 @@ import kotlin.concurrent.thread
 class ExoEmbeddedSubtitlePlaybackTest {
     private val instrumentation get() = InstrumentationRegistry.getInstrumentation()
 
-    @Test fun subripReselectionUsesMpvAfterExternalAndOff() = verify("subrip", "Embedded SubRip cue")
+    @Test fun subripReselectionKeepsExoAfterExternalAndOff() = verify("subrip", "Embedded SubRip cue")
+    @Test fun exoBitmapCaptionUsesItsOwnSubtitleViewWithoutChangingEngine() =
+        verify("subrip", "Embedded SubRip cue", bitmapCues = true)
     @Test fun subripPausedSeekStaysInExoAtTheTarget() = verify("subrip", "Embedded SubRip cue", seekOnly = true)
     @Test fun subripPlayingSeekStaysInExoAtTheTarget() = verify("subrip", "Embedded SubRip cue", seekOnly = true, seekWhilePlaying = true)
     @Test fun subripRemoteSeekNearEofRetainsPausedTarget() = verify("subrip", "Embedded SubRip cue", seekOnly = true, seekNearEnd = true)
@@ -64,17 +66,17 @@ class ExoEmbeddedSubtitlePlaybackTest {
         verify("subrip", "Embedded SubRip cue", resumeMs = 600, switchFromMpv = true)
     @Test fun manualSwitchKeepsSecondNativeSubripWhenServerListsNoSubtitles() =
         verify("subrip", "Second same-language caption", resumeMs = 600, switchFromMpv = true, unlisted = true)
-    @Test fun webmWebvttRetainsMpvAndShowsTheSubtitle() = verify("webvtt", "Embedded WebVTT cue")
-    @Test fun mismatchedNativeCodecKeepsMpv() = verify("subrip", "Embedded SubRip cue", reportedFormat = "webvtt")
+    @Test fun webmWebvttKeepsTheChosenExoEngine() = verify("webvtt", "Embedded WebVTT cue")
+    @Test fun mismatchedServerSubtitleMetadataKeepsExoAndReportsTheCaption() = verify("subrip", "Embedded SubRip cue", reportedFormat = "webvtt")
     @Test fun manualInitialUnlistedSubripResumesAndSeeksInExoWithoutServerVtt() =
         verify("subrip", "Embedded SubRip cue", resumeMs = 600, seekOnly = true, unsafeInventory = "missing")
-    @Test fun manualInitialMultipleSubripUsesTheSelectedSecondTrackAtResumeAndAfterSkips() =
+    @Test fun manualInitialMultipleSubripDoesNotSwitchEnginesWhenServerChoiceIsAmbiguous() =
         verify("subrip", "Second same-language caption", resumeMs = 600, unsafeInventory = "multiple")
 
     private fun verify(format: String, cue: String, reportedFormat: String = format, resumeMs: Long = 0,
         seekOnly: Boolean = false, seekWhilePlaying: Boolean = false, seekNearEnd: Boolean = false,
         switchFromMpv: Boolean = false, unlisted: Boolean = false, unsafeInventory: String? = null,
-        preloaded: Boolean = false) {
+        preloaded: Boolean = false, bitmapCues: Boolean = false) {
         val context = instrumentation.targetContext
         assumeTrue("Only the isolated synthetic QA package may use these fixtures", context.packageName.endsWith(".spoilerqa"))
         assertFalse("Unlock the device before rendering", (context.getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager).isKeyguardLocked)
@@ -155,16 +157,20 @@ class ExoEmbeddedSubtitlePlaybackTest {
                         fixture.assertHealthy()
                         return@use
                     }
-                    if (reportedFormat != format || format == "webvtt") {
-                        await(scenario, "A codec mismatch must retain MPV") { activity ->
+                    if (reportedFormat != format || unsafeInventory == "multiple") {
+                        await(scenario, "Ambiguous server subtitles must not replace the selected Exo engine") { activity ->
                             val active = field<Player?>(activity, "player")
-                            if (active is MpvPlayer) active.volume = 0f
-                            val retained = active is MpvPlayer && active.playbackState == Player.STATE_READY &&
-                                field<String?>(activity, "forceMpvSession") == "synthetic-exo-session:$PART" &&
-                                !field<Boolean>(activity, "mpvProbePending") &&
-                                field<PlexSubtitleOverlayView>(activity, "subtitleOverlay").subtitleText == cue
-                            if (retained) active?.pause()
-                            retained
+                            active is ExoPlayer && active.playbackState == Player.STATE_READY &&
+                                field<Boolean>(activity, "playbackFirstFrameReported") &&
+                                (field<String?>(activity, "exoSubtitleUnavailable") != null ||
+                                    field<PlexSubtitleOverlayView>(activity, "subtitleOverlay").subtitleText == cue)
+                        }
+                        scenario.onActivity { activity ->
+                            val active = field<Player>(activity, "player")
+                            assertTrue(active is ExoPlayer)
+                            assertFalse(field<Boolean>(activity, "mpvProbePending"))
+                            assertEquals("exo", settings.getString("playback_engine", null))
+                            active.pause()
                         }
                         return@use
                     }
@@ -183,6 +189,21 @@ class ExoEmbeddedSubtitlePlaybackTest {
                         val active = field<Player>(activity, "player")
                         assertNull(active.playerError)
                         assertTrue(field<PlexSubtitleOverlayView>(activity, "subtitleOverlay").appearance.verticalWriting)
+                    }
+                    if (bitmapCues) {
+                        scenario.onActivity { activity ->
+                            val original = field<Player>(activity, "player")
+                            val image = android.graphics.Bitmap.createBitmap(8, 8, android.graphics.Bitmap.Config.ARGB_8888)
+                            val cues = androidx.media3.common.text.CueGroup(listOf(
+                                androidx.media3.common.text.Cue.Builder().setBitmap(image).build()), 0)
+                            NativePlayerActivity::class.java.getDeclaredMethod("renderEmbeddedCues",
+                                androidx.media3.common.text.CueGroup::class.java).apply { isAccessible = true }.invoke(activity, cues)
+                            assertSame(original, field<Player>(activity, "player"))
+                            assertTrue(original is ExoPlayer)
+                            assertEquals(android.view.View.VISIBLE, field<PlayerView>(activity, "playerView").subtitleView!!.visibility)
+                            assertEquals(android.view.View.GONE, field<PlexSubtitleOverlayView>(activity, "subtitleOverlay").visibility)
+                        }
+                        return@use
                     }
                     if (unsafeInventory == "multiple") {
                         verifyNativeSubripSkips(scenario)
@@ -227,8 +248,8 @@ class ExoEmbeddedSubtitlePlaybackTest {
                             field<PlexSubtitleOverlayView>(it, "subtitleOverlay").subtitleText.isEmpty()
                     }
                     selectMenu(scenario, "Synthetic embedded")
-                    await(scenario, "Reselecting the embedded subtitle must restore its cue in MPV") {
-                        field<Player>(it, "player") is MpvPlayer &&
+                    await(scenario, "Reselecting the embedded subtitle must retain Exo and restore its cue") {
+                        field<Player>(it, "player") is ExoPlayer &&
                             field<PlexSubtitleOverlayView>(it, "subtitleOverlay").subtitleText == cue
                     }
                     fixture.assertHealthy()

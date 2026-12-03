@@ -152,6 +152,9 @@ internal fun TvSidebar(onLibraries: () -> Unit, onRefresh: () -> Unit, onLogout:
                         style = MaterialTheme.typography.labelMedium, letterSpacing = 1.sp,
                         maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
+                item(key = "sidebar-version") {
+                    AppVersionLabel(Modifier.padding(start = 8.dp, end = 8.dp, bottom = 8.dp))
+                }
                 item(key = "sidebar-home") { TvSidebarItem("홈", cinemaIcon(CinemaGlyph.Home), homeSelected, onHome) }
                 item(key = "sidebar-search") {
                     TvSidebarItem("검색", cinemaIcon(CinemaGlyph.Search), searchSelected, onSearch, Modifier.testTag("sidebar-search"))
@@ -190,6 +193,7 @@ internal fun TvSidebar(onLibraries: () -> Unit, onRefresh: () -> Unit, onLogout:
                 color = MaterialTheme.colorScheme.primary,
                 style = MaterialTheme.typography.labelMedium, letterSpacing = 1.sp,
                 maxLines = 1, overflow = TextOverflow.Ellipsis)
+            AppVersionLabel(Modifier.padding(start = 8.dp, end = 8.dp, bottom = 8.dp))
             TvSidebarItem("홈", cinemaIcon(CinemaGlyph.Home), homeSelected, onHome)
             TvSidebarItem("검색", cinemaIcon(CinemaGlyph.Search), searchSelected, onSearch, Modifier.testTag("sidebar-search"))
             Text("라이브러리", Modifier.fillMaxWidth().padding(start = 8.dp, top = 10.dp, bottom = 4.dp).testTag("tv-sidebar-library-heading"),

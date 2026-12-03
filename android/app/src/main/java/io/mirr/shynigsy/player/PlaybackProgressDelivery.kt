@@ -1,7 +1,5 @@
 package io.mirr.shynigsy.player
 
-import io.mirr.shynigsy.data.ApiException
-import java.io.IOException
 import java.net.ProtocolException
 import java.net.SocketTimeoutException
 import javax.net.ssl.SSLHandshakeException
@@ -15,21 +13,34 @@ import kotlinx.coroutines.withTimeoutOrNull
 
 private data class ProgressAttempt<T>(val value: T)
 
+// Saves run on the independent writer, never on the playback/UI thread. A five-second
+// cutoff cancelled valid responses from busy servers before their transport budget.
+internal const val PLAYBACK_PROGRESS_ATTEMPT_TIMEOUT_MS = 15_000L
+internal const val PLAYBACK_PROGRESS_HANDOFF_TIMEOUT_MS = 50_000L
+
 internal fun isTransientProgressFailure(error: Exception): Boolean {
     if (error is CancellationException) return false
-    if (error is ApiException && (error.status == 408 || error.status == 429 || error.status in 500..599)) return true
-    val transport = when {
-        error is IOException -> error
-        error is ApiException && error.status == 0 -> error.cause as? IOException
-        else -> null
-    } ?: return false
+    playbackProgressHttpStatus(error)?.let { status ->
+        return status == 408 || status == 429 || status in 500..599
+    }
+    val transport = playbackProgressTransport(error) ?: return false
     return transport !is ProtocolException && transport !is SSLHandshakeException && transport !is SSLPeerUnverifiedException
+}
+
+/** Queue behind a manual watch change before starting the bounded network attempts. */
+internal suspend fun <T> commitPlaybackProgress(
+    pause: suspend (Long) -> Unit = { delay(it) },
+    attemptTimeoutMs: Long = PLAYBACK_PROGRESS_ATTEMPT_TIMEOUT_MS,
+    send: suspend () -> T,
+): T = PlaybackCompletionSignals.withWatchMutation {
+    // send rechecks the original account and manual-choice revision on every attempt.
+    retryPlaybackProgress(pause, attemptTimeoutMs, send)
 }
 
 /** Retry this immutable snapshot only; authorization is rechecked by each send. */
 internal suspend fun <T> retryPlaybackProgress(
     pause: suspend (Long) -> Unit = { delay(it) },
-    attemptTimeoutMs: Long = 5_000,
+    attemptTimeoutMs: Long = PLAYBACK_PROGRESS_ATTEMPT_TIMEOUT_MS,
     send: suspend () -> T,
 ): T {
     require(attemptTimeoutMs > 0)

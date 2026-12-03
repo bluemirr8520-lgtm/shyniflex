@@ -56,6 +56,7 @@ internal fun MobileMoreMenu(
             item(key = "heading") {
                 Text("더보기", Modifier.padding(horizontal = 10.dp, vertical = 8.dp).semantics { heading() },
                     style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+                AppVersionLabel(Modifier.padding(start = 10.dp, end = 10.dp, bottom = 8.dp))
             }
             item(key = "refresh") {
                 MobileMoreAction("새로고침", cinemaIcon(CinemaGlyph.Refresh), "mobile-more-refresh") {

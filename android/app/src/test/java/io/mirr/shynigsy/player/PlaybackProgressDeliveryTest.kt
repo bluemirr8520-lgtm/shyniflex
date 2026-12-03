@@ -11,6 +11,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.junit.Assert.*
@@ -25,6 +26,68 @@ class PlaybackProgressDeliveryTest {
         // the same exception. It must still retain that original as a cause.
         assertTrue("The original failure must remain in the causal chain",
             generateSequence(actual) { it.cause }.take(16).any { it === expected })
+    }
+
+    @Test fun queuedWatchMutationDoesNotConsumeTheNetworkAttemptBudget() = runBlocking {
+        val lockHeld = CompletableDeferred<Unit>()
+        val releaseLock = CompletableDeferred<Unit>()
+        val manualWrite = async(start = CoroutineStart.UNDISPATCHED) {
+            PlaybackCompletionSignals.withWatchMutation {
+                lockHeld.complete(Unit)
+                releaseLock.await()
+            }
+        }
+        lockHeld.await()
+        var attempts = 0
+        val progress = async(start = CoroutineStart.UNDISPATCHED) {
+            commitPlaybackProgress(pause = {}, attemptTimeoutMs = 20) {
+                attempts++
+                "committed"
+            }
+        }
+        try {
+            // Longer than all three old per-attempt budgets, without starting HTTP.
+            delay(100)
+            assertTrue(progress.isActive)
+            assertEquals(0, attempts)
+        } finally { releaseLock.complete(Unit) }
+        manualWrite.await()
+        assertEquals("committed", withTimeout(2_000) { progress.await() })
+        assertEquals(1, attempts)
+    }
+
+    @Test fun changedOwnerWhileQueuedCannotWriteOrAcknowledgeSuccess() = runBlocking {
+        val releaseLock = CompletableDeferred<Unit>()
+        val manualWrite = async(start = CoroutineStart.UNDISPATCHED) {
+            PlaybackCompletionSignals.withWatchMutation { releaseLock.await() }
+        }
+        val acknowledgement = CompletableDeferred<Boolean>()
+        var ownerCurrent = true
+        var writes = 0
+        val progress = async(start = CoroutineStart.UNDISPATCHED) {
+            runCatching {
+                deliverPlaybackProgress(acknowledgement) {
+                    commitPlaybackProgress {
+                        if (!ownerCurrent) throw CancellationException("fixture owner changed")
+                        writes++
+                        true
+                    }
+                }
+            }.exceptionOrNull()
+        }
+        ownerCurrent = false
+        releaseLock.complete(Unit)
+        manualWrite.await()
+        assertTrue(progress.await() is CancellationException)
+        assertFalse(acknowledgement.await())
+        assertEquals(0, writes)
+    }
+
+    @Test fun wrappedPermanentTransportCausesAreNotRetried() {
+        for (failure in listOf(ProtocolException("fixture"), SSLHandshakeException("fixture"), SSLPeerUnverifiedException("fixture"))) {
+            assertFalse(isTransientProgressFailure(IOException("fixture connection wrapper", failure)))
+        }
+        assertTrue(isTransientProgressFailure(IOException("fixture connection wrapper", SocketTimeoutException("fixture"))))
     }
 
     @Test fun transportFailuresRetryTheSameOperationWithBoundedBackoff() = runBlocking {

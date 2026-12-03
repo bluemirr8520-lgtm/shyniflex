@@ -160,7 +160,7 @@ class GestureControlsPlaybackTest {
         }
     }
 
-    @Test fun choosingEngineAppliesCurrentPreferenceAndRetainsSafeLocalFallback() = withFixture(false) { scenario ->
+    @Test fun choosingEngineAppliesImmediatelyAndStaysSelectedForLocalPlayback() = withFixture(false) { scenario ->
         var position = 0L
         waitFor(scenario, "source ready for engine settings") { activity ->
             val active = findView<PlayerView>(activity.findViewById(android.R.id.content))?.player
@@ -173,15 +173,15 @@ class GestureControlsPlaybackTest {
         scenario.onActivity { it.findViewById<View>(R.id.player_settings).performClick() }
         waitForWindow("engine settings row is actionable") { clickWindowText("재생 엔진") }
         waitForWindow("engine selection choices are visible") {
-            activeWindowChoiceLabels() == listOf("자동", "MPV", "ExoPlayer")
+            activeWindowChoiceLabels() == listOf("MPV", "ExoPlayer")
         }
         assertTrue(clickWindowText("ExoPlayer"))
-        waitFor(scenario, "engine choice applies immediately while the local fixture retains its safe MPV fallback") { activity ->
+        waitFor(scenario, "engine choice applies immediately without a hidden MPV fallback") { activity ->
             val active = findView<PlayerView>(activity.findViewById(android.R.id.content))?.player
             val currentChoice = NativePlayerActivity::class.java.getDeclaredField("enginePreferenceForContent")
                 .apply { isAccessible = true }.get(activity)
             activity.getSharedPreferences("gsy_settings", Context.MODE_PRIVATE).getString("playback_engine", null) == "exo" &&
-                currentChoice == PlaybackEnginePreference.EXO && active is MpvPlayer &&
+                currentChoice == PlaybackEnginePreference.EXO && active is androidx.media3.exoplayer.ExoPlayer &&
                 active.playbackState == Player.STATE_READY && !active.playWhenReady && abs(active.currentPosition - position) < 800
         }
     }

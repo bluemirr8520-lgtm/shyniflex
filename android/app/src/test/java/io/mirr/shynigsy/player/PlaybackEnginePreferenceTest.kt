@@ -6,39 +6,32 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class PlaybackEnginePreferenceTest {
-    @Test fun knownNonCandidateStartsWithoutTheAutomaticMetadataRoundTrip() {
-        fun initial(preference: PlaybackEnginePreference, video: String?, audio: String?) =
-            engineStart(preference, false, false, false, false, false, false,
-                sourceVideoCodec = video, selectedAudioCodec = audio)
-        for ((video, audio) in listOf("hevc" to "aac", "av1" to "aac", "h264" to "dts", "h264" to "eac3")) {
-            assertEquals(EngineStart.MPV, initial(PlaybackEnginePreference.AUTO, video, audio))
-            assertEquals(EngineStart.MANUAL_EXO, initial(PlaybackEnginePreference.EXO, video, audio))
-        }
-        for ((video, audio) in listOf(null to null, "" to " ", "H264" to " AAC ", "avc1" to "mp4a")) {
-            assertEquals(EngineStart.AUTO, initial(PlaybackEnginePreference.AUTO, video, audio))
+    @Test fun automaticAndUnknownSettingsMigrateToMpvAndChoicesContainOnlyExplicitEngines() {
+        assertEquals(listOf("mpv", "exo"), PlaybackEnginePreference.entries.map { it.key })
+        for (saved in listOf(null, "auto", "invalid", ""))
+            assertEquals(PlaybackEnginePreference.MPV, PlaybackEnginePreference.fromKey(saved))
+        assertEquals(PlaybackEnginePreference.EXO, PlaybackEnginePreference.fromKey("exo"))
+    }
+
+    @Test fun sourceAndFailureHintsNeverOverrideAnExplicitEngine() {
+        for (preference in PlaybackEnginePreference.entries) {
+            val expected = if (preference == PlaybackEnginePreference.EXO) EngineStart.MANUAL_EXO else EngineStart.MPV
+            assertEquals(expected, engineStart(preference))
+            assertEquals(expected, engineStart(preference, forceMpv = true, serverConversion = true,
+                privateMedia = true, softwareOnly = true, nativeTextRestore = true, sessionMissing = true,
+                nativeFormat = true, libraryShaderSelected = true, sourceVideoCodec = "wmv3", selectedAudioCodec = "dts"))
         }
     }
 
-    private fun start(preference: PlaybackEnginePreference, forced: Boolean = false,
-        converted: Boolean = false, spoiler: Boolean = false, software: Boolean = false,
-        textRestore: Boolean = false, noSession: Boolean = false, shader: Boolean = false) =
-        engineStart(preference, forced, converted, spoiler, software, textRestore, noSession, libraryShaderSelected = shader)
-
-    @Test fun choiceDefaultsAndUnsafeSourcesPreserveMpv() {
-        assertEquals(PlaybackEnginePreference.AUTO, PlaybackEnginePreference.fromKey(null))
-        assertEquals(PlaybackEnginePreference.AUTO, PlaybackEnginePreference.fromKey("invalid"))
-        assertEquals(PlaybackEnginePreference.EXO, PlaybackEnginePreference.fromKey("exo"))
-        assertEquals(EngineStart.AUTO, start(PlaybackEnginePreference.AUTO))
-        assertEquals(EngineStart.MPV, start(PlaybackEnginePreference.AUTO, shader = true))
-        assertEquals(EngineStart.MANUAL_EXO, start(PlaybackEnginePreference.EXO, shader = true))
-        assertEquals(EngineStart.MPV, start(PlaybackEnginePreference.MPV))
-        assertEquals(EngineStart.MANUAL_EXO, start(PlaybackEnginePreference.EXO))
-        assertEquals(EngineStart.MPV, start(PlaybackEnginePreference.EXO, forced = true))
-        assertEquals(EngineStart.SAFE_MPV, start(PlaybackEnginePreference.EXO, converted = true))
-        assertEquals(EngineStart.SAFE_MPV, start(PlaybackEnginePreference.EXO, spoiler = true))
-        assertEquals(EngineStart.SAFE_MPV, start(PlaybackEnginePreference.EXO, software = true))
-        assertEquals(EngineStart.SAFE_MPV, start(PlaybackEnginePreference.EXO, textRestore = true))
-        assertEquals(EngineStart.SAFE_MPV, start(PlaybackEnginePreference.EXO, noSession = true))
+    @Test fun unknownOrUnsupportedSubtitlesDoNotRejectPlayableExoAudioVideo() {
+        val video = ExtractedTrack(C.TRACK_TYPE_VIDEO, MimeTypes.VIDEO_H265, true, true)
+        val audio = ExtractedTrack(C.TRACK_TYPE_AUDIO, MimeTypes.AUDIO_E_AC3, true, true)
+        val unavailable = ExtractedTrack(C.TRACK_TYPE_TEXT, MimeTypes.APPLICATION_PGS, false, false)
+        assertTrue(fixedExoAvTracksPlayable(listOf(video, audio, unavailable)))
+        assertTrue(fixedExoAvTracksPlayable(listOf(video)))
+        assertFalse(fixedExoAvTracksPlayable(listOf(video.copy(selected = false), audio)))
+        assertFalse(fixedExoAvTracksPlayable(listOf(video.copy(supported = false), audio)))
+        assertFalse(fixedExoAvTracksPlayable(listOf(video, audio.copy(selected = false))))
     }
 
     @Test fun manualExoAcceptsSupportedAdditionalCodecsWithoutDroppingEmbeddedSubtitles() {
