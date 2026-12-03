@@ -49,7 +49,7 @@ class PlexResolutionPlaybackTest {
     private fun assertContinuousPlayback(engine: String) {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val context = instrumentation.targetContext
-        check(context.packageName.endsWith(".debug"))
+        check(context.packageName.endsWith(".debug") || context.packageName.endsWith(".spoilerqa"))
         val sessions = SessionStore(context)
         assertNull("Use an isolated application with no signed-in account", sessions.loadLast())
         val prefs = context.getSharedPreferences("gsy_settings", Context.MODE_PRIVATE)
@@ -138,7 +138,9 @@ class PlexResolutionPlaybackTest {
     @Test fun playerSelects720pSeeksAndReturnsToOriginalAtSamePosition() {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val context = instrumentation.targetContext
-        check(context.packageName.endsWith(".debug")) { "Use the isolated test application." }
+        check(context.packageName.endsWith(".debug") || context.packageName.endsWith(".spoilerqa")) {
+            "Use the isolated test application."
+        }
         val sessions = SessionStore(context)
         assertNull("The test app must not contain a real session", sessions.loadLast())
         val assets = instrumentation.context.assets
