@@ -18,6 +18,8 @@ import io.mirr.shynigsy.data.MediaItem
 import io.mirr.shynigsy.data.PlaybackSpec
 import io.mirr.shynigsy.data.SessionStore
 import io.mirr.shynigsy.player.ExoServerHlsPlayer
+import io.mirr.shynigsy.player.PictureSettings
+import io.mirr.shynigsy.player.encodePictureSettings
 import io.mirr.shynigsy.player.NativePlayerActivity
 import org.json.JSONArray
 import org.json.JSONObject
@@ -46,7 +48,11 @@ import kotlin.concurrent.thread
 class ExoServerHlsPlaybackTest {
     private val instrumentation get() = InstrumentationRegistry.getInstrumentation()
 
-    @Test fun hlsResumeSeekAndSavedProgressUseSourceClockWithoutSwitchingEngine() {
+    @Test fun hlsResumeSeekAndSavedProgressUseSourceClockWithoutSwitchingEngine() = verifyConversion(false)
+
+    @Test fun disablingColorEffectsKeepsTheHlsSourcePositionAndPause() = verifyConversion(true)
+
+    private fun verifyConversion(disableColorEffects: Boolean) {
         val context = instrumentation.targetContext
         assumeTrue("Only the isolated QA package may use this synthetic account", context.packageName.endsWith(".spoilerqa"))
         assertFalse("Unlock the device for video rendering", (context.getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager).isKeyguardLocked)
@@ -63,7 +69,10 @@ class ExoServerHlsPlaybackTest {
                 settings.edit().putString("playback_engine", "exo").putFloat("playback_speed", 1f)
                     .putBoolean("continuous_playback", false).putBoolean("language_study_auto_open", false)
                     .putInt("resize_mode", 0).putFloat("resize_scale", 1f)
-                    .remove("picture_settings_v1").commit()
+                    .apply {
+                        if (disableColorEffects) putString("picture_settings_v1", encodePictureSettings(PictureSettings(brightness = 8)))
+                        else remove("picture_settings_v1")
+                    }.commit()
                 sessions.save(fixture.origin, TOKEN, "합성 HLS 검사")
                 val item = MediaItem(ITEM, VIEW, "합성 HLS 회차", "episode", durationMs = DURATION,
                     viewItemId = VIEW_ITEM, playbackPartId = PART)
@@ -146,6 +155,44 @@ class ExoServerHlsPlaybackTest {
                     assertEquals(listOf(TARGET), fixture.seekStarts.toList())
                     assertTrue("The fixed original HLS session must be retired by exact ID",
                         fixture.closedInitial.await(5, TimeUnit.SECONDS))
+                    if (disableColorEffects) {
+                        lateinit var corrected: Player
+                        var sourcePosition = 0L
+                        var previousTransport: String? = null
+                        scenario.onActivity { activity ->
+                            corrected = field(activity, "player")
+                            corrected.pause()
+                            sourcePosition = corrected.currentPosition
+                            assertNotNull(field<ExoPlayer?>(activity, "exoPictureOwner"))
+                            NativePlayerActivity::class.java.getDeclaredField("speed").apply { isAccessible = true }.setFloat(activity, 1.25f)
+                            corrected.setPlaybackSpeed(1.25f)
+                            previousTransport = field<PlaybackSpec>(activity, "spec").hlsSessionId
+                            NativePlayerActivity::class.java.getDeclaredField("pictureSettings")
+                                .apply { isAccessible = true }.set(activity, PictureSettings())
+                            settings.edit().putString("picture_settings_v1", encodePictureSettings(PictureSettings())).commit()
+                            NativePlayerActivity::class.java.getDeclaredMethod("applyPictureToPlayer")
+                                .apply { isAccessible = true }.invoke(activity)
+                        }
+                        await(scenario, "Disabling effects must retain Exo, pause, speed and the original clock") { activity ->
+                            val active = field<Player?>(activity, "player")
+                            active is ExoPlayer && active !== corrected && active.playbackState == Player.STATE_READY &&
+                                !active.playWhenReady && kotlin.math.abs(active.currentPosition - sourcePosition) < 400 &&
+                                active.duration == DURATION && active.playbackParameters.speed == 1.25f &&
+                                field<ExoPlayer?>(activity, "exoPictureOwner") == null &&
+                                field<Boolean>(activity, "playbackFirstFrameReported")
+                        }
+                        scenario.onActivity { activity ->
+                            assertEquals(sourcePosition, field<PlaybackSpec>(activity, "spec").streamStartPositionMs)
+                            assertEquals("exo", settings.getString("playback_engine", null))
+                            assertNotEquals(previousTransport, field<PlaybackSpec>(activity, "spec").hlsSessionId)
+                            assertEquals(sourcePosition, fixture.seekStarts.last())
+                            field<Player>(activity, "player").play()
+                        }
+                        await(scenario, "Direct output must resume from that same conversion source position") { activity ->
+                            val active = field<Player?>(activity, "player")
+                            active is ExoPlayer && active.isPlaying && active.currentPosition > sourcePosition + 200
+                        }
+                    }
                     fixture.assertHealthy()
                 }
             } finally {

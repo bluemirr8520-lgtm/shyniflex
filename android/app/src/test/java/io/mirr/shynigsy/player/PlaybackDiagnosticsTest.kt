@@ -5,6 +5,15 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class PlaybackDiagnosticsTest {
+    @Test fun exoFrameCountsAreReportedOnlyWhenMeasuredAndBounded() {
+        val measured = playbackDiagnosticLog("exo", 3, true, true, null, 20_000, 240, 3)
+        assertTrue(measured.contains("drops=3 rendered=240"))
+        val invalid = playbackDiagnosticLog("exo", 3, true, true, null, 20_000, -1, Long.MAX_VALUE)
+        assertTrue(invalid.contains("drops=-1 rendered=-1"))
+        val otherEngine = playbackDiagnosticLog("mpv", 3, true, true, null, 20_000, 240, 3)
+        assertTrue(otherEngine.contains("drops=-1 rendered=-1"))
+    }
+
     @Test fun exoUsesItsOwnBufferMeasurementWithoutInventingNativeTelemetry() {
         val log = playbackDiagnosticLog("exo", 3, true, true, null, 12_500)
         assertTrue(log.contains("cache_s=12.50"))

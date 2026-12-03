@@ -1,6 +1,7 @@
 package io.mirr.shynigsy.player
 
 import androidx.media3.common.C
+import androidx.media3.common.Effect
 import androidx.media3.common.Format
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
@@ -8,6 +9,24 @@ import androidx.media3.common.Tracks
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.effect.RgbMatrix
 import java.util.Locale
+
+/** The installed graph is independent of slider values and of MPV-only shader preferences. */
+internal enum class ExoPictureGraphPlan { NONE, COLOR, SPATIAL }
+
+internal fun exoPictureGraphPlan(settings: PictureSettings, bypassed: Boolean = false): ExoPictureGraphPlan = when {
+    bypassed -> ExoPictureGraphPlan.NONE
+    settings.hasSpatialEffects -> ExoPictureGraphPlan.SPATIAL
+    settings.hasBuiltInEffects -> ExoPictureGraphPlan.COLOR
+    else -> ExoPictureGraphPlan.NONE
+}
+
+/** Keep the live color matrix in the spatial graph so color sliders never rebuild that graph. */
+internal class ExoPicturePipeline(settings: PictureSettings, val plan: ExoPictureGraphPlan) {
+    val color: ExoPictureEffect? = if (plan != ExoPictureGraphPlan.NONE) ExoPictureEffect(settings) else null
+    val noise: ExoDarkNoiseEffect? = if (plan == ExoPictureGraphPlan.SPATIAL)
+        ExoDarkNoiseEffect(settings.darkNoise, settings.balanced) else null
+    val effects: List<Effect> = listOfNotNull(noise, color)
+}
 
 /**
  * Install once before ExoPlayer.prepare(), only for a playback that needs correction.
