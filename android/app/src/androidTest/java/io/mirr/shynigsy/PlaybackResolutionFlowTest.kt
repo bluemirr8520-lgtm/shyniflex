@@ -16,8 +16,11 @@ import java.io.IOException
 import java.net.InetAddress
 import java.util.UUID
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -36,6 +39,79 @@ import org.junit.runner.RunWith
 /** Isolated preferences and a transport interceptor keep every request off real servers. */
 @RunWith(AndroidJUnit4::class)
 class PlaybackResolutionFlowTest {
+    @Test fun playingWhileDetailVersionsAreLoadingReusesTheOriginalRequest() =
+        withFixture(singleResolution = true, delayedVersions = true) {
+            openDelayedDetail()
+            main { model.play(movie, startOver = true) }
+            delay(100)
+            assertEquals("Play must join the pending detail lookup", 1, versions.get())
+            releaseVersions.countDown()
+            await { model.state.value.playback != null }
+            assertEquals(90, model.state.value.playback?.partId)
+            assertEquals(0L, model.state.value.playback?.resumeMs)
+            assertEquals(listOf(90), decisions)
+            assertEquals(1, versions.get())
+            assertEquals("Cancelling the detail owner must not cancel the transferred HTTP call", 0, cancelledVersions.get())
+        }
+
+    @Test fun transferredDetailVersionsStillRequireTheMultipleResolutionChoice() =
+        withFixture(delayedVersions = true) {
+            openDelayedDetail()
+            main { model.play(movie, startOver = true) }
+            releaseVersions.countDown()
+            awaitChoice()
+            assertTrue(decisions.isEmpty())
+            main { model.selectPlaybackResolution(91) }
+            await { model.state.value.playback != null }
+            assertEquals(91, model.state.value.playback?.partId)
+            assertEquals(0L, model.state.value.playback?.resumeMs)
+            assertEquals(1, versions.get())
+        }
+
+    @Test fun navigatingAwayCancelsTransferredVersionsWithoutStartingPlayback() =
+        withFixture(singleResolution = true, delayedVersions = true) {
+            openDelayedDetail()
+            main { model.play(movie); model.back() }
+            await { requestCompleted() }
+            releaseVersions.countDown()
+            await { finishedVersions.get() == 1 }
+            delay(100)
+            assertEquals(1, versions.get())
+            assertEquals(1, cancelledVersions.get())
+            assertNull(model.state.value.playback)
+            assertNull(model.state.value.playbackResolution)
+            assertTrue(decisions.isEmpty())
+        }
+
+    @Test fun changedAccountCannotPublishATransferredVersionsResult() =
+        withFixture(singleResolution = true, delayedVersions = true) {
+            openDelayedDetail()
+            main { model.play(movie); client.token = "other-fixture-account" }
+            releaseVersions.countDown()
+            await { !model.state.value.busy }
+            assertNull(model.state.value.playback)
+            assertNull(model.state.value.playbackResolution)
+            assertTrue(decisions.isEmpty())
+        }
+
+    @Test fun lockingPrivateLibraryCancelsTransferredVersionsWithoutExposingRows() =
+        withFixture(singleResolution = true, delayedVersions = true, privateMovie = true) {
+            client.unlockSpoiler("1234")
+            main { state.value = state.value.copy(spoilerUnlocked = true) }
+            openDelayedDetail()
+            main { model.play(movie); model.lockSpoiler() }
+            await { requestCompleted() }
+            releaseVersions.countDown()
+            await { finishedVersions.get() == 1 }
+            delay(100)
+            assertEquals(1, cancelledVersions.get())
+            assertFalse(model.state.value.spoilerUnlocked)
+            assertTrue(model.state.value.versions.isEmpty())
+            assertNull(model.state.value.playback)
+            assertNull(model.state.value.playbackResolution)
+            assertTrue(decisions.isEmpty())
+        }
+
     @Test fun oneResolutionResumesImmediatelyUsingThePreferredPhysicalPart() = withFixture(singleResolution = true) {
         main { model.playContinue(movie) }
         await { model.state.value.playback != null }
@@ -102,20 +178,25 @@ class PlaybackResolutionFlowTest {
         assertTrue(decisions.isEmpty())
     }
 
-    private fun withFixture(singleResolution: Boolean = false, block: suspend Fixture.() -> Unit) = runBlocking {
-        val fixture = Fixture(singleResolution)
+    private fun withFixture(singleResolution: Boolean = false, delayedVersions: Boolean = false,
+        privateMovie: Boolean = false, block: suspend Fixture.() -> Unit) = runBlocking {
+        val fixture = Fixture(singleResolution, delayedVersions, privateMovie)
         try { fixture.block(); assertTrue(fixture.unexpected.isEmpty()) }
         finally { fixture.close() }
     }
 
-    private class Fixture(singleResolution: Boolean) {
+    private class Fixture(singleResolution: Boolean, delayedVersions: Boolean, privateMovie: Boolean) {
         private val instrumentation = InstrumentationRegistry.getInstrumentation()
         private val application = FixtureApplication(ApplicationProvider.getApplicationContext<Application>())
         private val store = ViewModelStore()
         val versions = AtomicInteger()
+        val releaseVersions = CountDownLatch(if (delayedVersions) 1 else 0)
+        val cancelledVersions = AtomicInteger()
+        val finishedVersions = AtomicInteger()
         val decisions = CopyOnWriteArrayList<Int>()
         val unexpected = CopyOnWriteArrayList<String>()
-        val movie = MediaItem(23, 8, "합성 영화", "movie", viewItemId = 501, resumeMs = 42_000, durationMs = 120_000)
+        val movie = MediaItem(23, 8, "합성 영화", "movie", viewItemId = 501, resumeMs = 42_000,
+            durationMs = 120_000, isSpoiler = privateMovie)
         private val transport = OkHttpClient.Builder().dns(object : Dns {
             override fun lookup(hostname: String): List<InetAddress> = throw IOException("Fixture must never use DNS")
         }).addInterceptor { chain ->
@@ -125,6 +206,9 @@ class PlaybackResolutionFlowTest {
             val body = when (path) {
                 "/playback/versions" -> {
                     versions.incrementAndGet()
+                    check(releaseVersions.await(8, TimeUnit.SECONDS)) { "Synthetic versions gate was not released" }
+                    if (chain.call().isCanceled()) cancelledVersions.incrementAndGet()
+                    finishedVersions.incrementAndGet()
                     val second = if (singleResolution) "1920x1080" else "4K"
                     """{"options":[{"metadata_item_id":23,"part_id":90,"resolution":"1080p"},
                         {"metadata_item_id":23,"part_id":91,"resolution":"$second"}]}"""
@@ -139,6 +223,10 @@ class PlaybackResolutionFlowTest {
                 }
                 "/stream-ticket/90", "/stream-ticket/91" -> """{"ticket":"synthetic-ticket"}"""
                 "/playback/progress" -> """{"items":[{"metadata_item_id":23,"position_ms":42000,"duration_ms":120000}]}"""
+                "/libraries/8/movies/23" -> """{"id":23,"title":"합성 영화","type":"movie",
+                    "view_item_id":501,"duration_ms":120000,"spoiler_enabled":$privateMovie,"cast":[]}"""
+                "/spoiler/client/unlock" -> """{"token":"spc_resolution-fixture","expires_in":1800}"""
+                "/spoiler/client/lock" -> """{"ok":true}"""
                 else -> {
                     unexpected += "${request.method} $path"
                     status = 500
@@ -174,8 +262,22 @@ class PlaybackResolutionFlowTest {
             }
         }
         suspend fun awaitChoice() = await { !model.state.value.busy && model.state.value.playbackResolution != null }
+        suspend fun openDelayedDetail() {
+            main { model.openItem(movie) }
+            await { versions.get() == 1 && !model.state.value.busy && model.state.value.detailStack.isNotEmpty() }
+        }
+        fun requestCompleted(): Boolean {
+            var complete = false
+            main {
+                val request = AppViewModel::class.java.getDeclaredField("requestJob")
+                    .apply { isAccessible = true }.get(model) as Job?
+                complete = request?.isCompleted != false
+            }
+            return complete
+        }
         fun close() {
-            main { store.clear(); application.clearFixturePreferences() }
+            releaseVersions.countDown()
+            main { store.clear(); client.clearSpoilerGrant(); application.clearFixturePreferences() }
             transport.dispatcher.executorService.shutdownNow()
             transport.connectionPool.evictAll()
         }

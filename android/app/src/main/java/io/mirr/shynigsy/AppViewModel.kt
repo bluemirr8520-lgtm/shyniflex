@@ -254,6 +254,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     private var detailVersionsIdentity: ContinueIdentity? = null
     private var detailVersionsGrant: Long? = null
     private var detailVersionsSnapshot: List<MediaVersion>? = null
+    private val detailVersionsHandoff = PlaybackVersionsHandoff(viewModelScope)
     private val continueDetailsCache = linkedMapOf<ContinueIdentity, MediaItem>()
     private data class CollectionWatchOverride(val first: MediaItem, val second: Boolean,
         val savedAt: Long = android.os.SystemClock.elapsedRealtime())
@@ -526,7 +527,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private fun launchRequest(keepCompletedEpisodePending: Boolean = false, quiet: Boolean = false, block: suspend () -> Unit) {
+    private fun launchRequest(keepCompletedEpisodePending: Boolean = false, quiet: Boolean = false, block: suspend () -> Unit): Job {
         dismissPlaybackResolution()
         requestJob?.cancel()
         val current = ++revision
@@ -548,6 +549,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 if (current == revision) mutableState.update { it.copy(busy = false, searchHydrating = false) }
             }
         }
+        return requireNotNull(requestJob)
     }
 
     private fun expireSession() {
@@ -1940,7 +1942,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         val owner = HomeContinueOwner(active, active.token)
         val grant = SpoilerAccessRegistry.changes.value
         val requestRevision = revision
-        val versions = active.versions(item)
+        val pending = detailVersionsHandoff.start(PlaybackVersionsOwner.capture(active, item, grant)) { active.versions(item) }
+        val versions = detailVersionsHandoff.awaitDetail(pending)
         currentCoroutineContext().ensureActive()
         if (active !== client || !owner.matches(active, active.token) || !mutableState.value.loggedIn ||
             requestRevision != revision || grant != SpoilerAccessRegistry.changes.value ||
@@ -2089,13 +2092,23 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 detailVersionsIdentity == continueIdentity(item) && detailVersionsOwner?.matches(active, active.token) == true &&
                 detailVersionsGrant == SpoilerAccessRegistry.changes.value
         }
-        launchRequest {
+        // A quick Play click must not cancel and restart the identical in-flight
+        // detail lookup. Take ownership before launchRequest cancels the detail job.
+        val versionsOwner = PlaybackVersionsOwner.capture(active, item, SpoilerAccessRegistry.changes.value)
+        val pendingVersions = if (cachedVersions == null &&
+            snapshot.detailStack.lastOrNull()?.item?.let(::continueIdentity) == continueIdentity(item)) {
+            detailVersionsHandoff.take(versionsOwner)
+        } else null
+        val playbackRequest = launchRequest {
             val owner = HomeContinueOwner(active, active.token)
             val requestRevision = revision
             val grant = SpoilerAccessRegistry.changes.value
             val source = playbackSelectionSource(mutableState.value)
-            fun current() = playbackSelectionCurrent(owner, requestRevision, grant, source, item)
-            val versions = cachedVersions ?: active.versions(item)
+            fun current() = playbackSelectionCurrent(owner, requestRevision, grant, source, item) &&
+                (pendingVersions == null || versionsOwner ==
+                    PlaybackVersionsOwner.capture(active, item, SpoilerAccessRegistry.changes.value))
+            if (!current()) return@launchRequest
+            val versions = cachedVersions ?: pendingVersions?.await() ?: active.versions(item)
             currentCoroutineContext().ensureActive()
             if (!current()) return@launchRequest
             val plan = resolutionPlaybackPlan(versions, partId)
@@ -2106,6 +2119,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             } else resolveSelectedPlayback(active, item, plan.partId, startOver, navigationQuery,
                 explicitFile = partId != null || item.navigationPartId != null, current = ::current)
         }
+        // Also covers cancellation before the new coroutine enters its body.
+        pendingVersions?.cancelWhenFinished(playbackRequest)
     }
 
     private fun playbackSelectionCurrent(owner: HomeContinueOwner, requestRevision: Int, grant: Long,
