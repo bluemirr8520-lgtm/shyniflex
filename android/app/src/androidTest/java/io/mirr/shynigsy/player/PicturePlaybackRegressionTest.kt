@@ -31,6 +31,7 @@ import io.mirr.shynigsy.data.PlaybackSpec
 import io.mirr.shynigsy.data.SessionStore
 import io.mirr.shynigsy.data.SubtitleTrack
 import io.mirr.shynigsy.player.mpv.MpvPlayer
+import io.mirr.shynigsy.player.subtitles.PlexSubtitleOverlayView
 import `is`.xyz.mpv.MPVLib
 import org.json.JSONArray
 import org.json.JSONObject
@@ -463,7 +464,7 @@ class PicturePlaybackRegressionTest {
         scenario.onActivity { activity ->
             NativePlayerActivity::class.java.getDeclaredMethod("showPictureSettings").apply { isAccessible = true }.invoke(activity)
             val dialog = field<PictureSettingsDialog>(activity, "pictureDialog").dialog
-            for (tag in tags + "picture-close") {
+            for (tag in tags.toList() + "picture-close") {
                 val view = requireNotNull(dialog.window!!.decorView.findViewWithTag<View>(tag)) { "Missing picture action: $tag" }
                 assertTrue("Picture action must be enabled: $tag", view.performClick())
             }
