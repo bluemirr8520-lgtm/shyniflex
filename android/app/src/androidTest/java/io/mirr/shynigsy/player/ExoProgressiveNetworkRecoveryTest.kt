@@ -18,6 +18,7 @@ import android.widget.TextView
 import androidx.lifecycle.Lifecycle
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.datasource.HttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.PlayerView
 import androidx.test.core.app.ActivityScenario
@@ -37,6 +38,7 @@ import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.net.InetAddress
+import java.net.ProtocolException
 import java.net.ServerSocket
 import java.net.Socket
 import java.net.SocketException
@@ -104,6 +106,37 @@ class ExoProgressiveNetworkRecoveryTest {
             }
             assertEquals("Pause must not leave a delayed network prepare", requests, fixture.mediaRequests.get())
             assertPlaybackIdentity(scenario, source, playing = false, requireCaption = false)
+        }
+    }
+
+    @Test fun truncatedFixedLengthResponseRecoversOnTheSameExoAfterRealFrames() = withFixture { fixture ->
+        launch(fixture).use { scenario ->
+            val observation = awaitVideo(scenario)
+            val source = snapshot(scenario)
+            // FIN after fewer bytes than Content-Length, not a socket reset or
+            // a synthetic Player callback. Subsequent Range responses also
+            // truncate until Media3's own loading retries have been exhausted.
+            fixture.truncate()
+            awaitPendingRecovery(scenario, observation)
+            val failure = observation.errors.first()
+            assertEquals(PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED, failure.code)
+            assertEquals(HttpDataSource.HttpDataSourceException.TYPE_READ, failure.httpOperation ?: -1)
+            assertTrue("OkHttp must report the actual fixed-length body truncation", failure.truncatedBody)
+            assertTrue("The real response must end before its declared length", fixture.truncatedResponses.get() > 0)
+            assertTrue("A truncated source must preserve its playback position", failure.position >= source.position - 200)
+            fixture.recover()
+            await(scenario, "A resumed Range response must restore video on the original Exo instance") { activity ->
+                val active = field<Player?>(activity, "player")
+                active != null && active === source.player && active.playerError == null && active.playbackState == Player.STATE_READY &&
+                    active.isPlaying && active.currentPosition >= failure.position + 300 && observation.frames.get() > 0
+            }
+            assertPlaybackIdentity(scenario, source, playing = true)
+            assertPixels(scenario)
+            assertTrue("Recovery must request the source with a nonzero byte offset", fixture.rangeStarts.any { it > 0 })
+            scenario.onActivity { activity ->
+                assertFalse(field<View>(activity, "errorPanel").isShown)
+                field<Player>(activity, "player").pause()
+            }
         }
     }
 
@@ -194,12 +227,18 @@ class ExoProgressiveNetworkRecoveryTest {
         } finally { scenario.close() }
     }
 
-    private data class ErrorObservation(val code: Int, val position: Long)
+    private data class ErrorObservation(val code: Int, val position: Long,
+        val httpOperation: Int?, val truncatedBody: Boolean)
     private class Observation : Player.Listener {
         lateinit var player: Player
         val errors = CopyOnWriteArrayList<ErrorObservation>()
         val frames = AtomicInteger()
-        override fun onPlayerError(error: PlaybackException) { errors += ErrorObservation(error.errorCode, player.currentPosition) }
+        override fun onPlayerError(error: PlaybackException) {
+            val chain = generateSequence<Throwable>(error) { it.cause }.take(16).toList()
+            errors += ErrorObservation(error.errorCode, player.currentPosition,
+                chain.filterIsInstance<HttpDataSource.HttpDataSourceException>().firstOrNull()?.type,
+                chain.filterIsInstance<ProtocolException>().any { it.message == "unexpected end of stream" })
+        }
         override fun onRenderedFirstFrame() { frames.incrementAndGet() }
     }
     private data class Snapshot(val player: Player, val position: Long, val speed: Float, val subtitle: Int?)
@@ -352,7 +391,7 @@ class ExoProgressiveNetworkRecoveryTest {
         NativePlayerActivity::class.java.getDeclaredField(name).apply { isAccessible = true }.get(activity) as T
 
     private class Fixture(private val video: ByteArray) : AutoCloseable {
-        private enum class Mode { PRIME, DISCONNECTED, OPEN, FORBIDDEN }
+        private enum class Mode { PRIME, DISCONNECTED, OPEN, FORBIDDEN, TRUNCATED }
         private val mode = AtomicReference(Mode.PRIME)
         private val listener = ServerSocket(0, 24, InetAddress.getByName("127.0.0.1")).apply { soTimeout = 200 }
         private val workers = Executors.newFixedThreadPool(8)
@@ -362,6 +401,7 @@ class ExoProgressiveNetworkRecoveryTest {
         val mediaRequests = AtomicInteger()
         val failedConnections = AtomicInteger()
         val forbiddenResponses = AtomicInteger()
+        val truncatedResponses = AtomicInteger()
         val rangeStarts = CopyOnWriteArrayList<Int>()
         val origin get() = "http://127.0.0.1:${listener.localPort}"
         private val accept = thread(name = "synthetic-network-accept", isDaemon = true) {
@@ -374,6 +414,7 @@ class ExoProgressiveNetworkRecoveryTest {
         }
 
         fun disconnect() { mode.set(Mode.DISCONNECTED); interruptStreams() }
+        fun truncate() { mode.set(Mode.TRUNCATED) }
         fun forbid() { mode.set(Mode.FORBIDDEN); interruptStreams() }
         fun recover() { mode.set(Mode.OPEN) }
         private fun interruptStreams() = synchronized(mediaSockets) {
@@ -438,12 +479,17 @@ class ExoProgressiveNetworkRecoveryTest {
                 "Content-Type: video/mp4\r\nAccept-Ranges: bytes\r\nContent-Length: ${end - start + 1}\r\n" +
                 contentRange + "Connection: close\r\n\r\n").toByteArray())
             if (method == "HEAD") { output.flush(); return }
+            if (mode.get() == Mode.TRUNCATED) {
+                // Graceful EOF with intact headers and deliberately incomplete body.
+                output.flush(); truncatedResponses.incrementAndGet(); return
+            }
             var position = start
             // Enough for Exo's real startup buffer at 1.25x, but well below the
             // complete 5.4 MB/12s file so a disconnect cannot be hidden by EOF.
             val primeEnd = minOf(end + 1, start + 2_000_000)
             while (position <= end) {
                 when (mode.get()) {
+                    Mode.TRUNCATED -> { output.flush(); truncatedResponses.incrementAndGet(); return }
                     Mode.DISCONNECTED, Mode.FORBIDDEN -> { socket.setSoLinger(true, 0); return }
                     Mode.PRIME -> if (position >= primeEnd) { Thread.sleep(10); continue }
                     else -> Unit

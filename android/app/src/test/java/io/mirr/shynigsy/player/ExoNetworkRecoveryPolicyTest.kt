@@ -1,12 +1,14 @@
 package io.mirr.shynigsy.player
 
 import androidx.media3.common.PlaybackException
+import androidx.media3.datasource.HttpDataSource
 import org.junit.Assert.*
 import org.junit.Test
 import java.io.FileNotFoundException
 import java.io.IOException
 import java.io.InterruptedIOException
 import java.net.ConnectException
+import java.net.ProtocolException
 import java.net.SocketException
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
@@ -87,9 +89,38 @@ class ExoNetworkRecoveryPolicyTest {
         }
     }
 
+    @Test fun responseTruncationRequiresTheExactCodeReadStageAndProtocolLiteral() {
+        val read = HttpDataSource.HttpDataSourceException.TYPE_READ
+        val truncated = ProtocolException("unexpected end of stream")
+        assertEquals("truncated_response", playbackHttpFailureReason(failed, read, IOException("private", truncated)))
+        for (operation in listOf(null, HttpDataSource.HttpDataSourceException.TYPE_OPEN,
+            HttpDataSource.HttpDataSourceException.TYPE_CLOSE, -1, 7)) {
+            assertEquals("protocol_other", playbackHttpFailureReason(failed, operation, truncated))
+        }
+        for (code in listOf(timeout, 2000, 2004, 4001))
+            assertEquals("protocol_other", playbackHttpFailureReason(code, read, truncated))
+        assertEquals("other", playbackHttpFailureReason(failed, read, IOException("unexpected end of stream")))
+        assertFalse(isTransientExoNetworkFailure(failed, truncated)) // No actual HTTP READ wrapper.
+    }
+
+    @Test fun arbitraryProtocolMessagesAreNeverPromotedToTruncationOrReturned() {
+        val messages = listOf("Unexpected end of stream", "unexpected end of stream ",
+            "unexpected end of stream https://private.example/title?token=secret",
+            "expected chunk size and optional extensions but was private-account",
+            "Unexpected status line: Authorization: secret")
+        for (message in messages) {
+            val error = ProtocolException(message)
+            assertEquals("protocol_other", playbackHttpFailureReason(failed, HttpDataSource.HttpDataSourceException.TYPE_READ, error))
+            assertEquals("code=2001 causes=ProtocolException status=0 errno=0 http=unknown reason=protocol_other",
+                playbackFailureDiagnostic(failed, error))
+            assertFalse(isTransientExoNetworkFailure(failed, error))
+        }
+        assertEquals("other", playbackHttpFailureReason(failed, HttpDataSource.HttpDataSourceException.TYPE_READ, null))
+    }
+
     @Test fun diagnosticsContainTypesAndNumbersButNeverExceptionMessages() {
         val error = IOException("https://private.example/title?token=secret", SocketException("Authorization: secret-account"))
-        assertEquals("code=2001 causes=IOException,SocketException status=0 errno=0", playbackFailureDiagnostic(failed, error))
+        assertEquals("code=2001 causes=IOException,SocketException status=0 errno=0 http=unknown reason=other", playbackFailureDiagnostic(failed, error))
         var deep: Throwable = SocketException("private")
         repeat(40) { deep = IOException("secret", deep) }
         assertFalse(isTransientExoNetworkFailure(failed, deep))

@@ -7,6 +7,7 @@ import java.io.FileNotFoundException
 import java.io.InterruptedIOException
 import java.net.ConnectException
 import java.net.NoRouteToHostException
+import java.net.ProtocolException
 import java.net.SocketException
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
@@ -72,6 +73,22 @@ private fun playbackCauseChain(cause: Throwable?): List<Throwable> {
     return result
 }
 
+/** Only OkHttp's fixed read-truncation message is inspected; no raw message leaves this classifier. */
+internal fun playbackHttpFailureReason(errorCode: Int, operation: Int?, cause: Throwable?): String {
+    val protocol = playbackCauseChain(cause).filterIsInstance<ProtocolException>().firstOrNull()
+        ?: return "other"
+    return if (errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED &&
+        operation == HttpDataSource.HttpDataSourceException.TYPE_READ &&
+        protocol.message == "unexpected end of stream") "truncated_response" else "protocol_other"
+}
+
+private fun playbackHttpOperation(operation: Int?): String = when (operation) {
+    HttpDataSource.HttpDataSourceException.TYPE_OPEN -> "open"
+    HttpDataSource.HttpDataSourceException.TYPE_READ -> "read"
+    HttpDataSource.HttpDataSourceException.TYPE_CLOSE -> "close"
+    else -> "unknown"
+}
+
 internal fun isTransientExoNetworkFailure(errorCode: Int, cause: Throwable?): Boolean {
     if (errorCode != PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED &&
         errorCode != PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT) return false
@@ -82,8 +99,10 @@ internal fun isTransientExoNetworkFailure(errorCode: Int, cause: Throwable?): Bo
                 it is FileNotFoundException || it is CancellationException || it is InterruptedException ||
                 (it is InterruptedIOException && it !is SocketTimeoutException)
         }) return false
-    // A generic IOException may mean cancellation; do not infer a network retry from its message.
-    return errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT || chain.any {
+    val http = chain.filterIsInstance<HttpDataSource.HttpDataSourceException>().firstOrNull()
+    // A generic IOException or an arbitrary protocol error is not proof of a recoverable read.
+    val truncated = http != null && playbackHttpFailureReason(errorCode, http.type, http.cause) == "truncated_response"
+    return truncated || errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT || chain.any {
         it is SocketTimeoutException || it is ConnectException || it is NoRouteToHostException ||
             it is SocketException || it is UnknownHostException
     }
@@ -99,7 +118,10 @@ internal fun playbackFailureDiagnostic(errorCode: Int, cause: Throwable?): Strin
     val status = chain.filterIsInstance<HttpDataSource.InvalidResponseCodeException>()
         .firstOrNull()?.responseCode?.takeIf { it in 100..599 }
     val errno = chain.filterIsInstance<ErrnoException>().firstOrNull()?.errno?.takeIf { it in 1..4095 }
-    return "code=${errorCode.takeIf { it in 1..99_999 } ?: 0} causes=$types status=${status ?: 0} errno=${errno ?: 0}"
+    val http = chain.filterIsInstance<HttpDataSource.HttpDataSourceException>().firstOrNull()
+    val reason = playbackHttpFailureReason(errorCode, http?.type, http?.cause ?: cause)
+    return "code=${errorCode.takeIf { it in 1..99_999 } ?: 0} causes=$types status=${status ?: 0} errno=${errno ?: 0}" +
+        " http=${playbackHttpOperation(http?.type)} reason=$reason"
 }
 
 internal fun playbackFailureMessage(errorCode: Int): String =
