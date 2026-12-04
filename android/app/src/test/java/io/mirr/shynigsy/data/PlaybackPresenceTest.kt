@@ -53,6 +53,7 @@ class PlaybackPresenceTest {
         assertEquals("device", first.getString("device_id"))
         assertEquals("play-session", first.getString("client_session_id"))
         assertEquals("context", first.getString("playback_context_token"))
+        assertEquals("server_proxy", first.getString("delivery_mode"))
         assertEquals(9, first.getInt("part_id")); assertEquals(8, first.getInt("library_view_id"))
         assertEquals(10, first.getInt("view_item_id")); assertEquals(1234L, first.getLong("position_ms"))
         presence.update(2345, 5000, "paused")
@@ -71,6 +72,28 @@ class PlaybackPresenceTest {
         factory.open()
         assertTrue(factory.sockets[0].messages.isEmpty())
         assertTrue(factory.sockets[0].wasClosed)
+    }
+
+    @Test fun reportsNegotiatedDeliveryForEveryProgressAndStopWithoutExposingCloudCredentials() {
+        val cloud = CloudPlaybackSource("ready", "gdrive", CloudPlaybackAsset("part-9", "r1", 123456, "mkv"),
+            "g1", 1000, 2000, "https://cdn.example/file?signature=synthetic", mapOf("Authorization" to "Bearer provider-secret"), "scope")
+        for (status in listOf("ready", "preparing")) {
+            val factory = FakeFactory()
+            val cloudSpec = spec.copy(cloudSource = cloud.copy(status = status), serverStreamTicket = "subtitle-secret")
+            val presence = PlaybackPresence(factory, request, cloudSpec, "device", "phone", "mobile", { true })
+            presence.update(1234, 5000, "playing"); factory.open()
+            presence.update(2345, 5000, "paused"); presence.close(true)
+            val messages = factory.sockets.single().messages
+            assertEquals(listOf("progress", "progress", "stop"), messages.map { JSONObject(it).getString("type") })
+            messages.forEach { message ->
+                val body = JSONObject(message)
+                assertEquals(if (status == "ready") "cloud_direct" else "server_proxy", body.getString("delivery_mode"))
+                assertEquals("direct_play", body.getString("decision"))
+                assertEquals("play-session", body.getString("client_session_id"))
+                assertFalse(message.contains("provider-secret")); assertFalse(message.contains("subtitle-secret"))
+                assertFalse(message.contains("cdn.example")); assertFalse(message.contains("signature="))
+            }
+        }
     }
 
     @Test fun retriesTransientFailureOnlyOnLaterUpdatesAndStopsOnAuthorizationFailure() {

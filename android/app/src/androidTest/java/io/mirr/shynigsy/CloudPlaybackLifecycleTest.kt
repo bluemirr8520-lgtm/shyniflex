@@ -70,9 +70,17 @@ class CloudPlaybackLifecycleTest {
                 assertEquals("A ready cloud source must bypass the failing origin stream", 0, fixture.originVideoRequests.get())
                 assertCloudRequests(fixture, "/asset-1.mp4", PROVIDER_ONE)
                 assertServerSubtitles(fixture)
-                awaitCondition("The real progress/presence payload must identify cloud delivery") {
-                    fixture.progress.any { it.optString("delivery_mode") == "cloud_direct" }
+                awaitCondition("The real HTTP progress payload must identify cloud delivery") {
+                    fixture.httpProgress.any { it.optString("delivery_mode") == "cloud_direct" }
                 }
+                val progress = fixture.httpProgress.last { it.optString("delivery_mode") == "cloud_direct" }
+                assertEquals(PART, progress.getInt("part_id"))
+                assertEquals(ITEM, progress.getInt("metadata_item_id"))
+                assertEquals(LIBRARY, progress.getInt("library_view_id"))
+                assertEquals(VIEW, progress.getInt("view_item_id"))
+                assertEquals(DEVICE, progress.getString("device_id"))
+                assertEquals(CONTEXT, progress.getString("playback_context_token"))
+                assertTrue(progress.getLong("position_ms") >= 1_000)
                 awaitCondition("A rendered cloud copy must be acknowledged on the account server") {
                     fixture.originRequests.any { it.method == "POST" && it.path == "/playback/cloud-direct/$PART/active" }
                 }
@@ -383,7 +391,8 @@ class CloudPlaybackLifecycleTest {
         private val failure = AtomicReference<Throwable?>()
         val originRequests = CopyOnWriteArrayList<Request>()
         val cdnRequests = CopyOnWriteArrayList<Request>()
-        val progress = CopyOnWriteArrayList<JSONObject>()
+        val httpProgress = CopyOnWriteArrayList<JSONObject>()
+        val presenceMessages = CopyOnWriteArrayList<JSONObject>()
         val originVideoRequests = AtomicInteger()
         val extraTickets = AtomicInteger()
         val refreshes = AtomicInteger()
@@ -421,10 +430,18 @@ class CloudPlaybackLifecycleTest {
                     .put("format", "srt").put("playable", true).put("lang_code", "eng").put("label", "Synthetic cloud caption")))
                 "/subtitles/raw/$SUBTITLE" -> bytes(socket, "application/x-subrip", "1\n00:00:00,000 --> 00:00:12,000\n$CAPTION\n".toByteArray())
                 "/subtitles/track/$SUBTITLE.vtt" -> bytes(socket, "text/vtt", "WEBVTT\n\n00:00:00.000 --> 00:00:12.000\n$CAPTION\n".toByteArray())
+                // Movie progress deliberately stays local until the exact ordered-part
+                // contract is authorized. This fixture represents one verified file.
+                "/libraries/$LIBRARY/movies/$ITEM" -> json(socket, JSONObject().put("id", ITEM)
+                    .put("library_view_id", LIBRARY).put("view_item_id", VIEW).put("type", "movie")
+                    .put("parts", JSONArray().put(JSONObject().put("part_id", PART)
+                        .put("metadata_item_id", ITEM).put("part_index", 1))))
                 "/playback/progress" -> {
-                    if (request.method == "POST") { progress += JSONObject(String(request.body)); json(socket, JSONObject().put("ok", true)) }
+                    if (request.method == "POST") { httpProgress += JSONObject(String(request.body)); json(socket, JSONObject().put("ok", true)) }
                     else json(socket, JSONObject().put("items", JSONArray().put(JSONObject().put("metadata_item_id", ITEM)
-                        .put("part_id", PART).put("position_ms", 1_000).put("duration_ms", DURATION).put("completed", false))))
+                        .put("library_view_id", LIBRARY).put("view_item_id", VIEW).put("part_id", PART)
+                        .put("position_ms", 1_000).put("duration_ms", DURATION).put("completed", false)
+                        .put("last_played_at", "2026-12-04T00:00:00Z"))))
                 }
                 "/playback/cloud-direct/$PART/refresh" -> {
                     refreshes.incrementAndGet(); refreshRequest.set(request); refreshRequested.countDown()
@@ -486,7 +503,7 @@ class CloudPlaybackLifecycleTest {
                     when (frame.first) {
                         1 -> {
                             val body = JSONObject(String(frame.second))
-                            if (cloud) { cloudHelloBody.compareAndSet(null, body); cloudHello.countDown() } else progress += body
+                            if (cloud) { cloudHelloBody.compareAndSet(null, body); cloudHello.countDown() } else presenceMessages += body
                         }
                         8 -> { runCatching { writeFrame(socket, 8, frame.second) }; break }
                         9 -> writeFrame(socket, 10, frame.second)

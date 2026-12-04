@@ -4793,7 +4793,7 @@ class NativePlayerActivity : AppCompatActivity() {
         } else enqueue(null)
         if (!accepted && firstThreshold) watchedQueued.remove(key)
         // Presence is optional and must never block progress recording or playback.
-        if (accepted && !localOnly && ::spec.isInitialized && samePlaybackPresenceSource(update.spec, spec) &&
+        if (accepted && !localOnly && ::spec.isInitialized && samePlaybackPresenceDelivery(update.spec, spec) &&
             (!exiting || update.state in setOf("stopped", "completed"))) {
             presenceLifecycle.update(update.spec, update.position, update.duration, update.state)
         }

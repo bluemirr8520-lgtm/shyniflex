@@ -106,6 +106,6 @@ class PlaybackPresence internal constructor(
         put("device_id", deviceId); put("device_name", deviceName); put("platform", platform)
         put("state", if (type == "stop") "stopped" else value.state)
         put("position_ms", value.positionMs); if (value.durationMs > 0) put("duration_ms", value.durationMs)
-        put("decision", spec.decision); put("delivery_mode", "server_proxy")
+        put("decision", spec.decision); put("delivery_mode", if (spec.isCloudDirect) "cloud_direct" else "server_proxy")
     }.toString()
 }

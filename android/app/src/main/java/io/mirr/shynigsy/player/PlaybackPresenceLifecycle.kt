@@ -13,16 +13,19 @@ internal fun samePlaybackPresenceSource(a: PlaybackSpec, b: PlaybackSpec): Boole
         a.viewItemId == b.viewItemId && a.sessionId == b.sessionId &&
         a.progressToken == b.progressToken && (a.sourceItem?.isSpoiler == true) == (b.sourceItem?.isSpoiler == true)
 
+internal fun samePlaybackPresenceDelivery(a: PlaybackSpec, b: PlaybackSpec): Boolean =
+    samePlaybackPresenceSource(a, b) && a.isCloudDirect == b.isCloudDirect
+
 /** Owned by the player thread. Stale playback updates cannot affect a newer session. */
 internal class PlaybackPresenceLifecycle(
     private val open: (PlaybackSpec, (String?) -> Unit) -> PlaybackPresenceConnection?,
     private val onForceStop: (PlaybackSpec, Long, String?) -> Unit = { _, _, _ -> },
 ) {
     private data class Identity(val part: Int, val item: Int, val library: Int, val view: Int?,
-        val session: String?, val context: String?, val spoiler: Boolean)
+        val session: String?, val context: String?, val spoiler: Boolean, val cloudDirect: Boolean)
 
     private fun identity(spec: PlaybackSpec) = Identity(spec.partId, spec.itemId, spec.libraryId,
-        spec.viewItemId, spec.sessionId, spec.progressToken, spec.sourceItem?.isSpoiler == true)
+        spec.viewItemId, spec.sessionId, spec.progressToken, spec.sourceItem?.isSpoiler == true, spec.isCloudDirect)
 
     private var activeIdentity: Identity? = null
     private var active: PlaybackPresenceConnection? = null

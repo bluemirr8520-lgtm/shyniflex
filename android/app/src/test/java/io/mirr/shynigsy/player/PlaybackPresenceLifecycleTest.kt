@@ -1,6 +1,8 @@
 package io.mirr.shynigsy.player
 
 import io.mirr.shynigsy.data.PlaybackSpec
+import io.mirr.shynigsy.data.CloudPlaybackAsset
+import io.mirr.shynigsy.data.CloudPlaybackSource
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -13,6 +15,35 @@ class PlaybackPresenceLifecycleTest {
         val closes = mutableListOf<Boolean>()
         override fun update(positionMs: Long, durationMs: Long, state: String) { updates += "$positionMs:$durationMs:$state" }
         override fun close(endSession: Boolean) { closes += endSession }
+    }
+
+    @Test fun changingDeliveryWithTheSameContextReplacesPresenceWithoutStoppingTheSession() {
+        val cloud = episode.copy(cloudSource = CloudPlaybackSource("ready", "gdrive",
+            CloudPlaybackAsset("part-90", "r1", 123456, "mp4"), "g1", 1000, 2000,
+            "https://cdn.example/video", emptyMap(), "scope"))
+        val opened = mutableListOf<PlaybackSpec>()
+        val sockets = mutableListOf<Connection>()
+        val callbacks = mutableListOf<(String?) -> Unit>()
+        val received = mutableListOf<Pair<PlaybackSpec, Long>>()
+        val lifecycle = PlaybackPresenceLifecycle(
+            open = { source, callback -> opened += source; callbacks += callback; Connection().also(sockets::add) },
+            onForceStop = { source, revision, _ -> received += source to revision })
+        lifecycle.update(episode, 1000, 10000, "playing")
+        lifecycle.update(cloud, 1500, 10000, "paused")
+        assertEquals(listOf(false, true), opened.map { it.isCloudDirect })
+        assertEquals(listOf(false), sockets.first().closes)
+        assertEquals(listOf("1500:10000:paused"), sockets.last().updates)
+        lifecycle.update(episode, 1000, 10000, "stopped")
+        assertTrue(sockets.last().closes.isEmpty())
+        callbacks.first()(null)
+        assertFalse(lifecycle.isCurrent(received.last().first, received.last().second))
+        callbacks.last()(null)
+        assertTrue(lifecycle.isCurrent(received.last().first, received.last().second))
+        assertTrue(samePlaybackPresenceSource(episode, cloud))
+        assertFalse(samePlaybackPresenceDelivery(episode, cloud))
+        assertTrue(samePlaybackPresenceDelivery(cloud, cloud.copy(resumeMs = 2000)))
+        lifecycle.close(true)
+        assertEquals(listOf(true), sockets.last().closes)
     }
 
     @Test fun progressAndCompletionUseOneSessionAndCloseOnlyOnce() {
