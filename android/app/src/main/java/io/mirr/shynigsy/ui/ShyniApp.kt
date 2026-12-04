@@ -827,29 +827,30 @@ internal fun SpoilerPinDialog(
     checkingStatus: Boolean = false,
 ) {
     var pin by remember { mutableStateOf("") }
-    val focus = LocalFocusManager.current
     val keyboard = LocalSoftwareKeyboardController.current
     val screenHeight = LocalConfiguration.current.screenHeightDp
     // An IME inset change must not repeatedly change the dialog's own text budget.
     val textHeight = remember { (screenHeight * .45f).dp.coerceIn(120.dp, 320.dp) }
-    fun submit() {
+    fun submit(focus: androidx.compose.ui.focus.FocusManager) {
         if (pinEnabled && !busy && pin.isNotBlank()) {
             val entered = pin
             pin = ""
-            focus.clearFocus()
+            focus.clearFocus(force = true)
             keyboard?.hide()
             onUnlock(entered)
         }
     }
-    fun dismiss() {
+    fun dismiss(focus: androidx.compose.ui.focus.FocusManager? = null) {
         pin = ""
-        focus.clearFocus()
+        focus?.clearFocus(force = true)
         keyboard?.hide()
         onDismiss()
     }
     AlertDialog(onDismissRequest = { dismiss() }, modifier = Modifier.testTag("spoiler-pin-dialog"),
         title = { Text("스포일러 라이브러리") },
         text = {
+            // AlertDialog owns a separate focus root from the screen that opens it.
+            val dialogFocus = LocalFocusManager.current
             Column(Modifier.fillMaxWidth().heightIn(max = textHeight).verticalScroll(rememberScrollState())
                 .testTag("spoiler-pin-content"), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Text(when {
@@ -862,17 +863,23 @@ internal fun SpoilerPinDialog(
                 OutlinedTextField(value = pin, onValueChange = { pin = it.take(16) }, enabled = pinEnabled && !busy,
                     label = { Text("PIN") }, singleLine = true, visualTransformation = PasswordVisualTransformation(),
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword, imeAction = ImeAction.Done),
-                    keyboardActions = KeyboardActions(onDone = { submit() }),
+                    keyboardActions = KeyboardActions(onDone = { submit(dialogFocus) }),
                     modifier = Modifier.fillMaxWidth().tvOnlyFocus().testTag("spoiler-pin"))
                 if (busy || checkingStatus) LinearProgressIndicator(Modifier.fillMaxWidth().testTag("spoiler-pin-progress"))
                 if (error != null) Text(error, color = MaterialTheme.colorScheme.error,
                     modifier = Modifier.testTag("spoiler-pin-error"))
             }
         },
-        confirmButton = { TextButton(onClick = { submit() }, enabled = pinEnabled && !busy && pin.isNotBlank(),
-            modifier = Modifier.tvOnlyFocus().testTag("spoiler-unlock")) { Text(if (busy) "확인 중…" else "잠금 해제") } },
-        dismissButton = { TextButton(onClick = { dismiss() },
-            modifier = Modifier.tvOnlyFocus().testTag("spoiler-pin-cancel")) { Text("취소") } },
+        confirmButton = {
+            val dialogFocus = LocalFocusManager.current
+            TextButton(onClick = { submit(dialogFocus) }, enabled = pinEnabled && !busy && pin.isNotBlank(),
+                modifier = Modifier.tvOnlyFocus().testTag("spoiler-unlock")) { Text(if (busy) "확인 중…" else "잠금 해제") }
+        },
+        dismissButton = {
+            val dialogFocus = LocalFocusManager.current
+            TextButton(onClick = { dismiss(dialogFocus) },
+                modifier = Modifier.tvOnlyFocus().testTag("spoiler-pin-cancel")) { Text("취소") }
+        },
     )
 }
 
