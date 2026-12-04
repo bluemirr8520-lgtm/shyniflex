@@ -33,8 +33,9 @@ class SpoilerPinDialogTest {
     @get:Rule val screen = createAndroidComposeRule<ComponentActivity>()
 
     @Before fun requireIsolatedSyntheticApplication() {
-        assertEquals("Only the isolated QA application may render PIN fixtures",
-            "io.mirr.shyniflex.spoilerqa", InstrumentationRegistry.getInstrumentation().targetContext.packageName)
+        assertTrue("Only the isolated QA application may render PIN fixtures",
+            InstrumentationRegistry.getInstrumentation().targetContext.packageName in setOf(
+                "io.mirr.shyniflex.spoilerqa", "io.mirr.shyniflex.renewed.spoilerqa"))
     }
 
     @Test fun confirmButtonSubmitsOnePinClearsItsInputAndHidesTheKeyboard() {
