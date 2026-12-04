@@ -155,7 +155,9 @@ class ShyniClient(
     }
 
     suspend fun spoilerStatus(): SpoilerStatus = parseSpoilerStatus(
-        request("/spoiler/client/status", spoiler = spoilerUnlocked).objectValue())
+        // PIN availability must not queue behind slow catalogs when the server setting changes.
+        request("/spoiler/client/status", spoiler = spoilerUnlocked, lane = ShyniRequestLane.CONTROL,
+            singleAttempt = true, responseLimit = 32_768).objectValue())
 
     suspend fun unlockSpoiler(pin: String): SpoilerStatus = unlockSpoiler(pin, 20_000L)
 

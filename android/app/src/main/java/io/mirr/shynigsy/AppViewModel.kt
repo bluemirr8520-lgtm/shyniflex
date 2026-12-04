@@ -72,6 +72,7 @@ data class AppState(
     val spoilerPinEnabled: Boolean = true,
     val spoilerUnlocked: Boolean = false,
     val spoilerBusy: Boolean = false,
+    val spoilerStatusLoading: Boolean = false,
     val spoilerLibrariesLoading: Boolean = false,
     val spoilerPromptOpen: Boolean = false,
     val spoilerError: String? = null,
@@ -363,6 +364,67 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     private var spoilerJob: Job? = null
     private var spoilerExpiryJob: Job? = null
     private var spoilerRevision = 0
+    private var spoilerStatusJob: Job? = null
+    private var spoilerStatusOwner: HomeContinueOwner? = null
+    private var spoilerStatusAttemptAt: Long? = null
+    private var spoilerStatusRevision = 0
+
+    /** Capability discovery is independent of slow Home shelves and never grants private access. */
+    fun refreshSpoilerStatus(force: Boolean = false) {
+        val active = client ?: return
+        val snapshot = mutableState.value
+        val account = active.token ?: return
+        if (!snapshot.loggedIn || snapshot.spoilerBusy || snapshot.playback != null) return
+        if (spoilerStatusOwner?.matches(active, account) != true) {
+            cancelSpoilerStatusRefresh()
+            spoilerStatusOwner = HomeContinueOwner(active, account)
+        }
+        if (spoilerStatusJob?.isActive == true) return
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (!force && spoilerStatusAttemptAt?.let { now - it in 0 until 15_000L } == true) return
+        spoilerStatusAttemptAt = now
+        val generation = ++spoilerStatusRevision
+        val accessRevision = spoilerRevision
+        val grantRevision = SpoilerAccessRegistry.changes.value
+        fun current(): Boolean = generation == spoilerStatusRevision && active === client &&
+            active.token == account && mutableState.value.loggedIn && accessRevision == spoilerRevision &&
+            grantRevision == SpoilerAccessRegistry.changes.value && !mutableState.value.spoilerBusy
+        mutableState.update { it.copy(spoilerStatusLoading = true) }
+        spoilerStatusJob = viewModelScope.launch {
+            try {
+                val status = withTimeoutOrNull(3_000L) { active.spoilerStatus() } ?: return@launch
+                if (!current()) return@launch
+                mutableState.update { state ->
+                    val pinEnabled = status.pinEnabled != false
+                    val configurationError = "서버에서 비공개 PIN을 먼저 설정해 주세요."
+                    state.copy(spoilerAvailable = status.available, spoilerPinEnabled = pinEnabled,
+                        spoilerError = when {
+                            state.spoilerPromptOpen && !pinEnabled -> configurationError
+                            state.spoilerError == configurationError -> null
+                            else -> state.spoilerError
+                        })
+                }
+                if (active.spoilerUnlocked) scheduleSpoilerExpiry(active)
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (error: Exception) {
+                if (current() && error is ApiException && error.status == 401) expireSession()
+                // Optional status failures preserve the PIN entry and the last known capability.
+            } finally {
+                if (generation == spoilerStatusRevision) {
+                    spoilerStatusJob = null
+                    mutableState.update { it.copy(spoilerStatusLoading = false) }
+                }
+            }
+        }
+    }
+
+    private fun cancelSpoilerStatusRefresh() {
+        spoilerStatusRevision++
+        spoilerStatusJob?.cancel(); spoilerStatusJob = null
+        spoilerStatusOwner = null; spoilerStatusAttemptAt = null
+        mutableState.update { it.copy(spoilerStatusLoading = false) }
+    }
 
     init {
         viewModelScope.launch {
@@ -842,6 +904,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         prioritizePrivateCatalog: Boolean = false,
         automatic: Boolean = false,
         reconcile: (AppState) -> AppState = { it }) {
+        refreshSpoilerStatus()
         serverSyncSchedule.started(android.os.SystemClock.elapsedRealtime(), catalog = true)
         var syncSucceeded = false
         var syncCancelled = false
@@ -1040,19 +1103,6 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     },
                     loadSupplemental = {
                         coroutineScope {
-                            launch {
-                                val status = try { withTimeoutOrNull(3_000) { active.spoilerStatus() } }
-                                catch (cancel: CancellationException) { throw cancel }
-                                catch (error: Exception) {
-                                    if (error is ApiException && error.status == 401) throw error
-                                    null
-                                }
-                                if (status != null && canPublishHome()) {
-                                    mutableState.update { it.copy(spoilerAvailable = status.available,
-                                        spoilerPinEnabled = status.pinEnabled != false, spoilerUnlocked = active.spoilerUnlocked) }
-                                    if (active.spoilerUnlocked) scheduleSpoilerExpiry(active)
-                                }
-                            }
                             if (refreshUserName) launch {
                                 val name = try { withTimeoutOrNull(5_000) { active.me() } }
                                 catch (cancel: CancellationException) { throw cancel }
@@ -1262,9 +1312,11 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     fun requestSpoilerUnlock() {
         mutableState.update { spoilerUnlockPromptState(it, hasClient = client != null) }
+        if (mutableState.value.spoilerPromptOpen) refreshSpoilerStatus(force = true)
     }
 
     fun dismissSpoilerUnlock() {
+        cancelSpoilerStatusRefresh()
         spoilerJob?.cancel(); spoilerRevision++
         val clearPendingGrant = !mutableState.value.spoilerUnlocked
         mutableState.update { it.copy(spoilerPromptOpen = false, spoilerBusy = false, spoilerError = null) }
@@ -1274,6 +1326,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     fun unlockSpoiler(pin: String) {
         val active = client ?: return
         if (!mutableState.value.loggedIn || mutableState.value.spoilerBusy) return
+        cancelSpoilerStatusRefresh()
         spoilerJob?.cancel()
         val current = ++spoilerRevision
         mutableState.update { it.copy(spoilerBusy = true, spoilerError = null) }
@@ -1324,6 +1377,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     /** Drop every private screen/result before a revoked grant can leave stale content visible. */
     private fun clearSpoilerUi() {
+        cancelSpoilerStatusRefresh()
         clearLibraryIndex()
         multipartResumeHomeJob?.cancel(); multipartResumeHomeJob = null
         multipartResumeHome.value = multipartResumeHome.value?.let { snapshot ->
@@ -2519,7 +2573,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             mutableState.value.loggedIn && (!item.isSpoiler || (mutableState.value.spoilerUnlocked && active.spoilerUnlocked)) }
     }
 
-    fun refresh() = scheduleRefresh(catalog = true)
+    fun refresh() {
+        refreshSpoilerStatus(force = true)
+        scheduleRefresh(catalog = true)
+    }
 
     /** A player return/acknowledgement changes history, not every library's metadata. */
     fun refreshPlaybackState() = scheduleRefresh(catalog = false)
@@ -2547,6 +2604,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     /** Called only by the resumed browse activity. Never restart active user work. */
     fun syncIfDue() {
+        refreshSpoilerStatus()
         val current = mutableState.value
         if (client == null || !current.loggedIn || current.busy || current.homeLoading || current.spoilerBusy ||
             current.spoilerPromptOpen || current.playback != null || current.playbackResolution != null ||
@@ -2562,6 +2620,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun stopAutomaticSync() {
+        cancelSpoilerStatusRefresh()
         automaticSyncJob?.cancel()
         automaticSyncJob = null
         automaticMultipartSyncJob?.cancel()

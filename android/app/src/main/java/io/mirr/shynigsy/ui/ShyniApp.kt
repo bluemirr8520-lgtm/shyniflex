@@ -200,6 +200,9 @@ fun ShyniApp(
     LaunchedEffect(state.loggedIn, state.spoilerUnlocked, watchOptions) {
         if (!state.loggedIn || (watchOptions?.isSpoiler == true && !state.spoilerUnlocked)) watchOptions = null
     }
+    LaunchedEffect(state.loggedIn, libraryPickerOpen, mobileMoreOpen) {
+        if (state.loggedIn && (libraryPickerOpen || mobileMoreOpen)) viewModel.refreshSpoilerStatus(force = true)
+    }
     LaunchedEffect(state.spoilerUnlocked) {
         if (state.spoilerUnlocked) {
             mobileMoreOpen = false
@@ -417,6 +420,7 @@ fun ShyniApp(
             busy = state.spoilerBusy, error = state.spoilerError,
             onDismiss = viewModel::dismissSpoilerUnlock, onUnlock = viewModel::unlockSpoiler,
             pinEnabled = state.spoilerPinEnabled,
+            checkingStatus = state.spoilerStatusLoading && !state.spoilerPinEnabled,
         )
         watchOptions?.takeIf { !it.isSpoiler || state.spoilerUnlocked }?.let { item ->
             WatchedOptionsDialog(item, onDismiss = { watchOptions = null }, onSetWatched = { watched ->
@@ -820,6 +824,7 @@ internal fun SpoilerPinDialog(
     onDismiss: () -> Unit,
     onUnlock: (String) -> Unit,
     pinEnabled: Boolean = true,
+    checkingStatus: Boolean = false,
 ) {
     var pin by remember { mutableStateOf("") }
     val focus = LocalFocusManager.current
@@ -849,6 +854,7 @@ internal fun SpoilerPinDialog(
                 .testTag("spoiler-pin-content"), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Text(when {
                     busy -> "PIN을 확인하고 있습니다."
+                    checkingStatus -> "서버의 PIN 설정을 확인하고 있습니다."
                     !pinEnabled -> "서버의 PIN 설정을 확인해 주세요."
                     else -> "PIN을 입력해 잠금을 해제하세요."
                 },
@@ -858,7 +864,7 @@ internal fun SpoilerPinDialog(
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword, imeAction = ImeAction.Done),
                     keyboardActions = KeyboardActions(onDone = { submit() }),
                     modifier = Modifier.fillMaxWidth().tvOnlyFocus().testTag("spoiler-pin"))
-                if (busy) LinearProgressIndicator(Modifier.fillMaxWidth().testTag("spoiler-pin-progress"))
+                if (busy || checkingStatus) LinearProgressIndicator(Modifier.fillMaxWidth().testTag("spoiler-pin-progress"))
                 if (error != null) Text(error, color = MaterialTheme.colorScheme.error,
                     modifier = Modifier.testTag("spoiler-pin-error"))
             }

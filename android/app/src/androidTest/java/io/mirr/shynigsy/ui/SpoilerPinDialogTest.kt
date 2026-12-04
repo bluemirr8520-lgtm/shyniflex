@@ -140,6 +140,28 @@ class SpoilerPinDialogTest {
         screen.runOnIdle { assertTrue(fixture.requests.isEmpty()); assertEquals(1, fixture.dismissals) }
     }
 
+    @Test fun enablingPinOnTheServerMakesAnAlreadyOpenDialogUsableWithoutReopening() {
+        val fixture = Fixture().apply {
+            pinEnabled = false
+            checkingStatus = true
+            error = "서버에서 비공개 PIN을 먼저 설정해 주세요."
+        }
+        render(fixture)
+        pin().assertIsNotEnabled()
+        screen.onNodeWithTag("spoiler-unlock").assertIsNotEnabled()
+        screen.onNodeWithTag("spoiler-pin-progress").assertExists()
+        screen.runOnIdle { fixture.pinEnabled = true; fixture.checkingStatus = false; fixture.error = null }
+        screen.onNodeWithTag("spoiler-pin-dialog").assertIsDisplayed()
+        screen.onNodeWithTag("spoiler-pin-error").assertDoesNotExist()
+        screen.onNodeWithTag("spoiler-pin-progress").assertDoesNotExist()
+        pin().assertIsEnabled().performTextInput("1234")
+        screen.onNodeWithTag("spoiler-unlock").assertIsEnabled().performClick()
+        screen.runOnIdle {
+            assertEquals(0, fixture.dismissals)
+            assertEquals(listOf("1234"), fixture.requests)
+        }
+    }
+
     private fun pin() = screen.onNodeWithTag("spoiler-pin")
 
     private fun render(fixture: Fixture, shortLargeText: Boolean = false) {
@@ -153,7 +175,7 @@ class SpoilerPinDialogTest {
                     if (fixture.open) SpoilerPinDialog(fixture.busy, fixture.error,
                         onDismiss = { fixture.dismissals++; fixture.open = false },
                         onUnlock = { fixture.requests += it; if (fixture.becomeBusyOnSubmit) fixture.busy = true },
-                        pinEnabled = fixture.pinEnabled)
+                        pinEnabled = fixture.pinEnabled, checkingStatus = fixture.checkingStatus)
                 }
             }
         }
@@ -163,6 +185,7 @@ class SpoilerPinDialogTest {
         var open by mutableStateOf(true)
         var busy by mutableStateOf(false)
         var pinEnabled by mutableStateOf(true)
+        var checkingStatus by mutableStateOf(false)
         var error by mutableStateOf<String?>(null)
         var becomeBusyOnSubmit = false
         var dismissals = 0
