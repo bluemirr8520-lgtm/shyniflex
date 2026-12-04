@@ -226,6 +226,11 @@ class NativePlayerActivity : AppCompatActivity() {
     private var enginePreferenceContentKey: String? = null
     private var enginePreferenceForContent = PlaybackEnginePreference.MPV
     private var exoValidated = false
+    private val exoNetworkRecoveryPolicy = ExoNetworkRecoveryPolicy()
+    private var exoNetworkRecoveryContentKey: String? = null
+    private var pendingExoNetworkRecovery: Runnable? = null
+    private var exoNetworkRecoveryOwner: ExoPlayer? = null
+    private var exoNetworkRecoveryError: PlaybackException? = null
     private var pendingExoTextSeekTarget: Long? = null
     private var pendingExoTextSeekIntent: Boolean? = null
     private var committedExoTextSeekIntent: Boolean? = null
@@ -406,6 +411,9 @@ class NativePlayerActivity : AppCompatActivity() {
             ensureSpoilerPlaybackReauthentication()
             val active = player
             if (active != null) samplePlaybackDiagnostics(active)
+            exoNetworkRecoveryPolicy.observePlayback(SystemClock.elapsedRealtime(), active?.currentPosition ?: 0,
+                active is ExoPlayer && playbackFirstFrameReported && active.isPlaying &&
+                    !refreshing && !navigationLoading && !conversionLoading && !gestures.isSeekGestureActive)
             if (active != null && maybeRepeatStudy(active)) {
                 updateStudySecondaryText()
                 handler.postDelayed(this, 50)
@@ -1497,6 +1505,12 @@ class NativePlayerActivity : AppCompatActivity() {
                 sourceHasAudio = sourceHasAudio, liveSubrip = liveSubrip.takeIf { selectedExo })
             return
         }
+        val recoveryKey = "${spec.libraryId}:${spec.itemId}:${spec.partId}:${spec.viewItemId}"
+        if (exoNetworkRecoveryContentKey != recoveryKey) {
+            cancelPendingExoNetworkRecovery()
+            exoNetworkRecoveryContentKey = recoveryKey
+            exoNetworkRecoveryPolicy.reset()
+        }
         val headers = client.playbackHeaders(spec)
         val exoEffectContentKey = subtitlePlaybackContentKey(spec)
         val picturePlan = exoPictureGraphPlan(pictureSettings,
@@ -1674,7 +1688,7 @@ class NativePlayerActivity : AppCompatActivity() {
                     handleUnsupportedExoPicture(created)) return
                 if (created is ExoPlayer && liveSubripIdentity != null && !tracks.isEmpty &&
                     !bindLiveSubrip(created, tracks)) return
-                if (created is ExoPlayer && exoValidated && !exoPlaybackTracksSafe(tracks)) {
+                if (created is ExoPlayer && exoValidated && !tracks.isEmpty && !exoPlaybackTracksSafe(tracks)) {
                     fallbackFromExo(created)
                     return
                 }
@@ -1705,6 +1719,7 @@ class NativePlayerActivity : AppCompatActivity() {
             }
             override fun onPlaybackStateChanged(state: Int) {
                 if (player !== created) return
+                if (state != Player.STATE_READY) exoNetworkRecoveryPolicy.interrupted()
                 if (state == Player.STATE_READY) {
                     if (created is ExoPlayer && !exoValidated) {
                         if (liveSubripIdentity != null && !bindLiveSubrip(created, created.currentTracks)) return
@@ -1726,7 +1741,12 @@ class NativePlayerActivity : AppCompatActivity() {
                 refreshSegmentActions()
             }
             override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
-                if (player !== created || !spec.isHlsConversion || hlsInternalPause) return
+                if (player !== created) return
+                if (!playWhenReady) {
+                    exoNetworkRecoveryPolicy.interrupted()
+                    cancelPendingExoNetworkRecovery(showFailure = true)
+                }
+                if (!spec.isHlsConversion || hlsInternalPause) return
                 if (hlsSeekJob?.isActive == true) {
                     hlsSeekQueue.setPlayIntent(playWhenReady)
                     conversionResumeWhenVisible = playWhenReady
@@ -1747,6 +1767,9 @@ class NativePlayerActivity : AppCompatActivity() {
             }
             override fun onPlayerError(error: PlaybackException) {
                 if (player !== created) return
+                if (spec.sourceItem?.isSpoiler == false) Log.w("ShyniflexPlayback",
+                    "stage=player_error engine=${if (created is ExoPlayer) "exo" else "mpv"} " +
+                        playbackFailureDiagnostic(error.errorCode, error.cause))
                 if (mpvProbePending) {
                     mpvProbePending = false; finishMpvProbe = null
                     manualExoProbePending = false
@@ -1779,11 +1802,12 @@ class NativePlayerActivity : AppCompatActivity() {
                 if (spec.isHlsConversion && !exiting && !refreshing && hlsRecoveryClientSession != spec.sessionId) {
                     hlsRecoveryClientSession = spec.sessionId
                     capturePosition()
-                    requestHlsPosition(lastPosition, resumeWhenVisible, recovery = true)
+                    requestHlsPosition(lastPosition, created.playWhenReady, recovery = true)
                     return
                 }
+                if (scheduleExoNetworkRecovery(created, error)) return
                 if (!exiting && !refreshing) {
-                    showError("영상을 재생할 수 없습니다.\n${error.errorCodeName}\n같은 위치에서 다시 시도해 주세요.")
+                    showError(playbackFailureMessage(error.errorCode))
                     enqueueProgress("paused")
                 }
             }
@@ -1803,6 +1827,8 @@ class NativePlayerActivity : AppCompatActivity() {
             override fun onPositionDiscontinuity(oldPosition: Player.PositionInfo, newPosition: Player.PositionInfo, reason: Int) {
                 if (player !== created) return
                 if (reason == Player.DISCONTINUITY_REASON_SEEK) {
+                    exoNetworkRecoveryPolicy.interrupted()
+                    cancelPendingExoNetworkRecovery(showFailure = true)
                     completionGate().seek(newPosition.positionMs)
                     studyRepeat.range?.let { range ->
                         if (newPosition.positionMs < range.startMs - 250 || newPosition.positionMs >= range.endMs)
@@ -1883,6 +1909,59 @@ class NativePlayerActivity : AppCompatActivity() {
                 priorPart.partId != spec.partId) enqueueProgress(if (created.isPlaying) "playing" else "paused")
         }
         updatePlaybackButtons()
+    }
+
+    private fun canRecoverExoNetwork(active: ExoPlayer): Boolean {
+        if (player !== active || !visible || exiting || isFinishing || isDestroyed || refreshing ||
+            navigationLoading || conversionLoading || spoilerPreparing || gestures.isSeekGestureActive ||
+            !playbackFirstFrameReported || !exoValidated || spec.isServerConversion ||
+            enginePreferenceForContent != PlaybackEnginePreference.EXO || !active.playWhenReady ||
+            active.playbackSuppressionReason != Player.PLAYBACK_SUPPRESSION_REASON_NONE ||
+            closeLockedSpoilerPlayback()) return false
+        val local = active.currentMediaItem?.localConfiguration ?: return false
+        return local.uri.scheme in setOf("http", "https") &&
+            androidx.media3.common.util.Util.inferContentType(local.uri) == C.CONTENT_TYPE_OTHER
+    }
+
+    private fun scheduleExoNetworkRecovery(active: Player, error: PlaybackException): Boolean {
+        if (active !is ExoPlayer || !canRecoverExoNetwork(active) ||
+            !isTransientExoNetworkFailure(error.errorCode, error.cause)) return false
+        if (exoNetworkRecoveryOwner === active && pendingExoNetworkRecovery != null) return true
+        val delayMs = exoNetworkRecoveryPolicy.nextRetryDelayMs() ?: return false
+        val generation = engineGeneration
+        val sourceKey = exoNetworkRecoveryContentKey
+        exoNetworkRecoveryOwner = active
+        exoNetworkRecoveryError = error
+        val retry = Runnable {
+            if (exoNetworkRecoveryOwner !== active || player !== active || generation != engineGeneration ||
+                sourceKey != exoNetworkRecoveryContentKey || active.playerError !== error) {
+                cancelPendingExoNetworkRecovery()
+                return@Runnable
+            }
+            if (!canRecoverExoNetwork(active)) {
+                cancelPendingExoNetworkRecovery(showFailure = true)
+                return@Runnable
+            }
+            pendingExoNetworkRecovery = null; exoNetworkRecoveryOwner = null; exoNetworkRecoveryError = null
+            errorPanel.visibility = View.GONE
+            // Media3 preserves this source's current position, tracks and play intent.
+            // Do not setMediaItem, seek, replace the engine or force playWhenReady here.
+            active.prepare()
+        }
+        pendingExoNetworkRecovery = retry
+        showError("네트워크 연결을 다시 확인하고 있습니다…\n자동 재시도 ${exoNetworkRecoveryPolicy.attempts}/2 · ${delayMs / 1000}초 후")
+        handler.postDelayed(retry, delayMs)
+        return true
+    }
+
+    private fun cancelPendingExoNetworkRecovery(showFailure: Boolean = false) {
+        val owner = exoNetworkRecoveryOwner
+        val error = exoNetworkRecoveryError
+        pendingExoNetworkRecovery?.let(handler::removeCallbacks)
+        pendingExoNetworkRecovery = null; exoNetworkRecoveryOwner = null; exoNetworkRecoveryError = null
+        if (showFailure && owner != null && player === owner && error != null && visible && !exiting &&
+            !isDestroyed && !refreshing && !navigationLoading && !conversionLoading)
+            showError(playbackFailureMessage(error.errorCode))
     }
 
     private fun fallbackFromExo(active: Player) {
@@ -4854,6 +4933,8 @@ class NativePlayerActivity : AppCompatActivity() {
     }
 
     private fun releasePlayer() {
+        cancelPendingExoNetworkRecovery()
+        exoNetworkRecoveryPolicy.interrupted()
         // An EGL producer and a direct MediaCodec output must not inherit the same
         // BufferQueue when leaving correction. Record this before clearing its owner.
         val recreateDirectExoOutput = player is ExoPlayer && exoPictureOwner === player &&
@@ -5018,6 +5099,8 @@ class NativePlayerActivity : AppCompatActivity() {
     }
 
     override fun onPause() {
+        cancelPendingExoNetworkRecovery(showFailure = true)
+        exoNetworkRecoveryPolicy.interrupted()
         studyDialog?.dismiss(); studyDialog = null
         studyRepeat.resetPending()
         if (::studySecondaryOverlay.isInitialized) studySecondaryOverlay.visibility = View.GONE
