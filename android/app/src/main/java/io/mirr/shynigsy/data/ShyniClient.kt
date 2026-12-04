@@ -3276,6 +3276,20 @@ class ShyniClient(
             .also(::requireCloudAuthorization)
     }
 
+    /** Apply credentials to the latest UI state, never restore metadata captured before an async refresh. */
+    fun mergeCurrentCloudPlayback(current: PlaybackSpec, ready: PlaybackSpec): PlaybackSpec {
+        requireCloudAuthorization(current)
+        requireCloudAuthorization(ready)
+        val source = current.cloudSource!!
+        val updated = ready.cloudSource!!
+        if (!ready.isCloudDirect || current.itemId != ready.itemId || current.libraryId != ready.libraryId ||
+            current.viewItemId != ready.viewItemId || current.partId != ready.partId || current.sessionId != ready.sessionId ||
+            source.authorizationScope != updated.authorizationScope || source.asset != updated.asset || source.provider != updated.provider) {
+            throw ApiException("클라우드 갱신의 재생 파일 또는 권한 정보가 변경되었습니다.", 403)
+        }
+        return applyCloudBundle(current, CloudPlaybackBundle(updated, ready.serverStreamTicket!!, ready.progressToken))
+    }
+
     /** A single authenticated subscription. Cancellation closes the socket; failures never poll or reauthorize. */
     suspend fun awaitCloudPlayback(current: PlaybackSpec): PlaybackSpec? {
         requireCloudAuthorization(current)

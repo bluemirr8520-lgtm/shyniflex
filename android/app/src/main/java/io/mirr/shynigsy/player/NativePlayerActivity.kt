@@ -1412,11 +1412,13 @@ class NativePlayerActivity : AppCompatActivity() {
                 cloudRefreshJob = null; cloudRefreshInFlight = false
                 adoptCloudSource(owner, source, ready)
             } catch (_: TimeoutCancellationException) {
-                if (cloudSourceCurrent(owner, source, account, generation, authentication) && reason == "auth_error")
+                if (cloudSourceCurrent(owner, source, account, generation, authentication) &&
+                    (reason == "auth_error" || cloudAuthRefreshPending))
                     showError("원본 재생 인증 응답이 늦어 중단했습니다. 같은 위치에서 다시 시도해 주세요.")
             } catch (_: kotlinx.coroutines.CancellationException) {
             } catch (_: Exception) {
-                if (cloudSourceCurrent(owner, source, account, generation, authentication) && reason == "auth_error")
+                if (cloudSourceCurrent(owner, source, account, generation, authentication) &&
+                    (reason == "auth_error" || cloudAuthRefreshPending))
                     showError("원본 재생 인증을 갱신하지 못했습니다. 같은 위치에서 다시 시도해 주세요.")
             } finally {
                 if (cloudRefreshJob === currentCoroutineContext()[Job]) {
@@ -1427,12 +1429,14 @@ class NativePlayerActivity : AppCompatActivity() {
     }
 
     /** Commit a complete source snapshot; never graft one provider's headers onto another URL. */
-    private fun adoptCloudSource(owner: Player, previousSource: PlaybackSpec, ready: PlaybackSpec) {
+    private fun adoptCloudSource(owner: Player, previousSource: PlaybackSpec, negotiated: PlaybackSpec) {
         if (player !== owner || !visible || exiting || isDestroyed || refreshing || navigationLoading || conversionLoading ||
-            spoilerPreparing || gestures.isSeekGestureActive || !ready.isCloudDirect ||
-            ready.partId != previousSource.partId || ready.itemId != previousSource.itemId ||
-            ready.libraryId != previousSource.libraryId || ready.viewItemId != previousSource.viewItemId ||
-            ready.sessionId != previousSource.sessionId || closeLockedSpoilerPlayback()) return
+            spoilerPreparing || gestures.isSeekGestureActive || !negotiated.isCloudDirect ||
+            negotiated.partId != previousSource.partId || negotiated.itemId != previousSource.itemId ||
+            negotiated.libraryId != previousSource.libraryId || negotiated.viewItemId != previousSource.viewItemId ||
+            negotiated.sessionId != previousSource.sessionId || closeLockedSpoilerPlayback()) return
+        // Metadata, quality and subtitle choices may have changed while the credentials were fetched.
+        val ready = client.mergeCurrentCloudPlayback(spec, negotiated)
         capturePosition()
         val playing = gestures.playWhenReadyBeforeSeek ?: if (owner is ExoPlayer && !exoValidated) resumeWhenVisible else owner.playWhenReady
         if (ready.url == previousSource.url && ready.headers == previousSource.headers && owner.playerError == null) {
@@ -1488,7 +1492,11 @@ class NativePlayerActivity : AppCompatActivity() {
         val failure = response ?: return false
         if (failure.responseCode !in setOf(401, 403)) return false
         val reason = if (failure.responseCode == 403) cloudAuthenticationError(failure.responseBody) ?: return false else null
-        if (cloudRefreshInFlight) return true
+        if (cloudRefreshInFlight) {
+            cloudAuthRefreshPending = true
+            showError("원본 재생 인증을 갱신하고 있습니다…")
+            return true
+        }
         if (cloudAuthRecoveryAttempts >= 2 || cloudAuthRecoveryGeneration == cloud.credentialGeneration) return false
         cloudAuthRecoveryGeneration = cloud.credentialGeneration; cloudAuthRecoveryAttempts++
         cloudAuthRefreshPending = true
@@ -1683,9 +1691,13 @@ class NativePlayerActivity : AppCompatActivity() {
             exoNetworkRecoveryContentKey = recoveryKey
             exoNetworkRecoveryPolicy.reset()
         }
-        // A cloud byte origin receives only its negotiated provider credentials.
-        // Server session/PIN credentials stay in ShyniClient's server-only requests.
-        val headers = if (spec.isCloudDirect) spec.headers else client.playbackHeaders(spec)
+        // Validate the account/asset binding before either engine opens the byte URL.
+        // ShyniClient returns provider-only headers for cloud sources; it never mixes session/PIN headers.
+        val headers = try { client.playbackHeaders(spec) } catch (_: Exception) {
+            cancelCloudSourceLifecycle()
+            showError("현재 계정의 재생 권한을 확인하지 못했습니다. 영상을 다시 열어 주세요.")
+            return
+        }
         val exoEffectContentKey = subtitlePlaybackContentKey(spec)
         val picturePlan = exoPictureGraphPlan(pictureSettings,
             exoPictureEffectsBypassed(exoEffectContentKey, exoPictureBypassContent))

@@ -124,6 +124,36 @@ class ShyniCloudClientTest {
         } }
     }
 
+    @Test fun credentialsReturningAfterManualSubtitleSelectionPreserveCurrentUiState() = runBlocking {
+        withTimeout(15000) { Fixture(ready()).use { fixture ->
+            val arrived = CountDownLatch(1); val release = CountDownLatch(1)
+            fixture.refresh = { arrived.countDown(); release.await(5, TimeUnit.SECONDS); json(ready("g2")) }
+            val client = fixture.client; val captured = client.playback(item)
+            val pending = async(Dispatchers.Default) { client.refreshCloudPlayback(captured) }
+            try {
+                assertTrue(withContext(Dispatchers.IO) { arrived.await(5, TimeUnit.SECONDS) })
+                val manual = SubtitleTrack(9001, "manual", "content://synthetic/subtitle.srt", mimeType = "application/x-subrip")
+                val current = captured.copy(title = "new metadata", resumeMs = 42000, durationMs = 125000,
+                    selectedSubtitleId = manual.id, selectedAudioStreamIndex = 7, qualitySelectionExplicit = true,
+                    navigationQuery = "latest filter", subtitles = captured.subtitles + manual,
+                    sourceItem = captured.sourceItem!!.copy(summary = "new description"))
+                release.countDown()
+                val response = pending.await()
+                val merged = client.mergeCurrentCloudPlayback(current, response)
+                assertEquals("new metadata", merged.title); assertEquals(42000L, merged.resumeMs)
+                assertEquals(125000L, merged.durationMs); assertEquals(current.sourceItem, merged.sourceItem)
+                assertEquals(manual.id, merged.selectedSubtitleId); assertEquals(7, merged.selectedAudioStreamIndex)
+                assertTrue(merged.qualitySelectionExplicit); assertEquals("latest filter", merged.navigationQuery)
+                assertEquals(manual, merged.subtitles.single { it.id == manual.id })
+                assertTrue(merged.subtitles.single { it.id == 4 }.url.contains("ticket=subtitle-g2"))
+                assertEquals("context-g2", merged.progressToken); assertEquals("Bearer provider-g2", merged.headers["Authorization"])
+                assertEquals(captured.sessionId, merged.sessionId)
+                val wrongAsset = response.copy(cloudSource = response.cloudSource!!.copy(asset = response.cloudSource!!.asset.copy(revision = "other")))
+                assertEquals(403, (runCatching { client.mergeCurrentCloudPlayback(current, wrongAsset) }.exceptionOrNull() as ApiException).status)
+            } finally { release.countDown(); pending.cancelAndJoin() }
+        } }
+    }
+
     @Test fun expiredContextUsesExplicitViewAndGenericForbiddenNeverForcesProviderRefresh() = runBlocking {
         withTimeout(15000) { Fixture(ready()).use { fixture ->
             val client = fixture.client; val spec = client.playback(item, deferSubtitles = true)
@@ -179,12 +209,17 @@ class ShyniCloudClientTest {
     @Test fun preparingWebSocketAuthenticatesFirstMessageAndMergesSameGenerationHeaders() = runBlocking {
         withTimeout(15000) { Fixture(preparing()).use { fixture ->
             val firstMessage = AtomicReference<JSONObject>()
+            val closed = CountDownLatch(1)
             fixture.ws = object : WebSocketListener() {
                 override fun onMessage(webSocket: WebSocket, text: String) {
                     firstMessage.set(JSONObject(text))
                     webSocket.send(JSONObject().put("type", "source").put("part_id", 77).put("new_url", "https://cdn.example/file")
                         .put("source", ready().apply { remove("headers") }).toString())
                 }
+                // A real server acknowledges the client's close frame. MockWebServer's
+                // default listener leaves the upgraded socket waiting for 60 seconds.
+                override fun onClosing(webSocket: WebSocket, code: Int, reason: String) { webSocket.close(code, null) }
+                override fun onClosed(webSocket: WebSocket, code: Int, reason: String) { closed.countDown() }
             }
             val client = fixture.client; val spec = client.playback(item, deferSubtitles = true)
             assertFalse(spec.isCloudDirect); assertTrue(client.playbackHeaders(spec).isEmpty())
@@ -195,14 +230,18 @@ class ShyniCloudClientTest {
             val handshake = fixture.requests.single { it.requestUrl!!.encodedPath.startsWith("/ws/") }
             assertNull(handshake.getHeader("Authorization")); assertNull(handshake.getHeader("Cookie"))
             assertNull(handshake.requestUrl!!.query)
+            assertTrue("The completed subscription must finish its close handshake",
+                withContext(Dispatchers.IO) { closed.await(5, TimeUnit.SECONDS) })
         } }
     }
 
     @Test fun wrongAssetOrChangedAccountCannotPromoteAWebSocketResult() = runBlocking {
         withTimeout(20000) { for (changeAccount in listOf(false, true)) Fixture(preparing()).use { fixture ->
-            val arrived = CountDownLatch(1); val socket = AtomicReference<WebSocket>()
+            val arrived = CountDownLatch(1); val closed = CountDownLatch(1); val socket = AtomicReference<WebSocket>()
             fixture.ws = object : WebSocketListener() {
                 override fun onMessage(webSocket: WebSocket, text: String) { socket.set(webSocket); arrived.countDown() }
+                override fun onClosing(webSocket: WebSocket, code: Int, reason: String) { webSocket.close(code, null) }
+                override fun onClosed(webSocket: WebSocket, code: Int, reason: String) { closed.countDown() }
             }
             val client = fixture.client; val spec = client.playback(item, deferSubtitles = true)
             val task = async(Dispatchers.Default) { runCatching { client.awaitCloudPlayback(spec) } }
@@ -212,6 +251,8 @@ class ShyniCloudClientTest {
                 val result = ready().also { if (!changeAccount) it.put("asset", asset().put("revision", "changed")) }
                 socket.get().send(JSONObject().put("type", "source").put("part_id", 77).put("source", result).toString())
                 assertEquals(if (changeAccount) 401 else 502, (task.await().exceptionOrNull() as ApiException).status)
+                assertTrue("A rejected source must close the authenticated subscription",
+                    withContext(Dispatchers.IO) { closed.await(5, TimeUnit.SECONDS) })
             } finally { task.cancelAndJoin() }
         } }
     }

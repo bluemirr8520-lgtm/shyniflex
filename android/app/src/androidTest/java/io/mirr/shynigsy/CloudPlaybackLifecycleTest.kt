@@ -12,7 +12,9 @@ import android.os.SystemClock
 import android.security.NetworkSecurityPolicy
 import android.view.PixelCopy
 import android.view.SurfaceView
+import android.view.View
 import android.view.WindowManager
+import android.widget.TextView
 import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.PlayerView
@@ -154,6 +156,40 @@ class CloudPlaybackLifecycleTest {
             }
         }
 
+    @Test fun cdnAuthenticationFailureDuringRejectedScheduledRefreshEndsWithManualRetry() =
+        withFixture(preparing = false, refreshSeconds = 1, rejectScheduledRefresh = true) { fixture ->
+            launch(fixture).use { scenario ->
+                awaitVideo(scenario)
+                assertTrue("A real scheduled refresh must be in flight before the CDN rejects playback",
+                    fixture.refreshRequested.await(8, TimeUnit.SECONDS))
+                fixture.rejectCdn.countDown()
+                await(scenario, "A real CDN 401 must wait on the already-running refresh") { activity ->
+                    fixture.unauthorizedResponses.get() > 0 &&
+                        field<Player>(activity, "player").playerError != null &&
+                        field<Boolean>(activity, "cloudAuthRefreshPending") &&
+                        field<Boolean>(activity, "cloudRefreshInFlight")
+                }
+                assertEquals("The overlapping error must not create another refresh", 1, fixture.refreshes.get())
+                fixture.releaseRefresh.countDown()
+                await(scenario, "Refresh failure must replace the waiting message with a manual retry explanation") { activity ->
+                    !field<Boolean>(activity, "cloudRefreshInFlight") &&
+                        !field<Boolean>(activity, "cloudAuthRefreshPending") &&
+                        field<View>(activity, "errorPanel").isShown &&
+                        field<TextView>(activity, "errorText").text.contains("다시 시도")
+                }
+                val requests = fixture.cdnRequests.size
+                assertStable(scenario, 1_200) { activity ->
+                    assertTrue(field<Player>(activity, "player") is ExoPlayer)
+                    assertNotNull(field<Player>(activity, "player").playerError)
+                    assertNull(field<Runnable?>(activity, "pendingExoNetworkRecovery"))
+                    assertFalse(field<TextView>(activity, "errorText").text.contains("갱신하고 있습니다"))
+                }
+                assertEquals("A failed authorization refresh must not loop", 1, fixture.refreshes.get())
+                assertEquals("No decoder retry may continue behind the final error", requests, fixture.cdnRequests.size)
+                assertCloudRequests(fixture, "/asset-1.mp4", PROVIDER_ONE)
+            }
+        }
+
     private data class Snapshot(val player: Player, val position: Long, val speed: Float, val subtitle: Int?)
 
     private fun pauseSnapshot(scenario: ActivityScenario<NativePlayerActivity>): Snapshot {
@@ -252,7 +288,8 @@ class CloudPlaybackLifecycleTest {
             }
     }
 
-    private fun withFixture(preparing: Boolean, refreshSeconds: Int = 3_600, test: (Fixture) -> Unit) {
+    private fun withFixture(preparing: Boolean, refreshSeconds: Int = 3_600,
+        rejectScheduledRefresh: Boolean = false, test: (Fixture) -> Unit) {
         val context = instrumentation.targetContext
         assertTrue("Only the isolated synthetic application is permitted", context.packageName in setOf(
             "io.mirr.shyniflex.spoilerqa", "io.mirr.shyniflex.renewed.spoilerqa"))
@@ -265,7 +302,7 @@ class CloudPlaybackLifecycleTest {
         val oldServer = encrypted.getString("last_server", null)
         val sessions = SessionStore(context)
         val clip = instrumentation.context.assets.open("media3/picture-perf-1080-h264.mp4").use { it.readBytes() }
-        Fixture(clip, preparing, refreshSeconds).use { fixture ->
+        Fixture(clip, preparing, refreshSeconds, rejectScheduledRefresh).use { fixture ->
             try {
                 settings.edit().putString("playback_engine", "exo").putString("device_id", DEVICE).putFloat("playback_speed", 1.25f)
                     .putString("picture_settings_v1", encodePictureSettings(PictureSettings()))
@@ -341,7 +378,8 @@ class CloudPlaybackLifecycleTest {
         val path: String get() = Uri.parse(target).path.orEmpty()
     }
 
-    private class Fixture(private val video: ByteArray, private val preparing: Boolean, private val refreshSeconds: Int) : AutoCloseable {
+    private class Fixture(private val video: ByteArray, private val preparing: Boolean, private val refreshSeconds: Int,
+        private val rejectScheduledRefresh: Boolean) : AutoCloseable {
         private val failure = AtomicReference<Throwable?>()
         val originRequests = CopyOnWriteArrayList<Request>()
         val cdnRequests = CopyOnWriteArrayList<Request>()
@@ -351,6 +389,8 @@ class CloudPlaybackLifecycleTest {
         val refreshes = AtomicInteger()
         val refreshRequested = CountDownLatch(1)
         val releaseRefresh = CountDownLatch(1)
+        val rejectCdn = CountDownLatch(1)
+        val unauthorizedResponses = AtomicInteger()
         val refreshRequest = AtomicReference<Request?>()
         val cloudHello = CountDownLatch(1)
         val cloudClosed = CountDownLatch(1)
@@ -360,7 +400,10 @@ class CloudPlaybackLifecycleTest {
         private val cloudPeer = AtomicReference<Socket?>()
         private val cdn = Endpoint { request, socket, _ ->
             cdnRequests += request
-            video(socket, request)
+            if (rejectScheduledRefresh && rejectCdn.count == 0L) {
+                unauthorizedResponses.incrementAndGet()
+                bytes(socket, "application/json", "{\"error\":\"authError\"}".toByteArray(), "401 Unauthorized")
+            } else video(socket, request, holdForAuthenticationFailure = rejectScheduledRefresh)
         }
         private val api = Endpoint { request, socket, input ->
             originRequests += request
@@ -385,8 +428,10 @@ class CloudPlaybackLifecycleTest {
                 }
                 "/playback/cloud-direct/$PART/refresh" -> {
                     refreshes.incrementAndGet(); refreshRequest.set(request); refreshRequested.countDown()
-                    check(releaseRefresh.await(15, TimeUnit.SECONDS))
-                    json(socket, readySource(path = "/asset-2.mp4", generation = "g2", provider = PROVIDER_TWO,
+                    check(releaseRefresh.await(25, TimeUnit.SECONDS))
+                    if (rejectScheduledRefresh) bytes(socket, "application/json",
+                        "{\"detail\":\"Synthetic refresh unavailable\"}".toByteArray(), "503 Service Unavailable")
+                    else json(socket, readySource(path = "/asset-2.mp4", generation = "g2", provider = PROVIDER_TWO,
                         serverTicket = REFRESHED_TICKET))
                 }
                 "/playback/cloud-direct/$PART/active" -> json(socket, JSONObject().put("ok", true))
@@ -471,7 +516,7 @@ class CloudPlaybackLifecycleTest {
             out.write(data); out.flush()
         }
 
-        private fun video(socket: Socket, request: Request) {
+        private fun video(socket: Socket, request: Request, holdForAuthenticationFailure: Boolean = false) {
             val range = request.headers["range"]?.let { Regex("bytes=(\\d+)-(\\d*)").matchEntire(it) ?: error("Invalid synthetic Range") }
             val start = range?.groupValues?.get(1)?.toInt() ?: 0
             val end = range?.groupValues?.get(2)?.toIntOrNull()?.coerceAtMost(video.lastIndex) ?: video.lastIndex
@@ -481,7 +526,16 @@ class CloudPlaybackLifecycleTest {
                 write(("HTTP/1.1 ${if (range == null) "200 OK" else "206 Partial Content"}\r\n" +
                     "Content-Type: video/mp4\r\nAccept-Ranges: bytes\r\nContent-Length: ${end-start+1}\r\n" +
                     contentRange + "Connection: close\r\n\r\n").toByteArray())
-                if (request.method != "HEAD") write(video, start, end-start+1)
+                if (request.method != "HEAD") {
+                    val count = if (holdForAuthenticationFailure) minOf(end-start+1, video.size / 3) else end-start+1
+                    write(video, start, count)
+                    flush()
+                    if (holdForAuthenticationFailure) {
+                        // Decode real initial frames, then truncate this body and reject the
+                        // decoder's next Range request while the refresh response is held.
+                        check(rejectCdn.await(25, TimeUnit.SECONDS))
+                    }
+                }
                 flush()
             }
         }
@@ -552,7 +606,7 @@ class CloudPlaybackLifecycleTest {
         }
 
         fun assertHealthy() { failure.get()?.let { throw AssertionError("Synthetic cloud fixture failed", it) } }
-        override fun close() { releaseRefresh.countDown(); api.close(); cdn.close() }
+        override fun close() { releaseRefresh.countDown(); rejectCdn.countDown(); api.close(); cdn.close() }
     }
 
     companion object {
