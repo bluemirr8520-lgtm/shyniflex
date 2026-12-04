@@ -1802,7 +1802,10 @@ class NativePlayerActivity : AppCompatActivity() {
                 if (spec.isHlsConversion && !exiting && !refreshing && hlsRecoveryClientSession != spec.sessionId) {
                     hlsRecoveryClientSession = spec.sessionId
                     capturePosition()
-                    requestHlsPosition(lastPosition, created.playWhenReady, recovery = true)
+                    // onPause temporarily pauses the decoder; preserve the intent
+                    // saved for returning to the foreground if its error arrives late.
+                    requestHlsPosition(lastPosition,
+                        if (visible) created.playWhenReady else resumeWhenVisible, recovery = true)
                     return
                 }
                 if (scheduleExoNetworkRecovery(created, error)) return
