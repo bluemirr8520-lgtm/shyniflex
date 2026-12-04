@@ -56,6 +56,7 @@ class MpvPlayer(
     serverConversion: Boolean = false,
     sourceDurationMs: Long = 0,
     hlsStreamStartPositionMs: Long? = null,
+    cloudDirect: Boolean = false,
 ) :
     SimpleBasePlayer(Looper.getMainLooper()), MPVLib.EventObserver,
     SurfaceHolder.Callback, TextureView.SurfaceTextureListener {
@@ -165,7 +166,7 @@ class MpvPlayer(
     private var resumeAfterFocus = false
     private var handleFocus = true
     private var receiverRegistered = false
-    private var sourceOrigin: String? = null
+    private var sourceUrl: String? = null
     @Volatile private var loadGeneration = 0
     private var expectedNativePath: String? = null
     private val eofState = MpvEofState()
@@ -279,6 +280,7 @@ class MpvPlayer(
                 "gpu-shader-cache-dir" to File(app.cacheDir, "mpv-shaders").apply { mkdirs() }.path
             )
             options.putAll(playbackProfile.mpvOptions())
+            options.putAll(mpvCloudHttpOptions(cloudDirect))
             options.forEach { (key, value) -> MPVLib.setOptionString(key, value) }
             MPVLib.addObserver(this)
             MPVLib.addLogObserver(shaderLogObserver)
@@ -395,9 +397,8 @@ class MpvPlayer(
         clearCues()
         val uri = media.uri
         expectedNativePath = uri.toString()
-        val origin = "${uri.scheme}://${uri.host}:${uri.port}"
-        if (sourceOrigin == null) sourceOrigin = origin
-        val scopedHeaders = if (sourceOrigin == origin) requestHeaders else emptyMap()
+        if (sourceUrl == null) sourceUrl = uri.toString()
+        val scopedHeaders = io.mirr.shynigsy.player.scopedPlaybackHeaders(sourceUrl.orEmpty(), uri.toString(), requestHeaders)
         MPVLib.setOptionString("http-header-fields", scopedHeaders.entries.joinToString(",") { (key, value) -> "$key: $value".replace("\\", "\\\\").replace(",", "\\,") })
         MPVLib.setOptionString("start", MpvPlaybackProfile.initialStartOption(pendingStartMs, isServerConverted))
         // EVENT playlists are complete from their own origin. FFmpeg's default

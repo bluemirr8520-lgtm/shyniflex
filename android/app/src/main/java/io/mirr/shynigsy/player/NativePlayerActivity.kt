@@ -47,7 +47,7 @@ import androidx.media3.common.TrackSelectionParameters
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.datasource.DefaultDataSource
-import androidx.media3.datasource.okhttp.OkHttpDataSource
+import androidx.media3.datasource.HttpDataSource
 import io.mirr.shynigsy.player.mpv.ServerConversionTimeline
 import io.mirr.shynigsy.player.mpv.MpvPlayer
 import io.mirr.shynigsy.player.mpv.exoNativeSubtitleKind
@@ -60,6 +60,7 @@ import io.mirr.shynigsy.isTelevision
 import io.mirr.shynigsy.data.PlaybackSpec
 import io.mirr.shynigsy.data.applyPlaybackNetworkQuality
 import io.mirr.shynigsy.data.currentPlaybackNetwork
+import io.mirr.shynigsy.data.cloudAuthenticationError
 import io.mirr.shynigsy.data.PlaybackCodecInfo
 import io.mirr.shynigsy.data.PlaybackNeighbors
 import io.mirr.shynigsy.data.PlaybackMarker
@@ -361,6 +362,16 @@ class NativePlayerActivity : AppCompatActivity() {
     private var hlsInternalPause = false
     private var hlsBackgroundAt: Long? = null
     private var hlsRecoveryClientSession: String? = null
+    private var cloudSourceJob: Job? = null
+    private var cloudRefreshJob: Job? = null
+    private var cloudActiveJob: Job? = null
+    private var cloudSourceEpoch = 0L
+    private var cloudRefreshInFlight = false
+    private var cloudAuthRefreshPending = false
+    private var cloudActiveGeneration: String? = null
+    private var cloudAuthContentKey: String? = null
+    private var cloudAuthRecoveryGeneration: String? = null
+    private var cloudAuthRecoveryAttempts = 0
     private val updates = PlaybackProgressQueue<ProgressUpdate>()
     private val fontPicker = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) scope.launch {
@@ -1325,6 +1336,167 @@ class NativePlayerActivity : AppCompatActivity() {
         }
     }
 
+    private fun cancelCloudSourceLifecycle(showFailure: Boolean = false) {
+        if (showFailure && cloudAuthRefreshPending && visible && !exiting && !isDestroyed)
+            showError("원본 재생 인증 갱신이 중단됐습니다. 같은 위치에서 다시 시도해 주세요.")
+        cloudSourceEpoch++
+        cloudSourceJob?.cancel(); cloudSourceJob = null
+        cloudRefreshJob?.cancel(); cloudRefreshJob = null
+        cloudActiveJob?.cancel(); cloudActiveJob = null
+        cloudRefreshInFlight = false
+        cloudAuthRefreshPending = false
+    }
+
+    private fun cloudSourceCurrent(owner: Player, source: PlaybackSpec, account: String?,
+        generation: Long, authentication: Long): Boolean =
+        player === owner && generation == cloudSourceEpoch && visible && activityStarted &&
+            !exiting && !isDestroyed && client.token == account && playbackAuthentication.isCurrent(authentication) &&
+            samePlaybackPresenceSource(source, spec) && !closeLockedSpoilerPlayback()
+
+    private fun startCloudSourceLifecycle() {
+        cancelCloudSourceLifecycle()
+        val owner = player ?: return
+        val cloud = spec.cloudSource ?: return
+        if (!visible || !activityStarted || exiting || isDestroyed || spec.isServerConversion ||
+            spec.sourceItem?.isSpoiler == true || refreshing || navigationLoading || conversionLoading) return
+        val source = spec
+        val account = client.token
+        val authentication = playbackAuthentication.captureProgress() ?: return
+        val generation = cloudSourceEpoch
+        val contentKey = "${source.sessionId}:${source.libraryId}:${source.viewItemId}:${source.partId}"
+        if (cloudAuthContentKey != contentKey) {
+            cloudAuthContentKey = contentKey; cloudAuthRecoveryAttempts = 0; cloudAuthRecoveryGeneration = null
+        }
+        if (cloud.status == "preparing") {
+            cloudSourceJob = scope.launch {
+                try {
+                    val ready = client.awaitCloudPlayback(source)
+                    if (!cloudSourceCurrent(owner, source, account, generation, authentication)) return@launch
+                    if (ready == null) {
+                        // Unavailable is terminal for this negotiated source; never poll copy creation.
+                        spec = spec.copy(cloudSource = null)
+                        return@launch
+                    }
+                    while (gestures.isSeekGestureActive && cloudSourceCurrent(owner, source, account, generation, authentication)) delay(100)
+                    if (!cloudSourceCurrent(owner, source, account, generation, authentication)) return@launch
+                    cloudSourceJob = null
+                    adoptCloudSource(owner, source, ready)
+                } catch (_: kotlinx.coroutines.CancellationException) {
+                } catch (_: Exception) {
+                    // The authorized proxy remains usable; reconnect the subscription on foreground entry.
+                } finally {
+                    if (cloudSourceJob === currentCoroutineContext()[Job]) cloudSourceJob = null
+                }
+            }
+        } else if (cloud.status == "ready") {
+            launchCloudRefresh(owner, "scheduled")
+            if (playbackFirstFrameReported) markCloudSourceActive(owner)
+        }
+    }
+
+    private fun launchCloudRefresh(owner: Player, reason: String, upstreamStatus: Int? = null, upstreamError: String? = null) {
+        val source = spec
+        val cloud = source.cloudSource?.takeIf { it.status == "ready" } ?: return
+        val account = client.token
+        val generation = cloudSourceEpoch
+        val authentication = playbackAuthentication.captureProgress() ?: return
+        cloudRefreshJob?.cancel()
+        cloudRefreshJob = scope.launch {
+            try {
+                if (reason == "scheduled") delay((cloud.refreshAtMs - System.currentTimeMillis()).coerceIn(0, 86_400_000))
+                if (!cloudSourceCurrent(owner, source, account, generation, authentication)) return@launch
+                cloudRefreshInFlight = true
+                val ready = withTimeout(30_000) { client.refreshCloudPlayback(source, reason, upstreamStatus, upstreamError) }
+                while (gestures.isSeekGestureActive && cloudSourceCurrent(owner, source, account, generation, authentication)) delay(100)
+                if (!cloudSourceCurrent(owner, source, account, generation, authentication)) return@launch
+                cloudRefreshJob = null; cloudRefreshInFlight = false
+                adoptCloudSource(owner, source, ready)
+            } catch (_: TimeoutCancellationException) {
+                if (cloudSourceCurrent(owner, source, account, generation, authentication) && reason == "auth_error")
+                    showError("원본 재생 인증 응답이 늦어 중단했습니다. 같은 위치에서 다시 시도해 주세요.")
+            } catch (_: kotlinx.coroutines.CancellationException) {
+            } catch (_: Exception) {
+                if (cloudSourceCurrent(owner, source, account, generation, authentication) && reason == "auth_error")
+                    showError("원본 재생 인증을 갱신하지 못했습니다. 같은 위치에서 다시 시도해 주세요.")
+            } finally {
+                if (cloudRefreshJob === currentCoroutineContext()[Job]) {
+                    cloudRefreshJob = null; cloudRefreshInFlight = false; cloudAuthRefreshPending = false
+                }
+            }
+        }
+    }
+
+    /** Commit a complete source snapshot; never graft one provider's headers onto another URL. */
+    private fun adoptCloudSource(owner: Player, previousSource: PlaybackSpec, ready: PlaybackSpec) {
+        if (player !== owner || !visible || exiting || isDestroyed || refreshing || navigationLoading || conversionLoading ||
+            spoilerPreparing || gestures.isSeekGestureActive || !ready.isCloudDirect ||
+            ready.partId != previousSource.partId || ready.itemId != previousSource.itemId ||
+            ready.libraryId != previousSource.libraryId || ready.viewItemId != previousSource.viewItemId ||
+            ready.sessionId != previousSource.sessionId || closeLockedSpoilerPlayback()) return
+        capturePosition()
+        val playing = gestures.playWhenReadyBeforeSeek ?: if (owner is ExoPlayer && !exoValidated) resumeWhenVisible else owner.playWhenReady
+        if (ready.url == previousSource.url && ready.headers == previousSource.headers && owner.playerError == null) {
+            // Only the server context/subtitle ticket changed; keep the decoder and byte connection.
+            spec = ready.copy(resumeMs = lastPosition)
+            playerTransportSpec = spec
+            startCloudSourceLifecycle()
+            enqueueProgress(if (owner.isPlaying) "playing" else "paused")
+            return
+        }
+        val previous = hlsSnapshot(lastPosition, playing)
+        settleWatchTime(false)
+        val watchedBefore = watchedMs
+        enqueueProgress(if (owner.isPlaying) "playing" else "paused")
+        // applyConversionPlayback restores explicit native/local/server subtitle choices and the
+        // current position. The stored engine, speed and picture settings remain unchanged.
+        applyConversionPlayback(ready, previous)
+        watchedMs = watchedBefore
+    }
+
+    private fun markCloudSourceActive(owner: Player) {
+        if (player !== owner || !spec.isCloudDirect || !playbackFirstFrameReported || !visible || exiting || isDestroyed) return
+        val source = spec
+        val key = "${source.sessionId}:${source.partId}:${source.cloudSource?.credentialGeneration}"
+        if (cloudActiveGeneration == key || cloudActiveJob?.isActive == true) return
+        val account = client.token
+        val generation = cloudSourceEpoch
+        val authentication = playbackAuthentication.captureProgress() ?: return
+        cloudActiveJob = scope.launch {
+            try {
+                withTimeout(8_000) { client.markCloudPlaybackActive(source) }
+                if (cloudSourceCurrent(owner, source, account, generation, authentication)) cloudActiveGeneration = key
+            } catch (_: kotlinx.coroutines.CancellationException) {
+            } catch (_: Exception) {
+                // Presence acknowledgement must never delay or interrupt decoded video.
+            } finally {
+                if (cloudActiveJob === currentCoroutineContext()[Job]) cloudActiveJob = null
+            }
+        }
+    }
+
+    private fun recoverCloudAuthentication(owner: Player, error: PlaybackException): Boolean {
+        val cloud = spec.cloudSource?.takeIf { it.status == "ready" && it.provider == "gdrive" } ?: return false
+        if (player !== owner || !visible || !activityStarted || exiting || isDestroyed || refreshing || navigationLoading ||
+            conversionLoading || spoilerPreparing || closeLockedSpoilerPlayback()) return false
+        var cause: Throwable? = error.cause
+        var response: HttpDataSource.InvalidResponseCodeException? = null
+        repeat(12) {
+            if (response == null && cause is HttpDataSource.InvalidResponseCodeException)
+                response = cause as HttpDataSource.InvalidResponseCodeException
+            cause = cause?.cause
+        }
+        val failure = response ?: return false
+        if (failure.responseCode !in setOf(401, 403)) return false
+        val reason = if (failure.responseCode == 403) cloudAuthenticationError(failure.responseBody) ?: return false else null
+        if (cloudRefreshInFlight) return true
+        if (cloudAuthRecoveryAttempts >= 2 || cloudAuthRecoveryGeneration == cloud.credentialGeneration) return false
+        cloudAuthRecoveryGeneration = cloud.credentialGeneration; cloudAuthRecoveryAttempts++
+        cloudAuthRefreshPending = true
+        showError("원본 재생 인증을 갱신하고 있습니다…")
+        launchCloudRefresh(owner, "auth_error", failure.responseCode, reason)
+        return true
+    }
+
     private fun preparePlayback(autoStart: Boolean, liveSubrip: LiveSubripHandoff? = null) {
         rememberHlsTransport(spec)
         // Resume may be changed after playback/decision (verified progress,
@@ -1511,7 +1683,9 @@ class NativePlayerActivity : AppCompatActivity() {
             exoNetworkRecoveryContentKey = recoveryKey
             exoNetworkRecoveryPolicy.reset()
         }
-        val headers = client.playbackHeaders(spec)
+        // A cloud byte origin receives only its negotiated provider credentials.
+        // Server session/PIN credentials stay in ShyniClient's server-only requests.
+        val headers = if (spec.isCloudDirect) spec.headers else client.playbackHeaders(spec)
         val exoEffectContentKey = subtitlePlaybackContentKey(spec)
         val picturePlan = exoPictureGraphPlan(pictureSettings,
             exoPictureEffectsBypassed(exoEffectContentKey, exoPictureBypassContent))
@@ -1522,8 +1696,7 @@ class NativePlayerActivity : AppCompatActivity() {
                 // Media3 normally logs exception stack traces that can include signed URLs.
                 // Keep its logs off; this activity reports only sanitized error codes.
                 androidx.media3.common.util.Log.setLogLevel(androidx.media3.common.util.Log.LOG_LEVEL_OFF)
-                val http = ExoPlaybackHttpTransport.client
-                val data = DefaultDataSource.Factory(this, OkHttpDataSource.Factory(http).setDefaultRequestProperties(headers))
+                val data = DefaultDataSource.Factory(this, ExoPlaybackHttpTransport.scopedFactory(spec.url, headers))
                 // The source may contain SRT even if the server omitted its row.
                 val subripSeek = if (!spec.isServerConversion) MatroskaSubripSeek() else null
                 matroskaSubripSeek = subripSeek
@@ -1584,6 +1757,7 @@ class NativePlayerActivity : AppCompatActivity() {
                 return
             } else MpvPlayer(this, headers, preferSoftwareDecode = spec.preferSoftwareDecode,
                 serverConversion = spec.isServerConversion, sourceDurationMs = lastDuration,
+                    cloudDirect = spec.isCloudDirect,
                     hlsStreamStartPositionMs = spec.streamStartPositionMs.takeIf { spec.isHlsConversion })
         } catch (_: LinkageError) {
             initializingExo?.release()
@@ -1742,6 +1916,8 @@ class NativePlayerActivity : AppCompatActivity() {
             }
             override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
                 if (player !== created) return
+                if (visible && spec.cloudSource != null && created is ExoPlayer && !exoValidated &&
+                    reason == Player.PLAY_WHEN_READY_CHANGE_REASON_USER_REQUEST) resumeWhenVisible = playWhenReady
                 if (!playWhenReady) {
                     exoNetworkRecoveryPolicy.interrupted()
                     cancelPendingExoNetworkRecovery(showFailure = true)
@@ -1808,6 +1984,7 @@ class NativePlayerActivity : AppCompatActivity() {
                         if (visible) created.playWhenReady else resumeWhenVisible, recovery = true)
                     return
                 }
+                if (recoverCloudAuthentication(created, error)) return
                 if (scheduleExoNetworkRecovery(created, error)) return
                 if (!exiting && !refreshing) {
                     showError(playbackFailureMessage(error.errorCode))
@@ -1825,6 +2002,7 @@ class NativePlayerActivity : AppCompatActivity() {
                 playbackFirstFrameReported = true
                 captureOriginalChapterCredits(created)
                 finishReplacementAfterFirstFrame(created)
+                markCloudSourceActive(created)
                 if (!subtitleListFailed) loadDeferredSubtitles(created)
             }
             override fun onPositionDiscontinuity(oldPosition: Player.PositionInfo, newPosition: Player.PositionInfo, reason: Int) {
@@ -1869,6 +2047,7 @@ class NativePlayerActivity : AppCompatActivity() {
         if (created is ExoPlayer && liveSubrip != null) carriedSubripCue = liveSubrip.cue
         keepHlsSessionAlive()
         created.playWhenReady = resumeWhenVisible && visible && created !is ExoPlayer && !mpvProbePending
+        startCloudSourceLifecycle()
         if (localSubtitleActiveId != null || (manualExoIgnoreText &&
                 (externalSubtitleId != null || manualEmbeddedOverlay != null))) {
             renderEmbeddedCues(created.currentCues); updateSubtitleText()
@@ -1901,6 +2080,7 @@ class NativePlayerActivity : AppCompatActivity() {
         dismissContinuousLoading(restoreFocus = true)
         conversionLoading = false
         handler.removeCallbacks(conversionTimeout)
+        startCloudSourceLifecycle()
         // The EOF handoff stops the old episode's ticker while loading. Start it
         // again only after the replacement renders, so progress, subtitles and
         // the fallback EOF observer continue for every following episode.
@@ -3521,6 +3701,7 @@ class NativePlayerActivity : AppCompatActivity() {
             if (spec.isServerConversion) spec.selectedAudioStreamIndex else active.selectedAudioStreamIndex() ?: spec.selectedAudioStreamIndex,
             lastDuration, subtitlesEnabled, subtitleManuallySelected, localSubtitleActiveId)
         enqueueProgress(if (completed) "completed" else "stopped")
+        cancelCloudSourceLifecycle()
         navigationLoading = true; refreshing = true
         conversionResumeWhenVisible = wasPlaying; resumeWhenVisible = wasPlaying
         active.pause(); playerView.hideController(); hideLockControl(); updatePlaybackButtons()
@@ -3564,6 +3745,7 @@ class NativePlayerActivity : AppCompatActivity() {
                     } else {
                         if (retainedSeek != null) { pendingSeek = null; active.seekTo(previous.position) }
                         active.playWhenReady = wasPlaying && visible; resumeWhenVisible = wasPlaying
+                        startCloudSourceLifecycle()
                     }
                 }
                 if (!isDestroyed) {
@@ -3644,6 +3826,7 @@ class NativePlayerActivity : AppCompatActivity() {
             if (spec.isServerConversion) spec.selectedAudioStreamIndex else active.selectedAudioStreamIndex() ?: spec.selectedAudioStreamIndex,
             lastDuration, subtitlesEnabled, subtitleManuallySelected, localSubtitleActiveId)
         settleWatchTime(false); enqueueProgress("paused")
+        cancelCloudSourceLifecycle()
         refreshing = true; conversionLoading = true
         conversionResumeWhenVisible = snapshot.playing; resumeWhenVisible = snapshot.playing
         active.pause(); playerView.hideController(); hideLockControl(); updatePlaybackButtons()
@@ -3682,6 +3865,7 @@ class NativePlayerActivity : AppCompatActivity() {
                         } else {
                             if (retainedSeek != null) { pendingSeek = null; active.seekTo(snapshot.position) }
                             active.playWhenReady = snapshot.playing && visible; resumeWhenVisible = snapshot.playing
+                            startCloudSourceLifecycle()
                         }
                     }
                 }
@@ -4756,6 +4940,7 @@ class NativePlayerActivity : AppCompatActivity() {
 
     private fun finishCompletedPlaybackNow(alreadyQueued: Boolean = false) {
         if (exiting || endingAfterCompletion || isDestroyed) return
+        cancelCloudSourceLifecycle()
         capturePosition()
         completionGate().finish()
         endingAfterCompletion = true; exiting = true; completed = true; resumeWhenVisible = false
@@ -4864,6 +5049,7 @@ class NativePlayerActivity : AppCompatActivity() {
 
     /** A responsive, cancellable overlay while next-episode network work runs asynchronously. */
     private fun showContinuousLoading() {
+        cancelCloudSourceLifecycle()
         if (continuousLoadingOverlay != null || isDestroyed || exiting) return
         val root = playerView.parent as? FrameLayout ?: return
         val overlay = FrameLayout(this).apply {
@@ -4936,6 +5122,7 @@ class NativePlayerActivity : AppCompatActivity() {
     }
 
     private fun releasePlayer() {
+        cancelCloudSourceLifecycle()
         cancelPendingExoNetworkRecovery()
         exoNetworkRecoveryPolicy.interrupted()
         // An EGL producer and a direct MediaCodec output must not inherit the same
@@ -5027,6 +5214,7 @@ class NativePlayerActivity : AppCompatActivity() {
 
     private fun leavePlayer() {
         if (exiting) return
+        cancelCloudSourceLifecycle()
         continuousPrevious?.let { previous ->
             neighborsJob?.cancel(); continuousPrevious = null
             spec = previous.spec; lastPosition = previous.duration; lastDuration = previous.duration
@@ -5084,6 +5272,7 @@ class NativePlayerActivity : AppCompatActivity() {
             return
         }
         keepHlsSessionAlive()
+        startCloudSourceLifecycle()
         if (!refreshing && playbackEngineSettled(mpvProbePending, player is ExoPlayer && !exoValidated) &&
             player?.let { !isExoEmbeddedSeekPending(it) && !maybeRepeatStudy(it, resumeWhenVisible) && it.reconcilePlaybackCompletion() } == true) {
             finishCompletedPlayback()
@@ -5102,6 +5291,7 @@ class NativePlayerActivity : AppCompatActivity() {
     }
 
     override fun onPause() {
+        cancelCloudSourceLifecycle(showFailure = true)
         cancelPendingExoNetworkRecovery(showFailure = true)
         exoNetworkRecoveryPolicy.interrupted()
         studyDialog?.dismiss(); studyDialog = null

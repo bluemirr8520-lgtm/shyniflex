@@ -239,7 +239,14 @@ data class PlaybackSpec(
     val hlsIdleTtlSeconds: Int = 90,
     /** In-process preparation only; final position/quality must be selected before starting an encoder. */
     internal val pendingHlsTransport: PendingHlsTransport? = null,
+    val cloudSource: CloudPlaybackSource? = null,
+    /** Server-only subtitle authorization, independent of provider video credentials. */
+    val serverStreamTicket: String? = null,
+    /** Retain only an advertisement hint across explicit data-saving conversion, never credentials. */
+    val cloudOriginalAvailable: Boolean = false,
+    val cloudOriginalAsset: CloudPlaybackAsset? = null,
 ) {
+    val isCloudDirect: Boolean get() = cloudSource?.status == "ready"
     /** Show the work name in playback controls while keeping the episode's own metadata intact. */
     val controllerTitle: String
         get() = sourceItem?.takeIf { it.type == "episode" }?.showTitle?.trim()
@@ -285,6 +292,9 @@ data class PlaybackSpec(
         put("qualitySelectionExplicit", qualitySelectionExplicit)
         put("hlsSessionId", hlsSessionId); put("hlsMode", hlsMode); put("hlsSegmentFormat", hlsSegmentFormat)
         put("hlsIdleTtlSeconds", hlsIdleTtlSeconds)
+        put("cloudSource", cloudSource?.asJson()); put("serverStreamTicket", serverStreamTicket)
+        put("cloudOriginalAvailable", cloudOriginalAvailable)
+        put("cloudOriginalAsset", cloudOriginalAsset?.asJson())
     }.toString()
 
     companion object {
@@ -333,6 +343,10 @@ data class PlaybackSpec(
                 hlsMode = json.stringOrNull("hlsMode")?.takeIf { it in SHYNI_HLS_VIDEO_MODES },
                 hlsSegmentFormat = json.stringOrNull("hlsSegmentFormat")?.takeIf { it in setOf("mpegts", "fmp4") },
                 hlsIdleTtlSeconds = json.optInt("hlsIdleTtlSeconds", 90).takeIf { it in 1..86_400 } ?: 90,
+                cloudSource = json.optJSONObject("cloudSource")?.let { CloudPlaybackSource.fromJson(it, json.getInt("partId")) },
+                serverStreamTicket = json.stringOrNull("serverStreamTicket"),
+                cloudOriginalAvailable = json.opt("cloudOriginalAvailable") == true,
+                cloudOriginalAsset = json.optJSONObject("cloudOriginalAsset")?.let { cloudAsset(it, json.getInt("partId")) },
             )
         }
     }

@@ -31,6 +31,8 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
 import org.json.JSONArray
 import org.json.JSONObject
 import org.json.JSONTokener
@@ -144,6 +146,7 @@ class ShyniClient(
 
     /** Private media receives the live capability only at the player boundary, never in an Intent. */
     fun playbackHeaders(spec: PlaybackSpec): Map<String, String> {
+        if (spec.cloudSource != null) { requireCloudAuthorization(spec); return spec.headers }
         if (spec.sourceItem?.isSpoiler != true) return spec.headers
         if (spoilerGrant() == null) throw ApiException("스포일러 표시가 잠겼습니다. PIN으로 다시 열어 주세요.", 403)
         val target = runCatching { resolve(spec.url) }.getOrNull()
@@ -1119,7 +1122,8 @@ class ShyniClient(
             !source.playable || source.id != spec.itemId || source.libraryId != spec.libraryId ||
             source.viewItemId != spec.viewItemId) return null
         val uri = runCatching { resolve(spec.url) }.getOrNull() ?: return null
-        if (!sameOrigin(uri) || uri.encodedPath != "/stream/${spec.partId}" || uri.queryParameter("ticket").isNullOrBlank()) return null
+        if (spec.cloudSource != null) requireCloudAuthorization(spec)
+        else if (!sameOrigin(uri) || uri.encodedPath != "/stream/${spec.partId}" || uri.queryParameter("ticket").isNullOrBlank()) return null
         return withContext(Dispatchers.Default) {
             currentCoroutineContext().ensureActive(); authorization()
             val info = partMediaInfo(spec, fresh = true, validate = authorization)
@@ -3041,10 +3045,9 @@ class ShyniClient(
         val decision = preparedDecision?.first
         val selected = preparedDecision?.second
         val selectedPart = preparedDecision?.third ?: recoveryPart!!
-        val context = decision?.stringOrNull("playback_context_token")
+        var context = decision?.stringOrNull("playback_context_token")
         val viewId = recovered?.second ?: decision?.intOrNull("library_view_id") ?: item.libraryId
         val viewItemId = recovered?.third ?: decision?.intOrNull("view_item_id") ?: item.viewItemId
-        val contextParameters = stage("재생 방식 확인") { contextQuery(context, viewId, viewItemId) }
         val transcode = decision?.optJSONObject("transcode")
         val proposedMode = transcode?.stringOrNull("mode")
         // MPV supports the original legacy formats. Browser-oriented remuxing can discard
@@ -3053,6 +3056,25 @@ class ShyniClient(
         val nativeOriginal = preferNativeOriginal(proposedMode, selected?.stringOrNull("container"),
             selected?.stringOrNull("video_codec"), selected?.stringOrNull("audio_codec"))
         val mode = proposedMode.takeUnless { nativeOriginal }
+        val initialCloud = if (mode == null && decision?.stringOrNull("decision") == "direct_play" && !item.isSpoiler)
+            decision.optJSONObject("playback_source")?.takeIf { it.optString("status") in setOf("ready", "preparing") }?.let { body ->
+                stage("클라우드 재생 정보 확인") {
+                    val advertised = decision.optJSONObject("cloud_direct")
+                    try {
+                        parseCloudPlaybackBundle(body, origin, selectedPart,
+                            cloudAuthorizationScope(item.id, viewId, viewItemId, selectedPart, sessionId), accountToken ?: "",
+                            providerHint = advertised?.stringOrNull("provider"),
+                            expectedAsset = advertised?.optJSONObject("asset")?.let { cloudAsset(it, selectedPart) })
+                    } catch (error: ApiException) {
+                        if (error.status != 502) throw error
+                        // No cloud bytes have been accepted. A missing/invalid optional asset
+                        // disables cloud delivery, while the normal scoped ticket still authorizes proxy playback.
+                        null
+                    }
+                }
+            } else null
+        initialCloud?.contextToken?.let { context = it }
+        val contextParameters = stage("재생 방식 확인") { contextQuery(context, viewId, viewItemId) }
         val ticketPath = if (mode != null) "/playback/transcode-ticket/$selectedPart?$contextParameters&mode=${encode(mode)}"
             else "/stream-ticket/$selectedPart?$contextParameters"
         // The decision authorizes these account/View-scoped reads independently of ticket issuance.
@@ -3061,7 +3083,7 @@ class ShyniClient(
             // Enqueue the mandatory media ticket first on this same dispatcher. Two slow metadata
             // reads must not occupy both playback slots while their required ticket stays queued.
             val mediaTicket = async(start = CoroutineStart.UNDISPATCHED) {
-                recovered?.first ?: stage("재생 티켓 발급") {
+                initialCloud?.streamTicket ?: recovered?.first ?: stage("재생 티켓 발급") {
                     request(ticketPath, JSONObject(), spoiler = item.isSpoiler).objectValue()
                         .stringOrNull("ticket") ?: throw ApiException("재생 티켓을 받지 못했습니다.")
                 }
@@ -3130,7 +3152,7 @@ class ShyniClient(
             transcode?.intOrNull("max_height")?.let { parameters += "max_height=$it" }
             if (transcode != null && !transcode.isNull("audio_stream_index")) parameters += "audio_stream_index=${transcode.optInt("audio_stream_index")}"
             absoluteUrl("/transcode/$selectedPart?${parameters.joinToString("&")}")
-        } else absoluteUrl("/stream/$selectedPart?ticket=${encode(ticket)}")
+        } else initialCloud?.source?.mediaUrl ?: absoluteUrl("/stream/$selectedPart?ticket=${encode(ticket)}")
         stage("재생 권한 확인") { requireCurrentAuthorization() }
         val duration = selected?.optLong("duration_ms")?.takeIf { it > 0 }
             ?: selected?.optDouble("duration_sec", 0.0)?.times(1000)?.toLong()?.takeIf { it > 0 }
@@ -3145,7 +3167,8 @@ class ShyniClient(
         val hls = if (!deferHlsTransport && mode in SHYNI_HLS_VIDEO_MODES) startHlsPlayback(selectedPart, mode!!,
             transcode?.intOrNull("max_height"), effectiveResume, transcode?.indexOrNull("audio_stream_index"),
             sessionId, ticket, ::requireCurrentAuthorization) else null
-        val prepared = PlaybackSpec(item.title, hls?.url ?: streamUrl, emptyMap(), item.id, viewId, selectedPart,
+        val prepared = PlaybackSpec(item.title, hls?.url ?: streamUrl,
+            initialCloud?.source?.takeIf { it.status == "ready" }?.mediaHeaders.orEmpty(), item.id, viewId, selectedPart,
             effectiveResume,
             duration, subs, sessionId, context, viewItemId,
             if (nativeOriginal || recovered != null) "direct_play" else decision?.stringOrNull("decision"),
@@ -3169,6 +3192,9 @@ class ShyniClient(
             subtitlesPending = deferSubtitles,
             sourceContainer = selected?.stringOrNull("container"),
             sourceVideoCodec = selected?.stringOrNull("video_codec"),
+            cloudSource = initialCloud?.source, serverStreamTicket = ticket.takeIf { mode == null },
+            cloudOriginalAvailable = initialCloud != null,
+            cloudOriginalAsset = initialCloud?.source?.asset,
             multipartServerRevision = progressObservation.second,
             multipartServerPartId = if (progressObservation.second != null) progress?.intOrNull("part_id")?.takeIf { it > 0 } else null,
             hlsSessionId = hls?.id, hlsMode = mode.takeIf { hls != null }, hlsSegmentFormat = hls?.segmentFormat,
@@ -3204,6 +3230,196 @@ class ShyniClient(
     suspend fun playbackSubtitles(current: PlaybackSpec): List<SubtitleTrack> =
         inspectPlaybackSubtitles(current, requirePending = true).tracks
 
+    private fun cloudAuthorizationScope(item: Int, library: Int, viewItem: Int?, part: Int, session: String?): String =
+        java.security.MessageDigest.getInstance("SHA-256")
+            .digest("${spoilerKey()}:$item:$library:$viewItem:$part:$session".toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it) }
+
+    private fun requireCloudAuthorization(spec: PlaybackSpec) {
+        val cloud = spec.cloudSource ?: throw ApiException("클라우드 재생 정보가 없습니다.", 409)
+        val item = spec.sourceItem
+        if (token.isNullOrBlank() || cloud.authorizationScope != cloudAuthorizationScope(spec.itemId, spec.libraryId,
+                spec.viewItemId, spec.partId, spec.sessionId)) throw ApiException("로그인 또는 재생 정보가 변경되었습니다.", 401)
+        if (item == null || item.isSpoiler || item.id != spec.itemId || item.libraryId != spec.libraryId ||
+            item.viewItemId != spec.viewItemId || spec.isServerConversion || spec.sessionId.isNullOrBlank() ||
+            spec.serverStreamTicket.isNullOrBlank() || spec.partId <= 0 || spec.libraryId <= 0 || spec.viewItemId == null ||
+            cloud.asset.id != "part-${spec.partId}" || spec.url != cloud.mediaUrl ||
+            spec.headers != cloud.mediaHeaders.takeIf { cloud.status == "ready" }.orEmpty()) {
+            throw ApiException("클라우드 재생의 파일 또는 권한 정보가 일치하지 않습니다.", 403)
+        }
+        if (cloud.status == "ready") {
+            cloudMediaUrl(spec.url, origin)
+            cloudHeaders(JSONObject(spec.headers), token)
+        }
+        else {
+            val url = resolve(spec.url)
+            if (!sameOrigin(url) || url.encodedPath != "/stream/${spec.partId}" ||
+                url.queryParameter("ticket") != spec.serverStreamTicket) throw ApiException("원본 재생 주소가 일치하지 않습니다.", 403)
+        }
+    }
+
+    private fun applyCloudBundle(current: PlaybackSpec, bundle: CloudPlaybackBundle): PlaybackSpec {
+        requireCloudAuthorization(current)
+        val context = bundle.contextToken ?: current.progressToken
+        fun subtitleUrl(value: String): String {
+            val url = runCatching { resolve(value) }.getOrNull() ?: return value
+            if (!sameOrigin(url) || !url.encodedPath.startsWith("/subtitles/") || url.queryParameter("ticket") == null) return value
+            return url.newBuilder().setQueryParameter("ticket", bundle.streamTicket).apply {
+                if (url.queryParameter("playback_context_token") != null && context != null)
+                    setQueryParameter("playback_context_token", context)
+            }.build().toString()
+        }
+        return current.copy(url = bundle.source.mediaUrl,
+            headers = bundle.source.mediaHeaders.takeIf { bundle.source.status == "ready" }.orEmpty(),
+            cloudSource = bundle.source, serverStreamTicket = bundle.streamTicket, progressToken = context,
+            subtitles = current.subtitles.map { it.copy(url = subtitleUrl(it.url), fallbackUrl = it.fallbackUrl?.let(::subtitleUrl)) })
+            .also(::requireCloudAuthorization)
+    }
+
+    /** A single authenticated subscription. Cancellation closes the socket; failures never poll or reauthorize. */
+    suspend fun awaitCloudPlayback(current: PlaybackSpec): PlaybackSpec? {
+        requireCloudAuthorization(current)
+        val initial = current.cloudSource!!
+        if (initial.status == "ready") return current
+        val account = token!!
+        val bearer = if (account.startsWith("cookie:")) account.removePrefix("cookie:").split(';')
+            .map { it.trim().split('=', limit = 2) }.singleOrNull { it.size == 2 && it[0] in setOf("shyni_session", "session") }?.get(1)
+            ?: throw ApiException("현재 로그인 방식의 클라우드 준비 알림을 확인할 수 없습니다.", 401) else account
+        return withTimeout(610_000) {
+            suspendCancellableCoroutine { continuation ->
+                val socket = java.util.concurrent.atomic.AtomicReference<WebSocket?>()
+                val terminal = java.util.concurrent.atomic.AtomicBoolean()
+                fun finish(value: PlaybackSpec?, failure: Throwable? = null) {
+                    if (!terminal.compareAndSet(false, true)) return
+                    socket.get()?.close(1000, null)
+                    if (!continuation.isActive) return
+                    if (failure == null) continuation.resume(value) else continuation.resumeWithException(failure)
+                }
+                continuation.invokeOnCancellation { terminal.set(true); socket.get()?.cancel() }
+                val listener = object : WebSocketListener() {
+                    override fun onOpen(webSocket: WebSocket, response: Response) {
+                        try {
+                            requireCloudAuthorization(current)
+                            if (terminal.get() || !continuation.isActive) { webSocket.cancel(); return }
+                            val message = JSONObject().put("token", bearer).put("device_id", deviceId)
+                                .put("part_id", current.partId).put("library_view_id", current.libraryId)
+                                .put("view_item_id", current.viewItemId).put("credential_generation", initial.credentialGeneration)
+                            if (!webSocket.send(message.toString())) finish(null, ApiException("클라우드 준비 연결에 실패했습니다."))
+                        } catch (failure: Exception) { finish(null, if (failure is ApiException) failure else
+                            ApiException("클라우드 준비 응답이 올바르지 않습니다.", 502)) }
+                    }
+                    override fun onMessage(webSocket: WebSocket, text: String) {
+                        if (terminal.get() || !continuation.isActive) return
+                        try {
+                            requireCloudAuthorization(current)
+                            if (text.length > 131_072) throw ApiException("클라우드 준비 응답이 너무 큽니다.", 502)
+                            val envelope = JSONObject(text)
+                            if (envelope.optString("type") == "keepalive") return
+                            if (envelope.optString("type") != "source") throw ApiException("클라우드 준비 응답이 올바르지 않습니다.", 502)
+                            val body = envelope.optJSONObject("source") ?: throw ApiException("클라우드 준비 응답이 없습니다.", 502)
+                            if (body.optString("status") == "unavailable") { finish(null); return }
+                            if (envelope.intOrNull("part_id") != current.partId || body.optString("status") != "ready")
+                                throw ApiException("클라우드 재생 파일이 변경되었습니다.", 502)
+                            val bundle = parseCloudPlaybackBundle(body, origin, current.partId, initial.authorizationScope, account,
+                                previous = initial, expectedAsset = initial.asset)
+                            envelope.stringOrNull("new_url")?.let { if (it != bundle.source.mediaUrl)
+                                throw ApiException("클라우드 재생 주소가 일치하지 않습니다.", 502) }
+                            finish(applyCloudBundle(current, bundle))
+                        } catch (failure: Exception) { finish(null, if (failure is ApiException) failure else
+                            ApiException("클라우드 준비 응답이 올바르지 않습니다.", 502)) }
+                    }
+                    override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) =
+                        finish(null, ApiException("클라우드 준비 연결이 종료되었습니다.", response?.code ?: 0))
+                    override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                        webSocket.close(code, null)
+                        if (!terminal.get()) finish(null, ApiException("클라우드 준비 연결이 종료되었습니다.", when (code) {
+                            4401 -> 401; 4403 -> 403; else -> 0
+                        }))
+                    }
+                }
+                try {
+                    val opened = client.newWebSocket(Request.Builder().url(origin.newBuilder()
+                        .encodedPath("/ws/playback/cloud-source").build()).build(), listener)
+                    socket.set(opened)
+                    if (terminal.get() || !continuation.isActive) opened.cancel()
+                } catch (_: Exception) { finish(null, ApiException("클라우드 준비 연결을 열지 못했습니다.")) }
+            }
+        }
+    }
+
+    /** Refresh a prepared copy once. 401/403/409 are returned unchanged, never retried as a fresh grant. */
+    suspend fun refreshCloudPlayback(current: PlaybackSpec, reason: String = "scheduled",
+        upstreamStatus: Int? = null, upstreamError: String? = null): PlaybackSpec {
+        requireCloudAuthorization(current)
+        val cloud = current.cloudSource!!
+        if (cloud.status != "ready") throw ApiException("클라우드 원본이 아직 준비되지 않았습니다.", 409)
+        if (reason !in setOf("scheduled", "resume", "context_expiring", "auth_error")) throw ApiException("잘못된 클라우드 갱신 요청입니다.", 400)
+        if (reason == "auth_error" && (cloud.provider != "gdrive" || upstreamStatus !in setOf(401, 403) ||
+                (upstreamStatus == 403 && upstreamError !in CLOUD_AUTH_ERRORS))) throw ApiException("인증 오류로 확인되지 않은 요청입니다.", 400)
+        val account = token!!
+        val body = JSONObject().put("library_view_id", current.libraryId).put("view_item_id", current.viewItemId)
+            .put("reason", reason).put("credential_generation", cloud.credentialGeneration)
+        if (System.currentTimeMillis() < cloud.contextExpiresAtMs) body.put("playback_context_token", current.progressToken)
+        if (reason == "auth_error") body.put("upstream_status", upstreamStatus).put("upstream_error", upstreamError)
+        val raw = request("/playback/cloud-direct/${current.partId}/refresh", body, singleAttempt = true,
+            expectedToken = account, failFastAuthorization = true, responseLimit = 131_072).objectValue()
+        currentCoroutineContext().ensureActive(); requireCloudAuthorization(current)
+        return applyCloudBundle(current, parseCloudPlaybackBundle(raw, origin, current.partId, cloud.authorizationScope,
+            account, previous = cloud, expectedAsset = cloud.asset))
+    }
+
+    suspend fun markCloudPlaybackActive(current: PlaybackSpec) {
+        requireCloudAuthorization(current)
+        if (!current.isCloudDirect) return
+        val account = token!!
+        request("/playback/cloud-direct/${current.partId}/active?${contextQuery(current.progressToken, current.libraryId, current.viewItemId)}",
+            JSONObject(), singleAttempt = true, expectedToken = account, failFastAuthorization = true, responseLimit = 8_192)
+        currentCoroutineContext().ensureActive(); requireCloudAuthorization(current)
+    }
+
+    private suspend fun renewPreparingCloud(current: PlaybackSpec, positionMs: Long, audioStreamIndex: Int?): PlaybackSpec {
+        requireCloudAuthorization(current)
+        val account = token!!
+        val raw = request("/stream-ticket/${current.partId}?${contextQuery(current.progressToken, current.libraryId, current.viewItemId)}",
+            JSONObject(), singleAttempt = true, expectedToken = account, failFastAuthorization = true).objectValue()
+        currentCoroutineContext().ensureActive(); requireCloudAuthorization(current)
+        if (raw.exactPositiveInt("library_view_id") != current.libraryId || raw.exactPositiveInt("view_item_id") != current.viewItemId ||
+            (raw.has("part_id") && raw.exactPositiveInt("part_id") != current.partId)) throw ApiException("재생 권한이 변경되었습니다.", 403)
+        val ticket = cloudText(raw, "ticket") ?: throw ApiException("재생 티켓을 받지 못했습니다.", 502)
+        val source = current.cloudSource!!.copy(mediaUrl = absoluteUrl("/stream/${current.partId}?ticket=${encode(ticket)}"))
+        return applyCloudBundle(current, CloudPlaybackBundle(source, ticket, current.progressToken))
+            .copy(resumeMs = positionMs.coerceAtLeast(0), selectedAudioStreamIndex = audioStreamIndex)
+    }
+
+    /** Re-enter original delivery only when a fresh exact-part decision advertises it. */
+    private suspend fun originalCloudFromConversion(current: PlaybackSpec, positionMs: Long, audioStreamIndex: Int?): PlaybackSpec? {
+        val item = current.sourceItem ?: return null
+        if (item.isSpoiler || !current.isServerConversion || !current.cloudOriginalAvailable) return null
+        val authorize = playbackTransportAuthorization(current)
+        val account = token ?: throw ApiException("로그인이 필요합니다.", 401)
+        val decision = request("/playback/decision", decisionBody(item, current.partId).put("client_session_id", current.sessionId),
+            expectedToken = account, failFastAuthorization = true).objectValue()
+        currentCoroutineContext().ensureActive(); authorize()
+        val body = decision.optJSONObject("playback_source") ?: return null
+        if (decision.stringOrNull("decision") != "direct_play" || body.optString("status") !in setOf("ready", "preparing")) return null
+        if (decision.optJSONObject("selected")?.exactPositiveInt("part_id") != current.partId ||
+            decision.exactPositiveInt("library_view_id") != current.libraryId || decision.exactPositiveInt("view_item_id") != current.viewItemId)
+            throw ApiException("원본 재생 파일 또는 라이브러리가 변경되었습니다.", 403)
+        val advertised = decision.optJSONObject("cloud_direct")
+        val bundle = parseCloudPlaybackBundle(body, origin, current.partId,
+            cloudAuthorizationScope(current.itemId, current.libraryId, current.viewItemId, current.partId, current.sessionId), account,
+            providerHint = advertised?.stringOrNull("provider"),
+            expectedAsset = current.cloudOriginalAsset ?: advertised?.optJSONObject("asset")?.let { cloudAsset(it, current.partId) })
+        return current.copy(url = bundle.source.mediaUrl, headers = bundle.source.mediaHeaders.takeIf { bundle.source.status == "ready" }.orEmpty(),
+            cloudSource = bundle.source, serverStreamTicket = bundle.streamTicket,
+            progressToken = bundle.contextToken ?: decision.stringOrNull("playback_context_token"),
+            resumeMs = positionMs.coerceAtLeast(0), decision = "direct_play", conversionHeight = null,
+            streamStartPositionMs = 0, hlsSessionId = null, hlsMode = null, hlsSegmentFormat = null,
+            pendingHlsTransport = null, aacConversionContext = false, selectedAudioStreamIndex = audioStreamIndex,
+            selectedAudioStreamOrdinal = null, subtitles = emptyList(), subtitlesPending = true)
+            .also(::requireCloudAuthorization)
+    }
+
     /**
      * Inspect the raw server list as well as its playable rows. A filtered list
      * cannot prove that no unsupported or malformed subtitle was discarded.
@@ -3225,13 +3441,14 @@ class ShyniClient(
                 ?: throw ApiException("자막의 재생 주소가 올바르지 않습니다.")
             val converted = current.isServerConversion
             val expectedPath = if (converted) "/transcode/${current.partId}" else "/stream/${current.partId}"
-            val validMediaPath = if (current.isHlsConversion) shyniHlsControlUrl(current, origin, close = false) != null
+            val validMediaPath = if (current.cloudSource != null) { requireCloudAuthorization(current); true }
+                else if (current.isHlsConversion) shyniHlsControlUrl(current, origin, close = false) != null
                 else sameOrigin(url) && url.encodedPath == expectedPath && !url.queryParameter("ticket").isNullOrBlank()
             if (!validMediaPath) {
                 throw ApiException("자막의 재생 주소가 일치하지 않습니다.")
             }
             val context = contextQuery(current.progressToken, current.libraryId, current.viewItemId)
-            val ticket = if (!converted) url.queryParameter("ticket")!! else {
+            val ticket = if (!converted) current.serverStreamTicket ?: url.queryParameter("ticket")!! else {
                 val response = request("/stream-ticket/${current.partId}?$context", JSONObject(), spoiler = item.isSpoiler).objectValue()
                 currentCoroutineContext().ensureActive(); authorize()
                 if ((response.has("library_view_id") && response.exactPositiveInt("library_view_id") != current.libraryId) ||
@@ -3260,6 +3477,14 @@ class ShyniClient(
         audioStreamIndex: Int? = current.selectedAudioStreamIndex,
     ): PlaybackSpec {
         val authorization = playbackTransportAuthorization(current)
+        if (maxHeight == null && current.isCloudDirect) {
+            return refreshCloudPlayback(current, "resume").copy(resumeMs = positionMs.coerceAtLeast(0),
+                selectedAudioStreamIndex = audioStreamIndex)
+        }
+        if (maxHeight == null && current.cloudSource?.status == "preparing")
+            return renewPreparingCloud(current, positionMs, audioStreamIndex)
+        if (maxHeight == null && current.isServerConversion)
+            originalCloudFromConversion(current, positionMs, audioStreamIndex)?.let { return it }
         return withHlsResultHandoff {
             current.pendingHlsTransport?.let { pending ->
                 if (pending.owner !== this || !pending.matches(current)) {
@@ -3290,6 +3515,9 @@ class ShyniClient(
         preserveSessionId: Boolean = false,
     ): PlaybackSpec {
         val authorization = playbackTransportAuthorization(current)
+        if (current.isCloudDirect) return refreshCloudPlayback(current, "resume")
+            .copy(resumeMs = positionMs.coerceAtLeast(0), selectedAudioStreamIndex = audioStreamIndex)
+        if (current.cloudSource?.status == "preparing") return renewPreparingCloud(current, positionMs, audioStreamIndex)
         return withHlsResultHandoff {
             val url = runCatching { current.url.toHttpUrl() }.getOrNull()
             val progressive = url?.encodedPath == "/transcode/${current.partId}"
@@ -3314,11 +3542,13 @@ class ShyniClient(
 
     /** Capture before the dispatcher hop; a late response cannot cross an account/grant change. */
     private fun playbackTransportAuthorization(current: PlaybackSpec): () -> Unit {
+        if (current.cloudSource != null) requireCloudAuthorization(current)
         val account = token
         val identity = if (current.sourceItem?.isSpoiler == true) spoilerKey() else null
         val grant = if (identity != null) spoilerGrant() else null
         return {
             if (account != token) throw ApiException("로그인 정보가 변경되었습니다. 다시 재생해 주세요.", 401)
+            if (current.cloudSource != null) requireCloudAuthorization(current)
             if (identity != null && (identity != spoilerKey() || grant == null || !SpoilerAccessRegistry.isCurrent(identity, grant))) {
                 throw ApiException("스포일러 표시가 잠겼습니다. PIN으로 다시 열어 주세요.", 403)
             }
@@ -3463,6 +3693,7 @@ class ShyniClient(
             } else null
         return source.copy(
             url = hls?.url ?: streamUrl, headers = emptyMap(), libraryId = viewId, viewItemId = viewItemId,
+            cloudSource = null, serverStreamTicket = originalTicket,
             resumeMs = position, subtitles = subtitles.orEmpty(), subtitlesPending = subtitles == null,
             sessionId = sessionId,
             decision = when (mode) { "video" -> "video_transcode"; "audio", "music" -> "audio_transcode"; "remux" -> "direct_stream"; else -> "direct_play" },
@@ -3686,7 +3917,7 @@ class ShyniClient(
             put("state", if (state == "completed") "completed_candidate" else state)
             completionEligible?.let { put("completion_eligible", it) }
             put("device_id", deviceId); put("decision", spec.decision)
-            put("delivery_mode", "server_proxy"); watchedMs?.let { put("watched_ms", it.coerceAtLeast(0)) }
+            put("delivery_mode", if (spec.isCloudDirect) "cloud_direct" else "server_proxy"); watchedMs?.let { put("watched_ms", it.coerceAtLeast(0)) }
         }
 
     private fun decisionBody(item: MediaItem, partId: Int? = null): JSONObject = JSONObject().apply {
