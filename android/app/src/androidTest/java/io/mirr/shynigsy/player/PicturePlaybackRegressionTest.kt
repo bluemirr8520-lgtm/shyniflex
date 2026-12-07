@@ -302,10 +302,10 @@ class PicturePlaybackRegressionTest {
             scenario.onActivity { assertSame("Color-only slider updates retain their matrix", matrix, field<Any?>(it, "exoPictureEffect")) }
 
             before = pictureState(scenario)
-            pictureActions(scenario, "picture-balanced", "picture-dark-noise", "picture-dark-noise-2")
-            awaitPictureTransition(scenario, before, color.copy(balanced = true, darkNoise = 2), replaced = false, settings)
+            pictureActions(scenario, "picture-dark-noise", "picture-dark-noise-2")
+            awaitPictureTransition(scenario, before, color.copy(darkNoise = 2), replaced = false, settings)
             before = pictureState(scenario)
-            pictureActions(scenario, "picture-balanced", "picture-dark-noise", "picture-dark-noise-0")
+            pictureActions(scenario, "picture-dark-noise", "picture-dark-noise-0")
             awaitPictureTransition(scenario, before, color, replaced = false, settings)
 
             // Returning to COLOR before the debounce deadline cancels the obsolete NONE rebuild.

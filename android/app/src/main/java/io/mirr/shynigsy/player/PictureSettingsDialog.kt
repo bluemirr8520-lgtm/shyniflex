@@ -144,11 +144,6 @@ internal class PictureSettingsDialog(
             content.addView(this, matchWrap())
         }
         refreshSelectedPreset()
-        action("균형 보정 · ${if (value.balanced) "켬" else "끔"}", "picture-balanced") {
-            apply(value.copy(balanced = !value.balanced)); showControls("picture-balanced")
-        }
-        content.addView(text("균형 보정은 SDR의 중간 밝기와 세부를 약하게 보완하고 자연스러운 색감을 유지합니다. HDR에는 적용하지 않습니다.",
-            12f, secondary = true), matchWrap())
         adjustment("밝기", "picture-brightness", -50..50, { it.brightness }) { next, amount -> next.copy(brightness = amount) }
         adjustment("대비 (농도)", "picture-contrast", -50..50, { it.contrast }) { next, amount -> next.copy(contrast = amount) }
         adjustment("채도", "picture-saturation", -100..100, { it.saturation }) { next, amount -> next.copy(saturation = amount) }
@@ -469,8 +464,7 @@ internal class PictureSettingsDialog(
     }
 
     private fun summary(settings: PictureSettings) =
-        "밝기 ${signed(settings.brightness)} · 대비 ${signed(settings.contrast)} · 채도 ${signed(settings.saturation)}" +
-            " · 균형 보정 ${if (settings.balanced) "켬" else "끔"}"
+        "밝기 ${signed(settings.brightness)} · 대비 ${signed(settings.contrast)} · 채도 ${signed(settings.saturation)}"
     private fun signed(value: Int) = if (value > 0) "+$value" else "$value"
     private fun dp(value: Int) = (value * context.resources.displayMetrics.density).toInt()
     private fun matchWrap() = LinearLayout.LayoutParams(-1, -2)

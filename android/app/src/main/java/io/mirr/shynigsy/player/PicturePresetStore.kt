@@ -10,8 +10,8 @@ internal class PicturePresetStore(private val preferences: SharedPreferences) {
         if (preferences.getBoolean(PLEZY_DEFAULT_MIGRATION_KEY, false)) return@synchronized
         val stored = preferences.all[CURRENT_KEY] as? String
         val previous = stored?.let(::decodePictureSettings)
-        val oldDefaults = setOf(PictureSettings(balanced = true),
-            PictureSettings(brightness = 8, redTone = -8, darkNoise = 1))
+        // The former balanced-only default is neutralized by decoding for every saved selection.
+        val oldDefaults = setOf(PictureSettings(brightness = 8, redTone = -8, darkNoise = 1))
         preferences.edit().apply {
             if (previous != null && previous in oldDefaults && !preferences.contains(SELECTED_KEY)) {
                 putString(CURRENT_KEY, encodePictureSettings(defaultAndroidPicture))

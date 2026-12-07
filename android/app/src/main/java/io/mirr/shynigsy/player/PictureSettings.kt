@@ -13,16 +13,16 @@ internal data class PictureSettings(val brightness: Int = 0, val contrast: Int =
     fun normalized() = copy(brightness = brightness.coerceIn(-50, 50),
         contrast = contrast.coerceIn(-50, 50), saturation = saturation.coerceIn(-100, 100),
         redTone = redTone.coerceIn(RED_TONE_RANGE), darkNoise = darkNoise.coerceIn(0, 2),
-        deviceColor = deviceColor.normalized())
-    /** Preset look: keep balanced correction; shader selection/execution and noise are independent. */
-    fun colorsOnly() = copy(libraryShaderId = null, darkNoise = 0, shaderRealtime = true,
+        balanced = false, deviceColor = deviceColor.normalized())
+    /** Preset look: shader selection/execution and noise are independent; retired correction stays off. */
+    fun colorsOnly() = copy(libraryShaderId = null, darkNoise = 0, balanced = false, shaderRealtime = true,
         deviceColor = DeviceColorCalibration(), colorMatching = false)
     // Retain legacy redTone in storage, but do not apply the removed correction.
     val hasBuiltInEffects: Boolean get() = brightness != 0 || contrast != 0 || saturation != 0 ||
         !deviceColor.isNeutral || colorMatching
-    /** Noise and balanced correction alone do not require the color-correction or library-shader MPV fallback. */
+    /** Noise alone does not require the color-correction or library-shader MPV fallback. */
     val requiresExoPictureHandling: Boolean get() = hasBuiltInEffects || libraryShaderId != null
-    val hasSpatialEffects: Boolean get() = darkNoise != 0 || balanced
+    val hasSpatialEffects: Boolean get() = darkNoise != 0
     val isNeutral: Boolean get() = !hasBuiltInEffects && libraryShaderId == null && !hasSpatialEffects
 }
 
@@ -152,10 +152,10 @@ internal fun decodePicturePresets(value: String?): List<PicturePreset> {
 }
 
 private fun PictureSettings.toJson() = JSONObject().put("brightness", brightness)
-    .put("contrast", contrast).put("saturation", saturation).put("redTone", redTone).put("balanced", balanced)
+    .put("contrast", contrast).put("saturation", saturation).put("redTone", redTone).put("balanced", false)
+// Ignore the retired flag in current settings and presets without discarding their manual values.
 private fun JSONObject.toPictureSettings() = PictureSettings(strictInt("brightness"),
-    strictInt("contrast"), strictInt("saturation"), redTone = if (has("redTone")) strictInt("redTone") else 0,
-    balanced = if (has("balanced")) get("balanced") as? Boolean ?: error("balanced") else false).normalized()
+    strictInt("contrast"), strictInt("saturation"), redTone = if (has("redTone")) strictInt("redTone") else 0).normalized()
 private fun JSONObject.strictInt(key: String): Int {
     val number = get(key) as? Number ?: error("integer")
     val value = number.toLong()

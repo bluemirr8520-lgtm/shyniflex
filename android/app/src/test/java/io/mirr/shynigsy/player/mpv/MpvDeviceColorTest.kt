@@ -60,7 +60,7 @@ class MpvDeviceColorTest {
     @Test fun sdrOnlyMatchingDoesNotDisqualifyTheExistingDirectHdrOutput() {
         assertTrue(mpvDirectHdrPictureNeutral(PictureSettings(deviceColor = cool, colorMatching = true)))
         assertFalse(mpvDirectHdrPictureNeutral(PictureSettings(brightness = 2, deviceColor = cool)))
-        assertFalse(mpvDirectHdrPictureNeutral(PictureSettings(balanced = true, deviceColor = cool)))
+        assertTrue(mpvDirectHdrPictureNeutral(PictureSettings(balanced = true, deviceColor = cool)))
         assertFalse(mpvDirectHdrPictureNeutral(PictureSettings(libraryShaderId = "plezy/nvscaler", deviceColor = cool)))
     }
 

@@ -1858,7 +1858,7 @@ class NativePlayerActivity : AppCompatActivity() {
             }
             created.onDarkNoiseUnavailable = {
                 if (player === created && pictureSettings.hasSpatialEffects) {
-                    toast("이 재생에서는 균형 보정과 노이즈 감소를 일시 중단합니다.")
+                    toast("이 재생에서는 노이즈 감소를 일시 중단합니다.")
                 }
             }
         }
@@ -4165,15 +4165,14 @@ class NativePlayerActivity : AppCompatActivity() {
     private fun pictureSettingsLabel(): String {
         val color = pictureStore.currentPreset(pictureSettings)?.name ?: "사용자 조절"
         return listOfNotNull(color,
-            if (pictureSettings.balanced) "균형 보정" else null,
             pictureSettings.libraryShaderId?.let { BundledShaderCatalog.from(this).find(it)?.label },
             if (pictureSettings.darkNoise != 0) "어두운 화면 노이즈 감소" else null).joinToString(" · ")
     }
 
     private fun pictureSupportNote(): String = if (player is ExoPlayer)
-        "ExoPlayer는 밝기·대비·채도·균형 보정·노이즈 감소를 지원합니다. 선택한 셰이더는 저장되며 MPV에서만 적용됩니다. HDR·Dolby Vision·보호된 영상은 보정 없이 재생합니다."
+        "ExoPlayer는 밝기·대비·채도·노이즈 감소를 지원합니다. 선택한 셰이더는 저장되며 MPV에서만 적용됩니다. HDR·Dolby Vision·보호된 영상은 보정 없이 재생합니다."
     else
-        "균형 보정은 SDR 영상의 중간 밝기와 윤곽을 조금 보완하며 원래 색감을 유지합니다. HDR·Dolby Vision·보호된 영상은 보정 없이 재생합니다."
+        "밝기·대비·채도와 셰이더, 어두운 화면 노이즈를 조절할 수 있습니다. HDR·Dolby Vision·보호된 영상은 보정 없이 재생합니다."
 
     private fun showPictureSettings() {
         if (exiting || isFinishing || isDestroyed) return
@@ -4230,7 +4229,7 @@ class NativePlayerActivity : AppCompatActivity() {
                 }
                 val effect = exoPictureEffect.takeIf { exoPictureOwner === active } ?: return
                 effect.update(renderPictureSettings())
-                exoNoiseEffect?.update(pictureSettings.darkNoise, pictureSettings.balanced)
+                exoNoiseEffect?.update(pictureSettings.darkNoise, false)
                 exoPictureRedraw?.let(handler::removeCallbacks)
                 exoPictureRedraw = null
                 // Live picture effects update on the next frame. Paused playback needs the

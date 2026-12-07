@@ -140,12 +140,12 @@ class ExoPictureEffectsTest {
             assertNull(exoPictureAspectRatio(valid.buildUpon().setPixelWidthHeightRatio(pixelRatio).build()))
         }
     }
-    @Test fun balancedUsesSpatialPassWithoutChangingColorMatrixAndIsBypassedForHdr() {
+    @Test fun retiredBalancedFlagCannotActivatePictureProcessingOrUnsupportedRouting() {
         val balanced = PictureSettings(balanced = true)
         assertArrayEquals(identity, exoPictureColorMatrix(balanced), 0f)
         assertFalse(balanced.requiresExoPictureHandling)
         for (reason in ExoPictureUnsupportedReason.values()) {
-            assertTrue(shouldCheckExoPictureRoute(balanced, reason, "title", null))
+            assertFalse(shouldCheckExoPictureRoute(balanced, reason, "title", null))
             assertFalse(shouldCheckExoPictureRoute(balanced, reason, "title", "title"))
         }
         assertFalse(shouldCheckExoPictureRoute(balanced, null, "title", null))

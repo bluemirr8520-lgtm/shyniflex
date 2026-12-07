@@ -8,31 +8,50 @@ import org.junit.Test
 class PictureSettingsTest {
     @Test fun realtimeShaderModeDefaultsOnForLegacyValuesAndRoundTripsOnlyWithCurrentSettings() {
         val original = PictureSettings(4, 2, -3, libraryShaderId = "plezy/nvscaler", darkNoise = 2,
-            balanced = true, shaderRealtime = false)
+            shaderRealtime = false)
         assertEquals(original, decodePictureSettings(encodePictureSettings(original)))
         val legacy = JSONObject(encodePictureSettings(original)).apply { remove("shaderRealtime") }
         assertEquals(original.copy(shaderRealtime = true), decodePictureSettings(legacy.toString()))
-        assertEquals(PictureSettings(4, 2, -3, balanced = true), original.colorsOnly())
+        assertEquals(PictureSettings(4, 2, -3), original.colorsOnly())
         assertTrue(PictureSettings(shaderRealtime = false).isNeutral)
     }
 
-    @Test fun balancedRoundTripsWithCurrentSettingsAndCustomPresetLooks() {
-        val settings = PictureSettings(4, 3, -8, libraryShaderId = "plezy/nvscaler", darkNoise = 2, balanced = true)
-        assertEquals(settings, decodePictureSettings(encodePictureSettings(settings)))
-        assertEquals(PictureSettings(4, 3, -8, balanced = true), settings.colorsOnly())
-        val saved = listOf(preset(1, settings = settings.colorsOnly()))
-        assertEquals(saved, decodePicturePresets(encodePicturePresets(saved)))
+    @Test fun retiredBalancedFlagIsIgnoredWithoutDiscardingManualValuesShaderOrNoise() {
+        val expected = PictureSettings(4, 3, -8, libraryShaderId = "plezy/nvscaler", redTone = -8,
+            darkNoise = 2, shaderRealtime = false)
+        val legacy = JSONObject(encodePictureSettings(expected))
+        for (flag in listOf<Any>(true, false, "true", 1, JSONObject.NULL)) {
+            assertEquals(expected, decodePictureSettings(legacy.put("balanced", flag).toString()))
+        }
+        val requested = expected.copy(balanced = true)
+        assertEquals(expected, requested.normalized())
+        assertFalse(JSONObject(encodePictureSettings(requested)).getBoolean("balanced"))
+        assertEquals(expected, decodePictureSettings(encodePictureSettings(requested)))
     }
 
-    @Test fun balancedUsesSpatialEffectsWithoutRequestingHdrEngineRouting() {
+    @Test fun retiredBalancedPresetFlagsKeepNamesIdentityOrderAndManualValues() {
+        val saved = listOf(preset(1, "기존 균형 설정", PictureSettings(4, 3, -8)),
+            preset(2, "다른 설정", PictureSettings(-4, 6, 12)))
+        val legacy = JSONObject(encodePicturePresets(saved))
+        for (flag in listOf<Any>(true, false, "true", 1, JSONObject.NULL)) {
+            legacy.getJSONArray("presets").getJSONObject(0).getJSONObject("settings").put("balanced", flag)
+            assertEquals(saved, decodePicturePresets(legacy.toString()))
+        }
+        val requested = saved.map { it.copy(settings = it.settings.copy(balanced = true)) }
+        assertEquals(saved, decodePicturePresets(encodePicturePresets(requested)))
+        assertEquals(saved[0].settings, requested[0].settings.colorsOnly())
+    }
+
+    @Test fun retiredBalancedFlagCannotActivateSpatialEffectsOrChangeColorConsistency() {
         val balanced = PictureSettings(balanced = true)
-        assertTrue(balanced.hasSpatialEffects)
+        assertFalse(balanced.hasSpatialEffects)
         assertFalse(balanced.hasBuiltInEffects)
         assertFalse(balanced.requiresExoPictureHandling)
-        assertFalse(balanced.isNeutral)
-        assertTrue(PictureSettings().isNeutral)
-        assertFalse(PictureSettings().hasSpatialEffects)
+        assertTrue(balanced.isNeutral)
+        assertEquals(PictureSettings(), balanced.normalized())
         assertTrue(PictureSettings(darkNoise = 1).hasSpatialEffects)
+        val calibrated = balanced.copy(deviceColor = DeviceColorCalibration(2, -3, 4, 5, -6), colorMatching = true)
+        assertEquals(calibrated.copy(balanced = false), calibrated.normalized())
     }
 
     @Test fun legacyCurrentAndPresetJsonHaveNoBalancedCorrectionAndIgnoreRetiredHdrStyle() {
@@ -44,12 +63,6 @@ class PictureSettingsTest {
         legacy.getJSONArray("presets").getJSONObject(0).getJSONObject("settings").remove("balanced")
         assertEquals(listOf(saved), decodePicturePresets(legacy.toString()))
         assertFalse(decodePicturePresets(legacy.toString()).single().settings.balanced)
-    }
-
-    @Test fun invalidBalancedFlagDoesNotSilentlyEnableCorrection() {
-        val json = JSONObject(encodePictureSettings(PictureSettings(4, 3, 2)))
-        for (invalid in listOf<Any>("true", 1, JSONObject.NULL))
-            assertEquals(PictureSettings(), decodePictureSettings(json.put("balanced", invalid).toString()))
     }
 
     @Test fun darkNoiseIsOptionalPersistedAndIndependentFromTheShader() {
