@@ -24,7 +24,7 @@ internal fun exoPictureGraphPlan(settings: PictureSettings, bypassed: Boolean = 
 internal class ExoPicturePipeline(settings: PictureSettings, val plan: ExoPictureGraphPlan) {
     val color: ExoPictureEffect? = if (plan != ExoPictureGraphPlan.NONE) ExoPictureEffect(settings) else null
     val noise: ExoDarkNoiseEffect? = if (plan == ExoPictureGraphPlan.SPATIAL)
-        ExoDarkNoiseEffect(settings.darkNoise, settings.balanced) else null
+        ExoDarkNoiseEffect(settings.darkNoise) else null
     val effects: List<Effect> = listOfNotNull(noise, color)
 }
 

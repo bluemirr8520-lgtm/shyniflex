@@ -46,6 +46,8 @@ class PictureSettingsDialogTest {
                 val decor = helper.dialog.window!!.decorView
                 assertNull(decor.findViewWithTag<View>("picture-red-tone"))
                 assertNull(decor.findViewWithTag<View>("picture-reset"))
+                assertNull(decor.findViewWithTag<View>("picture-hdr-style"))
+                assertNull(decor.findViewWithTag<View>("picture-balanced"))
                 assertNotNull(decor.findViewWithTag<View>("picture-optimized-default"))
                 helper.dismiss()
             }
@@ -80,26 +82,6 @@ class PictureSettingsDialogTest {
         }
     }
 
-    @Test fun balancedTogglePreservesManualValuesAndSavedPresets() {
-        current = PictureSettings(8, 2, 3, libraryShaderId = "plezy/nvscaler", redTone = -8, darkNoise = 2)
-        val original = current
-        val saved = store.save("보관할 설정", current)
-        store.writeCurrent(current)
-        show()
-        scenario.onActivity {
-            assertNull(helper.dialog.window!!.decorView.findViewWithTag<View>("picture-hdr-style"))
-        }
-        click("picture-balanced")
-        scenario.onActivity {
-            assertEquals(original.copy(balanced = true), current)
-            assertEquals(current, store.readCurrent())
-            assertEquals(listOf(saved), store.list())
-            assertTrue(view("picture-balanced").hasFocus())
-        }
-        click("picture-balanced")
-        scenario.onActivity { assertEquals(original, current) }
-    }
-
     @Test fun optimizedDefaultRequiresExplicitActionAndKeepsSavedPresets() {
         current = PictureSettings(20, -3, 10, libraryShaderId = "plezy/nvscaler", redTone = -8, darkNoise = 2)
         val original = current
@@ -119,8 +101,8 @@ class PictureSettingsDialogTest {
         }
     }
 
-    @Test fun applyingSavedBalancedLookRestoresItAfterDialogReopen() {
-        val saved = store.save("균형 설정", PictureSettings(3, 4, -2, balanced = true))
+    @Test fun applyingSavedCustomLookRestoresItAfterDialogReopen() {
+        val saved = store.save("사용자 설정", PictureSettings(3, 4, -2, libraryShaderId = "plezy/nvscaler", darkNoise = 2))
         show()
         click("picture-presets")
         click("picture-custom-${saved.id}")
@@ -134,7 +116,7 @@ class PictureSettingsDialogTest {
         show()
         scenario.onActivity {
             assertEquals(saved.settings, current)
-            assertEquals("균형 보정 · 켬", (view("picture-balanced") as TextView).text.toString())
+            assertEquals("현재 프리셋 · ${saved.name}", (view("picture-selected-preset") as TextView).text.toString())
             assertEquals(saved, PicturePresetStore(preferences).currentPreset())
         }
     }

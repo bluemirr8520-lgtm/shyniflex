@@ -1,6 +1,7 @@
 package io.mirr.shynigsy.player
 
 import android.content.SharedPreferences
+import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -29,8 +30,7 @@ class PicturePresetStoreTest {
     }
 
     @Test fun previousDefaultMigratesOnceAndExplicitChoicesRemain() {
-        val oldDefaults = listOf(PictureSettings(balanced = true),
-            PictureSettings(brightness = 8, redTone = -8, darkNoise = 1))
+        val oldDefaults = listOf(PictureSettings(brightness = 8, redTone = -8, darkNoise = 1))
         for (oldDefault in oldDefaults) {
             val preferences = MemoryPreferences()
             preferences.edit().putString("picture_settings_v1", encodePictureSettings(oldDefault)).apply()
@@ -38,7 +38,7 @@ class PicturePresetStoreTest {
             assertEquals(PictureSettings(), store.readCurrent())
             assertEquals(PictureSettings(), PicturePresetStore(preferences).readCurrent())
             store.writeCurrent(oldDefault)
-            assertEquals(oldDefault, PicturePresetStore(preferences).readCurrent())
+            assertEquals(oldDefault.normalized(), PicturePresetStore(preferences).readCurrent())
         }
 
         val customPrefs = MemoryPreferences()
@@ -47,7 +47,7 @@ class PicturePresetStoreTest {
                 PictureSettings(brightness = 8, redTone = -8, darkNoise = 2),
                 PictureSettings(brightness = 8, redTone = -8, darkNoise = 1, libraryShaderId = "plezy/nvscaler"))) {
             customPrefs.edit().putString("picture_settings_v1", encodePictureSettings(custom)).apply()
-            assertEquals(custom, PicturePresetStore(customPrefs).readCurrent())
+            assertEquals(custom.normalized(), PicturePresetStore(customPrefs).readCurrent())
         }
 
         for (oldDefault in oldDefaults) {
@@ -78,7 +78,7 @@ class PicturePresetStoreTest {
         assertEquals(current.colorsOnly(), current.copy(redTone = 0).colorsOnly())
     }
 
-    @Test fun allPersistedSettingsIncludingPreviousDefaultsRemainExactlyAsSaved() {
+    @Test fun persistedManualSettingsRemainSavedAndRetiredBalancedFlagStaysOff() {
         val preferences = MemoryPreferences()
         val store = PicturePresetStore(preferences)
         for (original in listOf(PictureSettings(), PictureSettings(brightness = 5),
@@ -87,7 +87,7 @@ class PicturePresetStoreTest {
                 PictureSettings(2, 4, 6, balanced = true))) {
             store.writeCurrent(original)
             val before = preferences.all
-            assertEquals(original, PicturePresetStore(preferences).readCurrent())
+            assertEquals(original.normalized(), PicturePresetStore(preferences).readCurrent())
             assertEquals(before, preferences.all)
         }
     }
@@ -122,19 +122,47 @@ class PicturePresetStoreTest {
         }
     }
 
-    @Test fun balancedCustomPresetSurvivesReopenAndDistinguishesAnOtherwiseIdenticalLook() {
-        val preferences = MemoryPreferences()
-        val store = PicturePresetStore(preferences)
-        val active = PictureSettings(4, 2, -3, libraryShaderId = "plezy/nvscaler", darkNoise = 2, balanced = true)
-        val saved = store.save("균형 설정", active)
-        assertEquals(active.colorsOnly(), saved.settings)
-        store.writeCurrent(active)
-        assertTrue(store.selectAppliedPreset(saved.id, active))
-        assertEquals(saved, PicturePresetStore(preferences).currentPreset())
-        assertEquals(listOf(saved), PicturePresetStore(preferences).list())
-        store.writeCurrent(active.copy(balanced = false))
-        assertNull(store.currentPreset())
-        assertEquals(listOf(saved), store.list())
+    @Test fun legacyBalancedSettingsAndPresetsStayDisabledAcrossReopenAndSelection() {
+        for (migrated in listOf(false, true)) {
+            val preferences = MemoryPreferences()
+            val active = PictureSettings(4, 2, -3, libraryShaderId = "plezy/nvscaler", darkNoise = 2,
+                shaderRealtime = false)
+            val saved = PicturePreset("custom_00000000-0000-0000-0000-000000000001", "균형 설정", active.colorsOnly())
+            val legacyCurrent = JSONObject(encodePictureSettings(active)).put("balanced", true).toString()
+            val legacyPresets = JSONObject(encodePicturePresets(listOf(saved))).apply {
+                getJSONArray("presets").getJSONObject(0).getJSONObject("settings").put("balanced", true)
+            }.toString()
+            preferences.edit().putString("picture_settings_v1", legacyCurrent)
+                .putString("picture_presets_v1", legacyPresets).putString("picture_selected_preset_v1", saved.id)
+                .putBoolean("picture_plezy_default_migrated_v1", migrated).apply()
+            val before = preferences.all
+            val store = PicturePresetStore(preferences)
+            assertEquals(active, store.readCurrent())
+            assertEquals(listOf(saved), store.list())
+            assertEquals(saved, store.currentPreset())
+            assertEquals(before, preferences.all)
+            assertTrue(store.selectAppliedPreset(saved.id, active.copy(balanced = true)))
+            store.writeCurrent(active.copy(balanced = true))
+            assertFalse(JSONObject(preferences.getString("picture_settings_v1", null)!!).getBoolean("balanced"))
+            assertEquals(active, PicturePresetStore(preferences).readCurrent())
+            assertEquals(saved, PicturePresetStore(preferences).currentPreset())
+            val rewritten = store.save(saved.name, saved.settings.copy(balanced = true), saved.id)
+            assertEquals(saved, rewritten)
+            assertFalse(JSONObject(preferences.getString("picture_presets_v1", null)!!)
+                .getJSONArray("presets").getJSONObject(0).getJSONObject("settings").getBoolean("balanced"))
+            assertEquals(listOf(saved), PicturePresetStore(preferences).list())
+        }
+    }
+
+    @Test fun previousBalancedOnlyDefaultIsNeutralForEveryMigrationState() {
+        for (migrated in listOf(false, true)) {
+            val preferences = MemoryPreferences()
+            val legacy = JSONObject(encodePictureSettings(PictureSettings())).put("balanced", true).toString()
+            preferences.edit().putString("picture_settings_v1", legacy)
+                .putBoolean("picture_plezy_default_migrated_v1", migrated).apply()
+            assertEquals(PictureSettings(), PicturePresetStore(preferences).readCurrent())
+            assertEquals("builtin_original", PicturePresetStore(preferences).currentPreset()?.id)
+        }
     }
 
     @Test fun explicitOptimizedDefaultAndOriginalResetKeepNamedPresets() {

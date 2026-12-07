@@ -5,7 +5,7 @@ import org.junit.Test
 
 class ExoPictureGraphPlanTest {
     @Test fun neutralAndMpvOnlyShaderPreferencesDoNotInstallAnExoGraph() {
-        for (settings in listOf(PictureSettings(), PictureSettings(redTone = 20),
+        for (settings in listOf(PictureSettings(), PictureSettings(redTone = 20), PictureSettings(balanced = true),
             PictureSettings(libraryShaderId = "plezy/nvscaler"))) {
             val plan = exoPictureGraphPlan(settings)
             val pipeline = ExoPicturePipeline(settings, plan)
@@ -18,7 +18,7 @@ class ExoPictureGraphPlanTest {
 
     @Test fun colorChangesHaveOneMatrixAndNoFullFrameNoisePass() {
         for (settings in listOf(PictureSettings(brightness = 8), PictureSettings(contrast = -10),
-            PictureSettings(saturation = 12), PictureSettings(8, 10, 12))) {
+            PictureSettings(saturation = 12), PictureSettings(8, 10, 12), PictureSettings(brightness = 8, balanced = true))) {
             val pipeline = ExoPicturePipeline(settings, exoPictureGraphPlan(settings))
             assertEquals(ExoPictureGraphPlan.COLOR, pipeline.plan)
             assertEquals(1, pipeline.effects.size)
@@ -30,7 +30,7 @@ class ExoPictureGraphPlanTest {
 
     @Test fun spatialControlsAddOnlyTheirNeededPassBeforeTheColorMatrix() {
         for (settings in listOf(PictureSettings(darkNoise = 1), PictureSettings(darkNoise = 2),
-            PictureSettings(balanced = true), PictureSettings(brightness = 8, darkNoise = 1, balanced = true))) {
+            PictureSettings(brightness = 8, darkNoise = 1, balanced = true))) {
             val pipeline = ExoPicturePipeline(settings, exoPictureGraphPlan(settings))
             assertEquals(ExoPictureGraphPlan.SPATIAL, pipeline.plan)
             assertEquals(2, pipeline.effects.size)
@@ -56,7 +56,7 @@ class ExoPictureGraphPlanTest {
     }
 
     @Test fun spatialGraphKeepsItsMatrixWhenColorSlidersReturnToZero() {
-        val initial = PictureSettings(brightness = 10, balanced = true)
+        val initial = PictureSettings(brightness = 10, darkNoise = 1)
         val pipeline = ExoPicturePipeline(initial, exoPictureGraphPlan(initial))
         val neutralColors = initial.copy(brightness = 0)
         assertEquals(pipeline.plan, exoPictureGraphPlan(neutralColors))

@@ -10,7 +10,7 @@ Shyni 서버용 미디어 플레이어입니다. Android 앱은 MPV를 사용하
 
 ## PLEXMINI (Android)
 
-**PLEXMINI Renewed 1.0.28**은 Android 휴대폰·태블릿·TV 공용 업데이트입니다. Plezy 기본 설정을 참고해 밝기·대비·채도를 0으로, 균형 보정·노이즈 감소·셰이더를 기본 꺼짐으로 설정합니다. 붉은색 조절과 원본 복원 버튼을 제거했습니다. 붉은색 보정을 제외한 기존 사용자 설정과 저장 프리셋은 유지합니다. [PLEXMINI 1.0.28 설치 파일](https://github.com/bluemirr8520-lgtm/shyniflex/releases/download/plexmini-renewed-v1.0.28/PLEXMINI-1.0.28.apk)
+**PLEXMINI Renewed 1.0.35**은 Android 휴대폰·태블릿·TV 공용 업데이트입니다. Plezy 기본 설정을 참고해 밝기·대비·채도를 0으로, 노이즈 감소·셰이더를 기본 꺼짐으로 설정합니다. 영상 보정의 균형 보정 메뉴를 제거했으며, 이전에 저장된 균형 보정은 현재 설정과 프리셋을 불러올 때 해제합니다. 별도 색감 균일화 설정은 유지합니다. 붉은색 조절과 원본 복원 버튼을 제거했습니다. 붉은색 보정을 제외한 기존 사용자 설정과 저장 프리셋은 유지합니다. [PLEXMINI 1.0.35 설치 파일](https://github.com/bluemirr8520-lgtm/shyniflex/releases/download/plexmini-renewed-v1.0.35/PLEXMINI-1.0.35.apk)
 
 기존 PLEXMINI와 함께 설치할 수 있습니다. Renewed를 처음 설치했다면 Plex 계정에 한 번 로그인하세요. Android TV에서는 연결 코드를 사용하고, TV와 태블릿에서는 상세 화면 왼쪽에 포스터와 설명, 오른쪽에 회차 목록을 표시합니다.
 
