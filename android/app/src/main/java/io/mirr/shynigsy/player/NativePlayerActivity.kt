@@ -250,6 +250,7 @@ class NativePlayerActivity : AppCompatActivity() {
     private var exoRestoreSubtitlePending = false
     private data class EngineCandidate(val info: PlaybackCodecInfo, val subtitles: List<SubtitleTrack>)
     private var speed = 1f
+    private var exoAudioPassthroughBypassContent: String? = null
     private val studyRepeat = LanguageStudyRepeat()
     private var studyContentKey: String? = null
     private var studyAutoOpenedContent: String? = null
@@ -1232,6 +1233,8 @@ class NativePlayerActivity : AppCompatActivity() {
         }
         val headers = client.playbackHeaders(spec)
         val exoEffectContentKey = subtitlePlaybackContentKey(spec)
+        val attemptingExoPassthrough = useExo && exoAudioPassthroughEnabled(audioPassthroughEnabled(), speed) &&
+            exoAudioPassthroughBypassContent != exoEffectContentKey
         val picturePlan = exoPictureGraphPlan(renderPictureSettings(),
             exoPictureEffectsBypassed(exoEffectContentKey, exoPictureBypassContent))
         val attemptingExoEffects = useExo && picturePlan != ExoPictureGraphPlan.NONE
@@ -1249,8 +1252,10 @@ class NativePlayerActivity : AppCompatActivity() {
                 val mediaSource = if (subripSeek == null) DefaultMediaSourceFactory(data)
                     else DefaultMediaSourceFactory(data, subripSeek.extractors())
                 ExoPlayer.Builder(this).apply {
-                    if (picturePlan != ExoPictureGraphPlan.NONE)
-                        setRenderersFactory(ExoPictureRenderersFactory(this@NativePlayerActivity))
+                    val passthrough = attemptingExoPassthrough
+                    setRenderersFactory(if (picturePlan != ExoPictureGraphPlan.NONE)
+                        ExoPictureRenderersFactory(this@NativePlayerActivity, passthrough)
+                    else ExoAudioRenderersFactory(this@NativePlayerActivity, passthrough))
                 }.setMediaSourceFactory(mediaSource)
                     .setHandleAudioBecomingNoisy(true).build().apply {
                         initializingExo = this
@@ -1296,7 +1301,8 @@ class NativePlayerActivity : AppCompatActivity() {
                 onPlayerInitializationFailure()
                 return
             } else MpvPlayer(this, headers, preferSoftwareDecode = spec.preferSoftwareDecode,
-                serverConversion = spec.isServerConversion, sourceDurationMs = lastDuration)
+                serverConversion = spec.isServerConversion, sourceDurationMs = lastDuration,
+                passthroughEnabled = audioPassthroughEnabled())
         } catch (_: LinkageError) {
             initializingExo?.release()
             exoPictureEffect = null; exoNoiseEffect = null; exoPictureOwner = null; exoPicturePlan = ExoPictureGraphPlan.NONE
@@ -1481,6 +1487,20 @@ class NativePlayerActivity : AppCompatActivity() {
                     mpvProbeJob?.cancel(); mpvProbeJob = null
                 }
                 settleWatchTime(false)
+                if (created is ExoPlayer && !audioOutputChangeBlocked() &&
+                    retryExoAudioAsPcm(attemptingExoPassthrough,
+                        exoAudioPassthroughBypassContent == exoEffectContentKey, error.errorCode)) {
+                    exoAudioPassthroughBypassContent = exoEffectContentKey
+                    val retryPlayIntent = gestures.playWhenReadyBeforeSeek ?:
+                        if (visible && exoValidated) created.playWhenReady else resumeWhenVisible
+                    handler.post {
+                        if (player === created && !audioOutputChangeBlocked()) {
+                            toast("연결한 장치에서 음성을 처리하지 못해 일반 음성으로 재생합니다.")
+                            restartPlaybackAtCurrentPosition(playIntent = retryPlayIntent)
+                        }
+                    }
+                    return
+                }
                 if (created is ExoPlayer && exoPictureOwner === created &&
                     exoPictureUnsupportedReason(created.currentTracks) == ExoPictureUnsupportedReason.DRM &&
                     handleUnsupportedExoPicture(created)) return
@@ -2059,6 +2079,7 @@ class NativePlayerActivity : AppCompatActivity() {
                     }
                     addRow(conversionMenuTitle, conversionLabel()) { showConversion() }
                     addRow("오디오 트랙", selectedTrackLabel(C.TRACK_TYPE_AUDIO)) { showTracks(C.TRACK_TYPE_AUDIO) }
+                    addRow("오디오 패스스루", audioPassthroughLabel()) { showAudioPassthrough() }
                     addRow("자막 선택", if (!subtitlesEnabled) "끔" else selectedTrackLabel(C.TRACK_TYPE_TEXT)) { showTracks(C.TRACK_TYPE_TEXT) }
                     addRow("자막 글꼴", PlexSubtitleFonts.options(this).firstOrNull { it.key == subtitleFont }?.label.orEmpty()) { showSubtitleFont() }
                     addRow("자막 위치") { showSubtitlePosition() }
@@ -2083,6 +2104,7 @@ class NativePlayerActivity : AppCompatActivity() {
                 }
                 2 -> {
                     addRow("오디오 트랙", selectedTrackLabel(C.TRACK_TYPE_AUDIO)) { showTracks(C.TRACK_TYPE_AUDIO) }
+                    addRow("오디오 패스스루", audioPassthroughLabel()) { showAudioPassthrough() }
                     addRow("싱크 다시 맞추기") { resynchronize() }
                 }
                 3 -> {
@@ -2128,6 +2150,49 @@ class NativePlayerActivity : AppCompatActivity() {
             setLayout(minOf(dp(360), resources.displayMetrics.widthPixels - dp(24)), WindowManager.LayoutParams.WRAP_CONTENT)
             setBackgroundDrawableResource(android.R.color.transparent)
         }
+    }
+
+    private fun audioOutputChangeBlocked(): Boolean =
+        exiting || isFinishing || isDestroyed || refreshing || navigationLoading || conversionLoading ||
+            spoilerPreparing || spoilerRotationJob?.isActive == true
+
+    private fun audioPassthroughEnabled(): Boolean =
+        getSharedPreferences("gsy_settings", MODE_PRIVATE).getBoolean(AUDIO_PASSTHROUGH_SETTING, false)
+
+    private fun audioPassthroughLabel(): String =
+        if (audioPassthroughEnabled()) "켜짐 · 지원 장치만" else "끔"
+
+    private fun showAudioPassthrough() {
+        val dialog = AlertDialog.Builder(this).setTitle("오디오 패스스루")
+            .setSingleChoiceItems(arrayOf("끔 · 기기에서 음성 처리", "켜기 · 지원 장치로 전달"),
+                if (audioPassthroughEnabled()) 1 else 0) { choice, index ->
+                choice.dismiss()
+                applyAudioPassthrough(index == 1)
+            }.setNeutralButton("안내") { _, _ ->
+                AlertDialog.Builder(this).setTitle("오디오 패스스루 안내")
+                    .setMessage("HDMI로 연결한 TV·사운드바·리시버가 지원하는 음성 형식을 그대로 전달합니다. 지원하지 않는 형식이나 휴대폰 스피커는 일반 재생합니다.\n\n배속을 바꾸면 일반 음성 처리로 재생합니다. 패스스루 중 음량은 연결한 장치에서 조절해 주세요.\n\n서버가 이미 AAC 등으로 변환한 음성을 원래 Dolby·DTS 형식으로 되돌리지는 않습니다.")
+                    .setPositiveButton("확인", null).show()
+            }.setNegativeButton("닫기", null).show()
+        dialog.window?.decorView?.tag = "audio-passthrough-choice"
+        dialog.listView.selector = getDrawable(R.drawable.tv_control_background)
+        if (television) dialog.window?.setLayout(dp(400), WindowManager.LayoutParams.WRAP_CONTENT)
+    }
+
+    private fun applyAudioPassthrough(enabled: Boolean) {
+        if (audioPassthroughEnabled() == enabled) return
+        if (exiting || isDestroyed || refreshing || navigationLoading || conversionLoading ||
+            spoilerPreparing || spoilerRotationJob?.isActive == true) {
+            toast("재생 준비가 끝난 뒤 다시 선택해 주세요.")
+            return
+        }
+        getSharedPreferences("gsy_settings", MODE_PRIVATE).edit()
+            .putBoolean(AUDIO_PASSTHROUGH_SETTING, enabled).apply()
+        exoAudioPassthroughBypassContent = null
+        when (val active = player) {
+            is MpvPlayer -> active.setAudioPassthroughEnabled(enabled)
+            is ExoPlayer -> restartPlaybackAtCurrentPosition()
+        }
+        toast(if (enabled) "지원되는 출력 장치에서 패스스루를 사용합니다." else "기기에서 음성을 처리합니다.")
     }
 
     private fun playbackEnginePreference(): PlaybackEnginePreference {
@@ -2717,9 +2782,18 @@ class NativePlayerActivity : AppCompatActivity() {
     private fun showSpeed() {
         val speeds = listOf(.25f, .5f, .75f, 1f, 1.25f, 1.5f, 1.75f, 2f, 2.5f, 3f, 4f)
         AlertDialog.Builder(this).setTitle("배속").setSingleChoiceItems(speeds.map(::speedLabel).toTypedArray(), speeds.indexOf(speed)) { dialog, index ->
-            speed = speeds[index]; player?.setPlaybackSpeed(speed)
+            val rebuildAudio = player is ExoPlayer &&
+                recreateExoAudioForSpeed(audioPassthroughEnabled(), speed, speeds[index])
+            if (rebuildAudio && (exiting || isDestroyed || refreshing || navigationLoading || conversionLoading ||
+                    spoilerPreparing || spoilerRotationJob?.isActive == true)) {
+                dialog.dismiss()
+                toast("재생 준비가 끝난 뒤 다시 선택해 주세요.")
+                return@setSingleChoiceItems
+            }
+            speed = speeds[index]
             getSharedPreferences("gsy_settings", MODE_PRIVATE).edit().putFloat("playback_speed", speed).apply()
             updatePlaybackButtons(); dialog.dismiss()
+            if (rebuildAudio) restartPlaybackAtCurrentPosition() else player?.setPlaybackSpeed(speed)
         }.setNegativeButton("취소", null).show().apply { listView.selector = getDrawable(R.drawable.tv_control_background) }
     }
 
@@ -3796,10 +3870,10 @@ class NativePlayerActivity : AppCompatActivity() {
             selectedTrackPreference(C.TRACK_TYPE_TEXT) ?: pendingTextPreference else null
     }
 
-    private fun restartPlaybackAtCurrentPosition(liveSubrip: LiveSubripHandoff? = null) {
+    private fun restartPlaybackAtCurrentPosition(liveSubrip: LiveSubripHandoff? = null, playIntent: Boolean? = null) {
         val active = player
         val settled = playbackEngineSettled(mpvProbePending, active is ExoPlayer && !exoValidated)
-        val wasPlaying = gestures.playWhenReadyBeforeSeek ?: if (active != null && settled) active.playWhenReady else resumeWhenVisible
+        val wasPlaying = playIntent ?: gestures.playWhenReadyBeforeSeek ?: if (active != null && settled) active.playWhenReady else resumeWhenVisible
         val seekTarget = gestures.cancelSeekGesture() ?: pendingSeek
         finishRemoteSeeking()
         if (seekTarget != null) lastPosition = seekTarget.coerceAtLeast(0) else capturePosition()
@@ -3808,6 +3882,11 @@ class NativePlayerActivity : AppCompatActivity() {
         if (exoRestoreSubtitlePending && spec.subtitles.isEmpty()) spec = spec.copy(subtitlesPending = true)
         exoRestoreSubtitlePending = false
         settleWatchTime(false)
+        // Server conversion streams have an origin; reopen them at this exact source position.
+        if (spec.isServerConversion) {
+            refreshTicketAndRestart(wasPlaying, lastPosition)
+            return
+        }
         preparePlayback(wasPlaying, liveSubrip.takeIf { seekTarget == null })
     }
 

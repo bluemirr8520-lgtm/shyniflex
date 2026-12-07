@@ -3,7 +3,6 @@ package io.mirr.shynigsy.player
 import android.content.Context
 import android.os.Handler
 import androidx.media3.common.util.UnstableApi
-import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.Renderer
 import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import androidx.media3.exoplayer.video.MediaCodecVideoRenderer
@@ -12,9 +11,12 @@ import androidx.media3.exoplayer.video.VideoFrameReleaseControl
 import androidx.media3.exoplayer.video.VideoRendererEventListener
 import java.util.ArrayList
 
-/** Used only for corrected Exo playback; neutral playback keeps the standard factory. */
+/** Used for corrected Exo playback, sharing the neutral player's audio output policy. */
 @UnstableApi
-internal class ExoPictureRenderersFactory(context: Context) : DefaultRenderersFactory(context) {
+internal class ExoPictureRenderersFactory(
+    context: Context,
+    audioPassthroughEnabled: Boolean = false,
+) : ExoAudioRenderersFactory(context, audioPassthroughEnabled) {
     override fun buildVideoRenderers(
         context: Context,
         extensionRendererMode: Int,
