@@ -192,6 +192,15 @@ class NativePlayerActivity : AppCompatActivity() {
     private var resizeNotice: Toast? = null
     private val pictureStore by lazy { PicturePresetStore(getSharedPreferences("gsy_settings", MODE_PRIVATE)) }
     private var pictureSettings = PictureSettings()
+    private val colorStore by lazy { ColorConsistencyStore(getSharedPreferences("gsy_settings", MODE_PRIVATE)) }
+    private var colorSettings = ColorConsistencySettings()
+    private var colorDialog: ColorConsistencyDialog? = null
+    private var colorSampler: VideoColorSampler? = null
+    private var colorSamplerOwner: Player? = null
+    private var colorContentKey: String? = null
+    private var colorDeviceBypassedKey: String? = null
+    private var colorProgress: VideoColorMatchProgress? = null
+    private var videoColorAdjustment = VideoColorAdjustment()
     private var pictureDialog: PictureSettingsDialog? = null
     private var exoPictureEffect: ExoPictureEffect? = null
     private var exoNoiseEffect: ExoDarkNoiseEffect? = null
@@ -422,6 +431,7 @@ class NativePlayerActivity : AppCompatActivity() {
             ensureSpoilerPlaybackReauthentication()
             val active = player
             if (active != null) samplePlaybackDiagnostics(active)
+            syncColorMatching()
             exoNetworkRecoveryPolicy.observePlayback(SystemClock.elapsedRealtime(), active?.currentPosition ?: 0,
                 active is ExoPlayer && playbackFirstFrameReported && active.isPlaying &&
                     !refreshing && !navigationLoading && !conversionLoading && !gestures.isSeekGestureActive)
@@ -492,6 +502,7 @@ class NativePlayerActivity : AppCompatActivity() {
         val settings = getSharedPreferences("gsy_settings", MODE_PRIVATE)
         pictureStore.applyPlezyDefaultsOnce()
         pictureSettings = pictureStore.readCurrent()
+        colorSettings = colorStore.read()
         if (pictureSettings.libraryShaderId?.let { BundledShaderCatalog.from(this).find(it) == null } == true) {
             pictureSettings = pictureSettings.copy(libraryShaderId = null)
             pictureStore.writeCurrent(pictureSettings)
@@ -1699,7 +1710,7 @@ class NativePlayerActivity : AppCompatActivity() {
             return
         }
         val exoEffectContentKey = subtitlePlaybackContentKey(spec)
-        val picturePlan = exoPictureGraphPlan(pictureSettings,
+        val picturePlan = exoPictureGraphPlan(renderPictureSettings(),
             exoPictureEffectsBypassed(exoEffectContentKey, exoPictureBypassContent))
         val attemptingExoEffects = useExo && picturePlan != ExoPictureGraphPlan.NONE
         var initializingExo: ExoPlayer? = null
@@ -1724,7 +1735,7 @@ class NativePlayerActivity : AppCompatActivity() {
                         // A neutral first playback keeps Exo's direct surface. Install a real effect
                         // before prepare only when needed; never activate an empty effects pipeline.
                         if (picturePlan != ExoPictureGraphPlan.NONE) {
-                            val pipeline = ExoPicturePipeline(pictureSettings, picturePlan)
+                            val pipeline = ExoPicturePipeline(renderPictureSettings(), picturePlan)
                             setVideoEffects(pipeline.effects)
                             exoPictureEffect = pipeline.color; exoPictureOwner = this
                             exoNoiseEffect = pipeline.noise; exoPicturePlan = pipeline.plan
@@ -1831,9 +1842,18 @@ class NativePlayerActivity : AppCompatActivity() {
                 if (player === created && pictureSettings.libraryShaderId == id) {
                     pictureSettings = pictureSettings.copy(libraryShaderId = null)
                     pictureStore.writeCurrent(pictureSettings)
-                    created.setPictureSettings(pictureSettings)
+                    created.setPictureSettings(renderPictureSettings())
                     pictureDialog?.refreshShaderSelection()
                     toast("이 기기에서 셰이더를 적용할 수 없어 셰이더 모음을 껐습니다.")
+                }
+            }
+            created.onDeviceColorUnavailable = {
+                if (player === created && ::spec.isInitialized) {
+                    colorDeviceBypassedKey = subtitlePlaybackContentKey(spec)
+                    stopColorSampler()
+                    created.setPictureSettings(renderPictureSettings())
+                    colorDialog?.refreshStatus()
+                    toast("이 영상에서는 기기 색감 맞춤을 적용할 수 없어 원래 색상으로 재생합니다.")
                 }
             }
             created.onDarkNoiseUnavailable = {
@@ -1869,7 +1889,11 @@ class NativePlayerActivity : AppCompatActivity() {
                 if (player !== created) return
                 if (created is ExoPlayer) matroskaSubripSeek?.select(tracks)
                 if (created is ExoPlayer) applyExoPictureAspectRatio(created)
-                if (created is ExoPlayer && shouldCheckExoPictureRoute(pictureSettings, exoPictureUnsupportedReason(tracks),
+                if (created is ExoPlayer && exoPictureOwner === created) {
+                    // Decoded colour metadata may arrive after the initial graph was installed.
+                    exoPictureEffect?.update(renderPictureSettings())
+                }
+                if (created is ExoPlayer && shouldCheckExoPictureRoute(renderPictureSettings(), exoPictureUnsupportedReason(tracks),
                         subtitlePlaybackContentKey(spec), exoPictureBypassContent) &&
                     handleUnsupportedExoPicture(created)) return
                 if (created is ExoPlayer && liveSubripIdentity != null && !tracks.isEmpty &&
@@ -2006,6 +2030,10 @@ class NativePlayerActivity : AppCompatActivity() {
             override fun onRenderedFirstFrame() {
                 if (player !== created) return
                 if (created is ExoPlayer) applyExoPictureAspectRatio(created)
+                if (created is ExoPlayer && exoPictureOwner === created) {
+                    // Decoded colour metadata may arrive after the initial graph was installed.
+                    exoPictureEffect?.update(renderPictureSettings())
+                }
                 exoPictureFrameTimeout?.let(handler::removeCallbacks); exoPictureFrameTimeout = null
                 if (!playbackFirstFrameReported && spec.sourceItem?.isSpoiler == false) {
                     Log.i("ShyniflexPlayback", "stage=first_frame engine=${if (created is ExoPlayer) "exo" else "mpv"}" +
@@ -2018,6 +2046,7 @@ class NativePlayerActivity : AppCompatActivity() {
                 if (!subtitleListFailed) loadDeferredSubtitles(created)
             }
             override fun onPositionDiscontinuity(oldPosition: Player.PositionInfo, newPosition: Player.PositionInfo, reason: Int) {
+                if (player === created && reason == Player.DISCONTINUITY_REASON_SEEK) stopColorSampler()
                 if (player !== created) return
                 if (reason == Player.DISCONTINUITY_REASON_SEEK) {
                     exoNetworkRecoveryPolicy.interrupted()
@@ -2569,6 +2598,7 @@ class NativePlayerActivity : AppCompatActivity() {
             when (index) {
                 -1 -> {
                     addRow("영상 보정", pictureSettingsLabel()) { showPictureSettings() }
+                    addRow("색감 균일화", colorSettingsLabel()) { showColorConsistency() }
                     addRow("어학 학습", if (studyRepeat.range != null) "반복 중" else "문장 · 구간 반복 · 동시 자막") { showLanguageStudy() }
                     addRow("배속", speedLabel()) { showSpeed() }
                     addRow("재생 엔진", playbackEngineSettingLabel()) { showPlaybackEnginePreference() }
@@ -2603,6 +2633,7 @@ class NativePlayerActivity : AppCompatActivity() {
                 }
                 1 -> {
                     addRow("영상 보정", pictureSettingsLabel()) { showPictureSettings() }
+                    addRow("색감 균일화", colorSettingsLabel()) { showColorConsistency() }
                     addRow("변환 (데이터 절약)", conversionLabel()) { showConversion() }
                     addRow("화면 크기", resizeLabel()) {
                         cycleResizeMode(); selectTab(1)
@@ -3976,6 +4007,161 @@ class NativePlayerActivity : AppCompatActivity() {
         else -> "변환을 시작하지 못했습니다. 기존 재생을 유지합니다."
     }
 
+    private fun ensureColorContent() {
+        if (!::spec.isInitialized) return
+        val key = subtitlePlaybackContentKey(spec)
+        if (colorContentKey == key) return
+        stopColorSampler()
+        colorContentKey = key
+        colorDeviceBypassedKey = null
+        colorProgress = null
+        videoColorAdjustment = VideoColorAdjustment()
+    }
+
+    /** Per-video analysis changes the existing native/matrix EQ only once, after all samples. */
+    private fun renderPictureSettings(): PictureSettings {
+        ensureColorContent()
+        val exo = player as? ExoPlayer
+        val unsupportedExo = enginePreferenceForContent == PlaybackEnginePreference.EXO &&
+            (exo == null || !exoColorMatchingSdr(exo))
+        val adjustment = if (colorSettings.autoLevel > 0 && !unsupportedExo) videoColorAdjustment else VideoColorAdjustment()
+        return pictureSettings.copy(
+            brightness = pictureSettings.brightness + adjustment.brightness,
+            contrast = pictureSettings.contrast + adjustment.contrast,
+            saturation = pictureSettings.saturation + adjustment.saturation,
+            deviceColor = if (unsupportedExo || colorDeviceBypassedKey == colorContentKey) DeviceColorCalibration()
+                else colorSettings.effectiveDevice(),
+            // Keep the request visible to the existing HDR bypass even after masking its values.
+            colorMatching = colorSettings.autoLevel > 0 || (unsupportedExo && !colorSettings.effectiveDevice().isNeutral),
+        ).normalized()
+    }
+
+    private fun colorSettingsLabel(): String = listOfNotNull(
+        when (colorSettings.autoLevel) { 1 -> "영상별 약하게"; 2 -> "영상별 표준"; else -> null },
+        "기기 맞춤".takeIf { colorSettings.deviceEnabled },
+    ).joinToString(" · ").ifEmpty { "끔" }
+
+    private fun exoColorMatchingSdr(active: ExoPlayer): Boolean {
+        if (exoPictureUnsupportedReason(active.currentTracks) != null) return false
+        val format = active.videoFormat ?: active.currentTracks.groups.firstNotNullOfOrNull { group ->
+            if (group.type != C.TRACK_TYPE_VIDEO) null else (0 until group.length).firstNotNullOfOrNull { index ->
+                if (group.isTrackSelected(index)) group.getTrackFormat(index) else null
+            }
+        } ?: return false
+        val color = format.colorInfo ?: return false
+        return color.colorTransfer == C.COLOR_TRANSFER_SDR && color.colorSpace in setOf(C.COLOR_SPACE_BT709, C.COLOR_SPACE_BT601)
+    }
+
+    private fun colorSupportNote(): String? = when (val active = player) {
+        is MpvPlayer -> active.colorMatchingSupportNote()
+        is ExoPlayer -> when {
+            exoPictureEffectsBypassed(subtitlePlaybackContentKey(spec), exoPictureBypassContent) ->
+                "이 영상은 보정 없이 원래 색상으로 재생 중입니다."
+            exoPictureUnsupportedReason(active.currentTracks) != null -> "HDR·Dolby Vision·보호된 영상은 원래 색상으로 재생합니다."
+            active.videoFormat?.colorInfo?.colorSpace == C.COLOR_SPACE_BT2020 -> "광색역 영상은 원래 색상으로 재생합니다."
+            active.videoFormat == null || !playbackFirstFrameReported -> "영상 출력 후 색감 정보를 확인합니다."
+            !exoColorMatchingSdr(active) -> "SDR 색상 정보가 확인된 영상에서 색감 맞춤을 적용합니다."
+            else -> null
+        }
+        else -> "영상이 재생되면 색감을 확인합니다."
+    }
+
+    private fun colorStatusNote(): String {
+        colorSupportNote()?.let { return it }
+        if (colorSettings.autoLevel == 0) return "영상별 자동 맞춤은 꺼져 있습니다. 기기 맞춤은 별도로 저장됩니다."
+        val progress = colorProgress
+        return when {
+            progress?.insufficient == true -> "장면 정보가 부족해 자동 보정을 적용하지 않았습니다. 다른 장면에서 다시 맞춤을 누르세요."
+            progress?.complete == true -> "영상별 맞춤 완료 · 이 영상에서는 같은 보정값을 유지합니다."
+            progress != null -> "영상 색감 확인 중 · ${progress.acceptedSamples}/3"
+            else -> "설정창을 닫고 재생하면 잠시 후 영상별 밝기·채도를 확인합니다."
+        }
+    }
+
+    private fun showColorConsistency() {
+        if (exiting || isFinishing || isDestroyed) return
+        dismissPictureSettings()
+        dismissColorConsistency()
+        stopColorSampler()
+        colorDialog = ColorConsistencyDialog(this, television, current = { colorSettings }, onApply = { next ->
+            val normalized = next.normalized()
+            if (normalized != colorSettings) {
+                val levelChanged = normalized.autoLevel != colorSettings.autoLevel
+                stopColorSampler()
+                colorSettings = normalized
+                colorStore.write(normalized)
+                if (levelChanged) {
+                    colorProgress = null
+                    videoColorAdjustment = VideoColorAdjustment()
+                }
+                applyPictureToPlayer()
+            }
+        }, onReanalyze = {
+            stopColorSampler()
+            colorProgress = null
+            videoColorAdjustment = VideoColorAdjustment()
+            applyPictureToPlayer()
+        }, statusNote = ::colorStatusNote).also { it.show() }
+    }
+
+    private fun dismissColorConsistency() {
+        val dialog = colorDialog
+        colorDialog = null
+        dialog?.dismiss()
+    }
+
+    private fun stopColorSampler() {
+        colorSampler?.stop()
+        colorSampler = null
+        colorSamplerOwner = null
+        if (colorProgress?.complete != true) colorProgress = null
+    }
+
+    private fun syncColorMatching() {
+        if (!::spec.isInitialized || !::playerView.isInitialized) return
+        ensureColorContent()
+        val active = player
+        if (colorSettings.autoLevel == 0 || colorProgress?.complete == true) {
+            if (colorSampler != null) stopColorSampler()
+            return
+        }
+        val eligible = active != null && visible && !exiting && !isDestroyed && prepared &&
+            playbackFirstFrameReported && active.isPlaying && (active !is MpvPlayer || active.colorMatchingReady()) &&
+            !refreshing && !conversionLoading && !navigationLoading &&
+            !gestures.isSeekGestureActive && remoteSeek == null && pictureDialog?.dialog?.isShowing != true &&
+            colorDialog?.dialog?.isShowing != true && colorSupportNote() == null
+        if (!eligible) { if (colorSampler != null) stopColorSampler(); return }
+        if (colorSampler != null && colorSamplerOwner === active) return
+        stopColorSampler()
+        val key = colorContentKey
+        val settings = colorSettings
+        val device = if (colorDeviceBypassedKey == key) DeviceColorCalibration() else settings.effectiveDevice()
+        lateinit var sampler: VideoColorSampler
+        sampler = VideoColorSampler(handler, settings.autoLevel, device,
+            surface = { playerView.videoSurfaceView as? android.view.SurfaceView },
+            canSample = { player === active && colorContentKey == key && visible && !exiting &&
+                active?.isPlaying == true && (active !is MpvPlayer || active.colorMatchingReady()) &&
+                colorSettings == settings && colorSupportNote() == null &&
+                !gestures.isSeekGestureActive && remoteSeek == null &&
+                pictureDialog?.dialog?.isShowing != true && colorDialog?.dialog?.isShowing != true },
+            onProgress = { progress ->
+                if (colorSampler === sampler && player === active && colorContentKey == key && colorSettings == settings &&
+                    visible && !exiting && !isDestroyed) {
+                    colorProgress = progress
+                    if (progress.complete) {
+                        videoColorAdjustment = progress.adjustment
+                        stopColorSampler()
+                        // The already installed graph remains intact; no seek/prepare/engine change.
+                        applyPictureToPlayer()
+                    }
+                    colorDialog?.refreshStatus()
+                }
+            })
+        colorSampler = sampler
+        colorSamplerOwner = active
+        sampler.start()
+    }
+
     private fun pictureSettingsLabel(): String {
         val color = pictureStore.currentPreset(pictureSettings)?.name ?: "사용자 조절"
         return listOfNotNull(color,
@@ -3991,6 +4177,8 @@ class NativePlayerActivity : AppCompatActivity() {
 
     private fun showPictureSettings() {
         if (exiting || isFinishing || isDestroyed) return
+        dismissColorConsistency()
+        stopColorSampler()
         dismissPictureSettings()
         pictureDialog = PictureSettingsDialog(this, television, pictureStore, current = { pictureSettings },
             onApply = { value ->
@@ -4013,23 +4201,23 @@ class NativePlayerActivity : AppCompatActivity() {
 
     private fun applyPictureToPlayer() {
         when (val active = player) {
-            is MpvPlayer -> active.setPictureSettings(pictureSettings)
+            is MpvPlayer -> active.setPictureSettings(renderPictureSettings())
             is ExoPlayer -> {
                 if (pictureSettings.libraryShaderId == null) exoLibraryShaderNotice = null
                 val contentKey = subtitlePlaybackContentKey(spec)
                 if (exoPictureEffectsBypassed(contentKey, exoPictureBypassContent)) return
-                if (shouldCheckExoPictureRoute(pictureSettings, exoPictureUnsupportedReason(active.currentTracks),
+                if (shouldCheckExoPictureRoute(renderPictureSettings(), exoPictureUnsupportedReason(active.currentTracks),
                         contentKey, exoPictureBypassContent) &&
                     handleUnsupportedExoPicture(active)) return
                 // The route check may have bypassed HDR without an installed effect to restart.
                 if (exoPictureEffectsBypassed(contentKey, exoPictureBypassContent)) return
-                val desiredPlan = exoPictureGraphPlan(pictureSettings)
+                val desiredPlan = exoPictureGraphPlan(renderPictureSettings())
                 val installedPlan = if (exoPictureOwner === active) exoPicturePlan else ExoPictureGraphPlan.NONE
                 if (desiredPlan != installedPlan) {
                     if (installedPlan != ExoPictureGraphPlan.NONE && desiredPlan != ExoPictureGraphPlan.NONE) {
                         // The existing graph supports live effect-list changes. Keep the decoder,
                         // buffered stream, current frame and selected tracks for spatial toggles.
-                        val pipeline = ExoPicturePipeline(pictureSettings, desiredPlan)
+                        val pipeline = ExoPicturePipeline(renderPictureSettings(), desiredPlan)
                         try { active.setVideoEffects(pipeline.effects) }
                         catch (_: Exception) { handleExoPictureFailure(active); return }
                         exoPictureEffect = pipeline.color; exoNoiseEffect = pipeline.noise
@@ -4041,7 +4229,7 @@ class NativePlayerActivity : AppCompatActivity() {
                     }
                 }
                 val effect = exoPictureEffect.takeIf { exoPictureOwner === active } ?: return
-                effect.update(pictureSettings)
+                effect.update(renderPictureSettings())
                 exoNoiseEffect?.update(pictureSettings.darkNoise, pictureSettings.balanced)
                 exoPictureRedraw?.let(handler::removeCallbacks)
                 exoPictureRedraw = null
@@ -4109,7 +4297,7 @@ class NativePlayerActivity : AppCompatActivity() {
             exoPictureRestartPending = null; exoPictureRestart = null
             if (exiting || isDestroyed || refreshing || navigationLoading || conversionLoading ||
                 closeLockedSpoilerPlayback()) return@Runnable
-            val desiredPlan = exoPictureGraphPlan(pictureSettings,
+            val desiredPlan = exoPictureGraphPlan(renderPictureSettings(),
                 exoPictureEffectsBypassed(subtitlePlaybackContentKey(spec), exoPictureBypassContent))
             val installedPlan = if (exoPictureOwner === active) exoPicturePlan else ExoPictureGraphPlan.NONE
             // A quick toggle back to the installed mode needs no stream/decoder replacement.
@@ -5134,6 +5322,7 @@ class NativePlayerActivity : AppCompatActivity() {
     }
 
     private fun releasePlayer() {
+        stopColorSampler()
         cancelCloudSourceLifecycle()
         cancelPendingExoNetworkRecovery()
         exoNetworkRecoveryPolicy.interrupted()
@@ -5141,7 +5330,7 @@ class NativePlayerActivity : AppCompatActivity() {
         // BufferQueue when leaving correction. Record this before clearing its owner.
         val recreateDirectExoOutput = player is ExoPlayer && exoPictureOwner === player &&
             enginePreferenceForContent == PlaybackEnginePreference.EXO && !exiting && !isFinishing && !isDestroyed &&
-            ::spec.isInitialized && exoPictureGraphPlan(pictureSettings,
+            ::spec.isInitialized && exoPictureGraphPlan(renderPictureSettings(),
                 exoPictureEffectsBypassed(subtitlePlaybackContentKey(spec), exoPictureBypassContent)) == ExoPictureGraphPlan.NONE
         hlsKeepaliveJob?.cancel(); hlsKeepaliveJob = null
         studyDialog?.dismiss(); studyDialog = null
@@ -5303,6 +5492,8 @@ class NativePlayerActivity : AppCompatActivity() {
     }
 
     override fun onPause() {
+        stopColorSampler()
+        dismissColorConsistency()
         cancelCloudSourceLifecycle(showFailure = true)
         cancelPendingExoNetworkRecovery(showFailure = true)
         exoNetworkRecoveryPolicy.interrupted()
@@ -5359,6 +5550,8 @@ class NativePlayerActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        stopColorSampler()
+        dismissColorConsistency()
         studyDialog?.dismiss(); studyDialog = null
         studySecondary.release()
         dismissPictureSettings()

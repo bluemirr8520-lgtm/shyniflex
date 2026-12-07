@@ -119,6 +119,7 @@ class MpvPlayer(
         setPaths = ::setShaderPaths,
         unavailable = ::handleUnavailableShader,
         noiseUnavailable = { onDarkNoiseUnavailable?.invoke() },
+        deviceColorUnavailable = { onDeviceColorUnavailable?.invoke() },
     )
     private val shaderLogObserver = object : MPVLib.LogObserver {
         override fun logMessage(prefix: String, level: Int, text: String) {
@@ -192,6 +193,7 @@ class MpvPlayer(
         private set
     var onLibraryShaderUnavailable: ((String) -> Unit)? = null
     var onDarkNoiseUnavailable: (() -> Unit)? = null
+    var onDeviceColorUnavailable: (() -> Unit)? = null
     var onNativePosition: ((Long) -> Unit)? = null
     /** Called after the current file's headers/tracks are loaded, before a frame
      * is required. Hosts must post a handoff instead of releasing in this callback. */
@@ -520,6 +522,7 @@ class MpvPlayer(
         onShaderPerformanceModeChanged = null
         onLibraryShaderUnavailable = null
         onDarkNoiseUnavailable = null
+        onDeviceColorUnavailable = null
         onNativeHeadersReady = null
         loadGeneration++
         main.removeCallbacksAndMessages(null)
@@ -908,6 +911,15 @@ class MpvPlayer(
         applyPictureSettings()
     }
 
+    internal fun colorMatchingSupportNote(): String? = mpvColorMatchingSupportNote(
+        alive && !released && loaded && surfaceAttached,
+        item?.localConfiguration?.drmConfiguration != null, MPVLib::getPropertyString)
+
+    internal fun colorMatchingReady(): Boolean = colorMatchingSupportNote() == null &&
+        nativeFirstFrameSeen && status == Player.STATE_READY && !nativePaused &&
+        shaderChain.deviceColorReady(configuredPictureSettings.deviceColor) &&
+        MPVLib.getPropertyBoolean("seeking") != true
+
     private fun applyPictureSettings() {
         if (!alive || released) return
         val eligible = loaded && surfaceAttached && item?.localConfiguration?.drmConfiguration == null
@@ -941,6 +953,8 @@ class MpvPlayer(
         val noise = if (eligible) sdrDarkNoise(configuredPictureSettings.darkNoise, MPVLib::getPropertyString) else 0
         val balanced = mpvBalancedSdrApplies(configuredPictureSettings.balanced, eligible, MPVLib::getPropertyString)
         shaderChain.setDarkNoise(noise, balanced)
+        shaderChain.setDeviceColor(effectiveMpvDeviceColor(configuredPictureSettings.deviceColor,
+            eligible, item?.localConfiguration?.drmConfiguration != null, MPVLib::getPropertyString))
     }
 
     private fun handleUnavailableShader(id: String) {
@@ -986,7 +1000,7 @@ class MpvPlayer(
     }
 
     private fun directHdrEligible(view: SurfaceView): Boolean {
-        if (!view.holder.surface.isValid || !configuredPictureSettings.isNeutral ||
+        if (!view.holder.surface.isValid || !mpvDirectHdrPictureNeutral(configuredPictureSettings) ||
             configuredVideoLayout != Triple(true, false, 1f) || playbackProfile.hardwareDecoder != "mediacodec-copy") return false
         val videoTrack = nativeTracks.singleOrNull { it.type == "video" && it.selected } ?: return false
         if (videoTrack.codec !in playbackProfile.hardwareCodecs ||
@@ -1009,7 +1023,7 @@ class MpvPlayer(
         val primaries = MPVLib.getPropertyString("video-params/primaries")
         // A decoder change can briefly hide its parameters. Layout, picture,
         // and subtitle requests must still be respected during that interval.
-        val layoutAllowed = configuredVideoLayout == Triple(true, false, 1f) && configuredPictureSettings.isNeutral
+        val layoutAllowed = configuredVideoLayout == Triple(true, false, 1f) && mpvDirectHdrPictureNeutral(configuredPictureSettings)
         if (!layoutAllowed) leaveDirectHdr(true)
         if (gamma.isNullOrBlank() || (gamma == "pq" && primaries.isNullOrBlank())) return
         val eligible = gamma == "pq" && primaries == "bt.2020" && !directHdr.rejected && directHdrEligible(view)
