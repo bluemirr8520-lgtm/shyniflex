@@ -57,6 +57,7 @@ class MpvPlayer(
     sourceDurationMs: Long = 0,
     hlsStreamStartPositionMs: Long? = null,
     cloudDirect: Boolean = false,
+    passthroughEnabled: Boolean = false,
 ) :
     SimpleBasePlayer(Looper.getMainLooper()), MPVLib.EventObserver,
     SurfaceHolder.Callback, TextureView.SurfaceTextureListener {
@@ -71,6 +72,12 @@ class MpvPlayer(
     private val originalDuration = MpvSourceDuration(sourceDurationMs)
     private val main = Handler(Looper.getMainLooper())
     private val audio = app.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+    private var audioPassthroughRequested = passthroughEnabled
+    private val audioPassthroughOutput = MpvAudioPassthroughOutput(
+        setAudioSpdif = { MPVLib.setPropertyString("audio-spdif", it) },
+        reloadAudioOutput = { MPVLib.command(arrayOf("ao-reload")) },
+    )
+    private val audioOutputMonitor = MpvAudioOutputMonitor(app, audio, main) { refreshAudioPassthrough() }
     private val requestHeaders = headers.toMap().also { values ->
         values.forEach { (name, value) ->
             require(name.matches(Regex("[!#$%&'*+.^_`|~0-9A-Za-z-]+")) && value.none { it == '\r' || it == '\n' || it == '\u0000' }) { "Invalid playback HTTP header" }
@@ -183,6 +190,8 @@ class MpvPlayer(
             // MPV's keep-open EOF flag is authoritative; position alone is not.
             if (reconcileNativeEof()) invalidateState()
             updateRebufferWait()
+            // Covers routing-policy changes that do not add/remove a device.
+            if (audioPassthroughRequested) refreshAudioPassthrough()
             if (loaded && status != Player.STATE_ENDED) main.postDelayed(this, 1_000)
         }
     }
@@ -274,6 +283,7 @@ class MpvPlayer(
                 "keep-open" to "always", "keep-open-pause" to "yes", "force-window" to "no", "vo" to "null",
                 "gpu-context" to "android", "opengl-es" to "yes",
                 "ao" to "audiotrack,opensles", "audio-client-name" to "Shyni MPV",
+                "audio-spdif" to "",
                 "audio-pitch-correction" to "yes", "tls-verify" to "yes", "tls-ca-file" to ca.path,
                 "rebase-start-time" to "yes",
                 "network-timeout" to "20", "sub-ass-override" to "no", "embeddedfonts" to "yes",
@@ -305,12 +315,16 @@ class MpvPlayer(
             if (Build.VERSION.SDK_INT >= 33) app.registerReceiver(noisy, IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY), Context.RECEIVER_NOT_EXPORTED)
             else @Suppress("DEPRECATION") app.registerReceiver(noisy, IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY))
             receiverRegistered = true
+            audioOutputMonitor.start()
+            refreshAudioPassthrough()
         } catch (error: Throwable) {
             var safeToReleaseOwner = !nativeCreateAttempted
             try {
                 fun cleanup(block: () -> Unit): Boolean {
                     return try { block(); true } catch (_: LinkageError) { false } catch (_: Exception) { false }
                 }
+                cleanup { audioOutputMonitor.close() }
+                if (receiverRegistered) cleanup { app.unregisterReceiver(noisy); receiverRegistered = false }
                 if (nativeCreateAttempted) {
                     cleanup { MPVLib.removeLogObserver(shaderLogObserver) }
                     val observerRemoved = cleanup { MPVLib.removeObserver(this) }
@@ -483,8 +497,25 @@ class MpvPlayer(
     override fun handleSetPlaybackParameters(playbackParameters: PlaybackParameters): ListenableFuture<*> {
         positionMs = currentPositionValue(); positionUpdatedAt = SystemClock.elapsedRealtime()
         playback = PlaybackParameters(playbackParameters.speed.coerceIn(0.25f, 4f), 1f)
+        // Decode to PCM before enabling a speed filter; restore 1x before trying SPDIF.
+        if (playback.speed != 1f) refreshAudioPassthrough()
         MPVLib.setPropertyDouble("speed", playback.speed.toDouble())
+        if (playback.speed == 1f) refreshAudioPassthrough()
         return done()
+    }
+
+    /** The preference requests passthrough; the output route and decoder decide whether it is active. */
+    fun setAudioPassthroughEnabled(enabled: Boolean) {
+        check(Looper.myLooper() == Looper.getMainLooper()) { "Change MPV audio output on the main thread" }
+        if (released) return
+        audioPassthroughRequested = enabled
+        refreshAudioPassthrough()
+    }
+
+    private fun refreshAudioPassthrough() {
+        if (!alive || released) return
+        val outputs = if (audioPassthroughRequested) audioOutputMonitor.snapshot() else MpvAudioOutputDevices()
+        audioPassthroughOutput.apply(MpvAudioPassthroughPolicy.plan(audioPassthroughRequested, playback.speed, outputs), loaded)
     }
 
     override fun handleSetVolume(volume: Float, volumeOperationType: Int): ListenableFuture<*> {
@@ -518,6 +549,7 @@ class MpvPlayer(
     override fun handleRelease(): ListenableFuture<*> {
         if (released) return done()
         released = true
+        audioOutputMonitor.close()
         shaderChain.close()
         onShaderPerformanceModeChanged = null
         onLibraryShaderUnavailable = null
