@@ -41,7 +41,9 @@ internal class PicturePresetStore(private val preferences: SharedPreferences) {
         val normalized = value.normalized()
         val colors = normalized.colorsOnly()
         val found = availablePresets().firstOrNull { it.id == id && it.settings.colorsOnly() == colors }
-        if (found == null || readCurrent() != normalized) return@synchronized false
+        if (found == null ||
+            readCurrent().copy(deviceColor = DeviceColorCalibration(), colorMatching = false) !=
+            normalized.copy(deviceColor = DeviceColorCalibration(), colorMatching = false)) return@synchronized false
         preferences.edit().putString(SELECTED_KEY, found.id).apply()
         true
     }

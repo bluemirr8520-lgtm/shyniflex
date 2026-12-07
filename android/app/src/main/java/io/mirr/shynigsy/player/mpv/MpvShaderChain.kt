@@ -3,6 +3,7 @@ package io.mirr.shynigsy.player.mpv
 import io.mirr.shynigsy.player.RED_TONE_RANGE
 import io.mirr.shynigsy.player.PictureSettings
 import io.mirr.shynigsy.player.BALANCED_SDR_GLSL
+import io.mirr.shynigsy.player.DeviceColorCalibration
 import java.io.File
 import java.io.IOException
 import java.io.InputStream
@@ -112,6 +113,7 @@ internal class MpvShaderChain(
     private val setPaths: (List<File>) -> Unit,
     private val unavailable: (String) -> Unit,
     private val noiseUnavailable: () -> Unit = {},
+    private val deviceColorUnavailable: () -> Unit = {},
     private val worker: ExecutorService = Executors.newSingleThreadExecutor(),
 ) {
     private var library: List<File> = emptyList()
@@ -122,6 +124,11 @@ internal class MpvShaderChain(
     private var noiseGeneration = 0L
     private var noisePending: Future<*>? = null
     private var omitNoise = false
+    private var deviceColor: File? = null
+    private var deviceColorValue = DeviceColorCalibration()
+    private var deviceColorGeneration = 0L
+    private var deviceColorPending: Future<*>? = null
+    private var omitDeviceColor = false
     private var toneValue = 0
     private var tonePending: Future<*>? = null
     private var omitTone = false
@@ -242,9 +249,44 @@ internal class MpvShaderChain(
         }
     }
 
+    /** The final OUTPUT hook is static between manual profile changes; auto matching uses native EQ. */
+    fun setDeviceColor(value: DeviceColorCalibration) {
+        val requested = value.normalized()
+        if (closed || requested == deviceColorValue) return
+        deviceColorValue = requested
+        val ticket = ++deviceColorGeneration
+        omitDeviceColor = false
+        deviceColorPending?.cancel(true)
+        deviceColor = null
+        apply()
+        if (requested.isNeutral) return
+        deviceColorPending = worker.submit {
+            val file = try {
+                extracted.getOrPut("device-color:$requested") {
+                    store(mpvDeviceColorShaderSource(requested).toByteArray(Charsets.UTF_8))
+                }
+            } catch (_: Exception) { null }
+            post {
+                if (!closed && ticket == deviceColorGeneration && requested == deviceColorValue) {
+                    deviceColor = file
+                    apply()
+                    if (file == null) deviceColorUnavailable()
+                }
+            }
+        }
+    }
+
+    /** Frame analysis waits until the exact manual transform used for inversion is installed. */
+    fun deviceColorReady(value: DeviceColorCalibration): Boolean {
+        val requested = value.normalized()
+        return !closed && requested == deviceColorValue &&
+            (requested.isNeutral || (deviceColor != null && !omitDeviceColor))
+    }
+
     private fun apply() {
         val paths = (if (omitNoise) emptyList() else listOfNotNull(noise)) + library +
-            (if (omitTone) emptyList() else listOfNotNull(tone))
+            (if (omitTone) emptyList() else listOfNotNull(tone)) +
+            (if (omitDeviceColor) emptyList() else listOfNotNull(deviceColor))
         if (applied != paths) {
             applied = paths
             appliedRevision++
@@ -259,6 +301,7 @@ internal class MpvShaderChain(
         pending?.cancel(true)
         tonePending?.cancel(true)
         noisePending?.cancel(true)
+        deviceColorPending?.cancel(true)
         worker.shutdownNow()
     }
 
@@ -269,7 +312,12 @@ internal class MpvShaderChain(
         post {
             val id = requested
             if (!closed && appliedRevision == ticket) {
-                if (!omitTone && tone != null) {
+                if (!omitDeviceColor && deviceColor != null) {
+                    // A GPU error must leave usable video, not retry the same calibration each frame.
+                    omitDeviceColor = true
+                    apply()
+                    deviceColorUnavailable()
+                } else if (!omitTone && tone != null) {
                     // An anonymous native error can belong to either hook. Retry the library alone
                     // before reporting a bad preset, including when only the SDR balance failed.
                     omitTone = true

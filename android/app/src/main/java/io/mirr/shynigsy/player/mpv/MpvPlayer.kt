@@ -113,6 +113,7 @@ class MpvPlayer(
         setPaths = ::setShaderPaths,
         unavailable = ::handleUnavailableShader,
         noiseUnavailable = { onDarkNoiseUnavailable?.invoke() },
+        deviceColorUnavailable = { onDeviceColorUnavailable?.invoke() },
     )
     private val shaderLogObserver = object : MPVLib.LogObserver {
         override fun logMessage(prefix: String, level: Int, text: String) {
@@ -159,6 +160,7 @@ class MpvPlayer(
     var onNativeSubtitleText: ((String) -> Unit)? = null
     var onLibraryShaderUnavailable: ((String) -> Unit)? = null
     var onDarkNoiseUnavailable: (() -> Unit)? = null
+    var onDeviceColorUnavailable: (() -> Unit)? = null
     var onNativePosition: ((Long) -> Unit)? = null
     /** Called after the current file's headers/tracks are loaded, before a frame
      * is required. Hosts must post a handoff instead of releasing in this callback. */
@@ -452,6 +454,7 @@ class MpvPlayer(
         onShaderPerformanceModeChanged = null
         onLibraryShaderUnavailable = null
         onDarkNoiseUnavailable = null
+        onDeviceColorUnavailable = null
         onNativeHeadersReady = null
         loadGeneration++
         main.removeCallbacksAndMessages(null)
@@ -820,6 +823,15 @@ class MpvPlayer(
         applyPictureSettings()
     }
 
+    internal fun colorMatchingSupportNote(): String? = mpvColorMatchingSupportNote(
+        alive && !released && loaded && surfaceAttached,
+        item?.localConfiguration?.drmConfiguration != null, MPVLib::getPropertyString)
+
+    internal fun colorMatchingReady(): Boolean = colorMatchingSupportNote() == null &&
+        nativeFirstFrameSeen && status == Player.STATE_READY && !nativePaused &&
+        shaderChain.deviceColorReady(configuredPictureSettings.deviceColor) &&
+        MPVLib.getPropertyBoolean("seeking") != true
+
     private fun applyPictureSettings() {
         if (!alive || released) return
         val eligible = loaded && surfaceAttached && item?.localConfiguration?.drmConfiguration == null
@@ -852,6 +864,8 @@ class MpvPlayer(
         val noise = if (eligible) sdrDarkNoise(configuredPictureSettings.darkNoise, MPVLib::getPropertyString) else 0
         val balanced = mpvBalancedSdrApplies(configuredPictureSettings.balanced, eligible, MPVLib::getPropertyString)
         shaderChain.setDarkNoise(noise, balanced)
+        shaderChain.setDeviceColor(effectiveMpvDeviceColor(configuredPictureSettings.deviceColor,
+            eligible, item?.localConfiguration?.drmConfiguration != null, MPVLib::getPropertyString))
     }
 
     private fun handleUnavailableShader(id: String) {

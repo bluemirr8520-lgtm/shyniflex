@@ -8,13 +8,17 @@ import org.json.JSONObject
 /** Video image adjustments only, independent of subtitles, resizing and the source file. */
 internal data class PictureSettings(val brightness: Int = 0, val contrast: Int = 0, val saturation: Int = 0,
     val libraryShaderId: String? = null, val redTone: Int = 0, val darkNoise: Int = 0,
-    val balanced: Boolean = false, val shaderRealtime: Boolean = true) {
+    val balanced: Boolean = false, val shaderRealtime: Boolean = true,
+    val deviceColor: DeviceColorCalibration = DeviceColorCalibration(), val colorMatching: Boolean = false) {
     fun normalized() = copy(brightness = brightness.coerceIn(-50, 50),
         contrast = contrast.coerceIn(-50, 50), saturation = saturation.coerceIn(-100, 100),
-        redTone = redTone.coerceIn(RED_TONE_RANGE), darkNoise = darkNoise.coerceIn(0, 2))
+        redTone = redTone.coerceIn(RED_TONE_RANGE), darkNoise = darkNoise.coerceIn(0, 2),
+        deviceColor = deviceColor.normalized())
     /** Preset look: keep balanced correction; shader selection/execution and noise are independent. */
-    fun colorsOnly() = copy(libraryShaderId = null, redTone = 0, darkNoise = 0, shaderRealtime = true)
-    val hasBuiltInEffects: Boolean get() = brightness != 0 || contrast != 0 || saturation != 0
+    fun colorsOnly() = copy(libraryShaderId = null, redTone = 0, darkNoise = 0, shaderRealtime = true,
+        deviceColor = DeviceColorCalibration(), colorMatching = false)
+    val hasBuiltInEffects: Boolean get() = brightness != 0 || contrast != 0 || saturation != 0 ||
+        !deviceColor.isNeutral || colorMatching
     /** Noise and balanced correction alone do not require the color-correction or library-shader MPV fallback. */
     val requiresExoPictureHandling: Boolean get() = hasBuiltInEffects || libraryShaderId != null
     val hasSpatialEffects: Boolean get() = darkNoise != 0 || balanced

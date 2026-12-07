@@ -67,12 +67,13 @@ internal fun exoPictureColorMatrix(settings: PictureSettings, useHdr: Boolean = 
     val green = .7152f * (1f - saturation)
     val blue = .0722f * (1f - saturation)
     val offset = value.brightness / 100f + (1f - gain) * .5f
-    return floatArrayOf(
+    val look = floatArrayOf(
         gain * (red + saturation), gain * red, gain * red, 0f,
         gain * green, gain * (green + saturation), gain * green, 0f,
         gain * blue, gain * blue, gain * (blue + saturation), 0f,
         offset, offset, offset, 1f,
     )
+    return if (value.deviceColor.isNeutral) look else composeColorMatrices(deviceColorMatrix(value.deviceColor), look)
 }
 
 internal enum class ExoPictureUnsupportedReason { HDR, DOLBY_VISION, DRM }
