@@ -132,6 +132,35 @@ class PicturePresetStoreTest {
         }
     }
 
+    @Test fun legacyBalancedFlagCannotTurnManualSettingsIntoMigratableDefaults() {
+        val previous = PictureSettings(brightness = 8, redTone = -8, darkNoise = 1)
+        val saved = PicturePreset("custom_00000000-0000-0000-0000-000000000001", "기존 설정", previous.colorsOnly())
+        for (flag in listOf(null, false, true, "false", "true", 0, 1, JSONObject.NULL)) {
+            for (migrated in listOf(false, true)) {
+                for (selected in listOf(false, true)) {
+                    val preferences = MemoryPreferences()
+                    val raw = JSONObject(encodePictureSettings(previous)).apply {
+                        if (flag == null) remove("balanced") else put("balanced", flag)
+                    }.toString()
+                    preferences.edit().putString("picture_settings_v1", raw)
+                        .putString("picture_presets_v1", encodePicturePresets(listOf(saved)))
+                        .putBoolean("picture_plezy_default_migrated_v1", migrated).apply {
+                            if (selected) putString("picture_selected_preset_v1", saved.id)
+                        }.apply()
+                    val store = PicturePresetStore(preferences)
+                    store.applyPlezyDefaultsOnce()
+                    val shouldMigrate = !migrated && !selected && (flag == null || flag == false)
+                    val expected = if (shouldMigrate) PictureSettings() else previous
+                    assertEquals(expected, store.readCurrent())
+                    assertEquals(expected, PicturePresetStore(preferences).readCurrent())
+                    assertEquals(listOf(saved), store.list())
+                    if (selected) assertEquals(saved, store.currentPreset())
+                    if (!shouldMigrate) assertEquals(raw, preferences.getString("picture_settings_v1", null))
+                }
+            }
+        }
+    }
+
     @Test fun legacyBalancedSettingsAndPresetsStayDisabledAcrossReopenAndSelection() {
         for (migrated in listOf(false, true)) {
             val preferences = MemoryPreferences()

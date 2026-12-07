@@ -2,6 +2,7 @@ package io.mirr.shynigsy.player
 
 import android.content.SharedPreferences
 import java.util.UUID
+import org.json.JSONObject
 
 /** Device-local video preferences. No media identity, playback engine or subtitle settings are stored here. */
 internal class PicturePresetStore(private val preferences: SharedPreferences) {
@@ -13,7 +14,8 @@ internal class PicturePresetStore(private val preferences: SharedPreferences) {
         // The former balanced-only default is neutralized by decoding for every saved selection.
         val oldDefaults = setOf(PictureSettings(brightness = 8, redTone = -8, darkNoise = 1))
         preferences.edit().apply {
-            if (previous != null && previous in oldDefaults && !preferences.contains(SELECTED_KEY)) {
+            if (previous != null && previous in oldDefaults && legacyBalancedWasOff(stored) &&
+                !preferences.contains(SELECTED_KEY)) {
                 putString(CURRENT_KEY, encodePictureSettings(defaultAndroidPicture))
             }
             putBoolean(PLEZY_DEFAULT_MIGRATION_KEY, true)
@@ -79,6 +81,15 @@ internal class PicturePresetStore(private val preferences: SharedPreferences) {
         if (next.size != previous.size) preferences.edit().putString(PRESETS_KEY, encodePicturePresets(next)).apply {
             if (preferences.all[SELECTED_KEY] == id) remove(SELECTED_KEY)
         }.apply()
+    }
+
+    // Match the original default before decoding removes the retired flag.
+    private fun legacyBalancedWasOff(stored: String?): Boolean {
+        if (stored == null) return false
+        return runCatching {
+            val json = JSONObject(stored)
+            !json.has("balanced") || json.opt("balanced") == false
+        }.getOrDefault(false)
     }
 
     private companion object {
