@@ -189,12 +189,13 @@ class PlexLibraryContinueUiTest {
                         }
                         "/library/metadata/11" -> {
                             metadataRequests.incrementAndGet()
-                            JSONObject().put("Metadata", JSONArray().put(episode(11, 65_000).put("Media", JSONArray()
-                                .put(JSONObject().put("id", 70).put("container", "mkv").put("videoCodec", "h264")
-                                    .put("audioCodec", "aac").put("videoResolution", "1080")
-                                    .put("width", 1920).put("height", 1080).put("Part", JSONArray()
-                                        .put(JSONObject().put("id", 90).put("key", "/library/parts/90/file.mkv")
-                                            .put("container", "mkv"))))))
+                            val part = JSONObject().put("id", 90).put("key", "/library/parts/90/file.mkv")
+                                .put("container", "mkv")
+                            val media = JSONObject().put("id", 70).put("container", "mkv").put("videoCodec", "h264")
+                                .put("audioCodec", "aac").put("videoResolution", "1080")
+                                .put("width", 1920).put("height", 1080).put("Part", JSONArray().put(part))
+                            val row = episode(11, 65_000).put("Media", JSONArray().put(media))
+                            JSONObject().put("Metadata", JSONArray().put(row))
                         }
                         "/video/:/transcode/universal/decision" -> JSONObject()
                             .put("generalDecisionCode", 1001).put("transcodeDecisionCode", 1001)
