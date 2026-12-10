@@ -92,7 +92,10 @@ class ShyniResumePlaybackTest {
             val url = resumed.url.toHttpUrl()
             assertEquals(path, url.encodedPath); assertEquals(mode, url.queryParameter("mode"))
             assertEquals("42000", url.queryParameter("start_ms")); assertEquals("5", url.queryParameter("audio_stream_index"))
-            assertEquals(resumed.sessionId, url.queryParameter("client_session_id"))
+            // This client's progressive URLs use ticket authorization; the decision owns the reporting UUID.
+            val decision = JSONObject(fixture.requests.first().body.readUtf8())
+            assertEquals(resumed.sessionId, decision.getString("client_session_id"))
+            assertNotEquals(old.sessionId, resumed.sessionId)
             assertEquals(42000L, resumed.streamStartPositionMs); assertEquals(4, resumed.selectedSubtitleId)
             assertEquals(720.takeIf { mode == "video" }, resumed.conversionHeight)
             if (mode == "music") assertEquals("256", url.queryParameter("bitrate_kbps"))
