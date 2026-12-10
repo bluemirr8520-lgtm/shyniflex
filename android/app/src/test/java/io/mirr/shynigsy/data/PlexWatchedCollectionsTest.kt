@@ -80,7 +80,7 @@ class PlexWatchedCollectionsTest {
         }
         fun writes() = requests.filter { it.method != "GET" }
         suspend fun update(id: Int = 20, played: Int? = null, names: WatchedCollectionSettings = settings,
-            current: () -> Boolean = { true }, guard: suspend (suspend () -> Unit) -> Unit = { it() }) =
+            current: () -> Boolean = { true }, guard: (suspend (suspend () -> Unit) -> Unit)? = null) =
             client.updateCompletedCollection(id, 7, names, played, current, guard)
         override fun close() { server.shutdown() }
     }
