@@ -304,7 +304,7 @@ class ShyniClient(
         currentCoroutineContext().ensureActive(); requireAuthorization()
         val decision = try {
             request("/playback/decision", decisionBody(item, current.partId).put("client_session_id", sessionId),
-                spoiler = true).objectValue()
+                spoiler = item.isSpoiler).objectValue()
         } catch (error: ApiException) {
             // The already-authorized exact episode file retains the same narrow
             // legacy recovery as ordinary playback; permission errors never fall through.
@@ -314,7 +314,7 @@ class ShyniClient(
         currentCoroutineContext().ensureActive(); requireAuthorization()
         val original = if (decision == null) {
             request("/stream-ticket/${current.partId}?library_view_id=${current.libraryId}&view_item_id=${current.viewItemId}",
-                JSONObject(), spoiler = true).objectValue().also {
+                JSONObject(), spoiler = item.isSpoiler).objectValue().also {
                 currentCoroutineContext().ensureActive(); requireAuthorization()
                 if (it.exactPositiveInt("library_view_id") != current.libraryId ||
                     it.exactPositiveInt("view_item_id") != current.viewItemId ||
@@ -328,11 +328,11 @@ class ShyniClient(
         if (decision != null && (selected?.exactPositiveInt("part_id") != current.partId ||
                 decision.exactPositiveInt("library_view_id") != current.libraryId ||
                 decision.exactPositiveInt("view_item_id") != current.viewItemId)) {
-            throw ApiException("스포일러 재생 파일이나 라이브러리 항목이 변경되었습니다.", 403)
+            throw ApiException("재생 파일이나 라이브러리 항목이 변경되었습니다.", 403)
         }
         val context = decision?.stringOrNull("playback_context_token")
         if (decision != null && (context == null || context == current.progressToken)) {
-            throw ApiException("새 스포일러 재생 권한을 확인하지 못했습니다.", 403)
+            throw ApiException("새 재생 권한을 확인하지 못했습니다.", 403)
         }
         val duration = current.durationMs.takeIf { it > 0 }
             ?: selected?.optLong("duration_ms")?.takeIf { it > 0 }
@@ -3514,6 +3514,78 @@ class ShyniClient(
             playbackTransport(current, if (maxHeight == null) null else "video", maxHeight, positionMs,
                 audioStreamIndex, requireAuthorization = authorization)
         }
+    }
+
+    /** A stopped/restored player obtains current authority before reopening its exact source. */
+    suspend fun resumePlayback(
+        current: PlaybackSpec,
+        positionMs: Long,
+        audioStreamIndex: Int? = current.selectedAudioStreamIndex,
+    ): PlaybackSpec {
+        val item = current.sourceItem
+        val url = runCatching { current.url.toHttpUrl() }.getOrNull()
+        if (item == null || !item.playable || item.id != current.itemId || item.libraryId != current.libraryId ||
+            item.viewItemId != current.viewItemId || current.itemId <= 0 || current.partId <= 0 ||
+            current.libraryId <= 0 || current.viewItemId?.let { it > 0 } != true || positionMs < 0 ||
+            (audioStreamIndex != null && audioStreamIndex < 0) || current.pendingHlsTransport != null ||
+            (current.cloudSource == null && (url == null || !sameOrigin(url) ||
+                (if (current.isHlsConversion) shyniHlsControlUrl(current, origin, close = false) == null else
+                    url.encodedPath !in setOf("/stream/${current.partId}", "/transcode/${current.partId}",
+                        "/transcode/music/${current.partId}"))))) {
+            throw ApiException("현재 재생 파일과 라이브러리 정보를 확인할 수 없습니다.", 403)
+        }
+        val authorize = playbackTransportAuthorization(current)
+        currentCoroutineContext().ensureActive(); authorize()
+        return withHlsResultHandoff {
+            val resumed = when {
+                current.isCloudDirect -> refreshCloudPlayback(current, "resume")
+                    .copy(resumeMs = positionMs, selectedAudioStreamIndex = audioStreamIndex,
+                        sourceItem = item.copy(resumeMs = positionMs))
+                current.cloudSource != null -> resumePreparingCloud(current, positionMs, audioStreamIndex, authorize)
+                else -> {
+                    // Do not retry an expired context or infer permission from its old ticket.
+                    // The existing exact-part decision checks the current account/View/PIN policy.
+                    val (fresh, original) = reauthenticatedPlaybackSource(current, item, audioStreamIndex, authorize)
+                    currentCoroutineContext().ensureActive(); authorize()
+                    renewPlayback(fresh, positionMs, audioStreamIndex, original, preserveSessionId = true)
+                }
+            }
+            try {
+                currentCoroutineContext().ensureActive(); authorize()
+                if (resumed.partId != current.partId || resumed.itemId != current.itemId ||
+                    resumed.libraryId != current.libraryId || resumed.viewItemId != current.viewItemId ||
+                    resumed.sourceItem?.isSpoiler != item.isSpoiler) {
+                    throw ApiException("재생 파일이나 라이브러리 항목이 변경되었습니다.", 403)
+                }
+                resumed
+            } catch (error: Exception) {
+                discardHlsPlayback(resumed)
+                throw error
+            }
+        }
+    }
+
+    private suspend fun resumePreparingCloud(current: PlaybackSpec, positionMs: Long, audioStreamIndex: Int?,
+        authorize: () -> Unit): PlaybackSpec {
+        val previous = current.cloudSource ?: throw ApiException("클라우드 재생 정보가 없습니다.", 409)
+        val item = current.sourceItem ?: throw ApiException("재생 파일 정보가 없습니다.", 403)
+        val account = token ?: throw ApiException("로그인이 필요합니다.", 401)
+        val decision = request("/playback/decision", decisionBody(item, current.partId)
+            .put("client_session_id", current.sessionId), expectedToken = account, failFastAuthorization = true).objectValue()
+        currentCoroutineContext().ensureActive(); authorize()
+        if (decision.optJSONObject("selected")?.exactPositiveInt("part_id") != current.partId ||
+            decision.exactPositiveInt("library_view_id") != current.libraryId ||
+            decision.exactPositiveInt("view_item_id") != current.viewItemId || decision.stringOrNull("decision") != "direct_play") {
+            throw ApiException("클라우드 재생 파일이나 라이브러리 항목이 변경되었습니다.", 403)
+        }
+        val body = decision.optJSONObject("playback_source")
+            ?: throw ApiException("클라우드 재생 정보를 다시 받지 못했습니다.", 502)
+        val bundle = parseCloudPlaybackBundle(body, origin, current.partId, previous.authorizationScope, account,
+            previous = previous, expectedAsset = previous.asset)
+        val context = bundle.contextToken ?: decision.stringOrNull("playback_context_token")
+        if (context == null || context == current.progressToken) throw ApiException("새 재생 권한을 확인하지 못했습니다.", 403)
+        return applyCloudBundle(current, bundle.copy(contextToken = context)).copy(resumeMs = positionMs,
+            selectedAudioStreamIndex = audioStreamIndex, sourceItem = item.copy(resumeMs = positionMs))
     }
 
     /** Refresh the active delivery method; a retry must not silently restore the original. */

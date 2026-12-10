@@ -42,13 +42,14 @@ class ShyniCloudClientTest {
         val server = MockWebServer()
         val requests = CopyOnWriteArrayList<RecordedRequest>()
         var refresh: (RecordedRequest) -> MockResponse = { json(ready("g2")) }
+        var decide: () -> JSONObject = { decision(source) }
         var ws: WebSocketListener? = null
         init {
             server.dispatcher = object : Dispatcher() {
                 override fun dispatch(request: RecordedRequest): MockResponse {
                     requests += request
                     return when (request.requestUrl!!.encodedPath) {
-                        "/playback/decision" -> json(decision(source))
+                        "/playback/decision" -> json(decide())
                         "/stream-ticket/77" -> json("""{"ticket":"server-renewed","library_view_id":8,"view_item_id":501}""")
                         "/playback/progress" -> json("{}")
                         "/subtitles/77" -> json("""[{"id":4,"source":"embedded","format":"srt","lang_code":"en","playable":true,"stream_index":2}]""")
@@ -165,6 +166,65 @@ class ShyniCloudClientTest {
             val count = fixture.requests.size
             assertEquals(400, (runCatching { client.refreshCloudPlayback(spec, "auth_error", 403, "quotaExceeded") }.exceptionOrNull() as ApiException).status)
             assertEquals(count, fixture.requests.size)
+        } }
+    }
+
+    @Test fun wakingReadyCloudRefreshesExpiredContextBeforeReturningProviderCredentials() = runBlocking {
+        withTimeout(15000) { Fixture(ready()).use { fixture ->
+            val client = fixture.client
+            val original = client.playback(item).let { it.copy(cloudSource = it.cloudSource!!.copy(contextExpiresAtMs = 1),
+                selectedSubtitleId = 4, qualitySelectionExplicit = true) }
+            val before = fixture.requests.size
+            val resumed = client.resumePlayback(PlaybackSpec.fromJson(original.toJson()), 42000, 5)
+            assertEquals(original.sessionId, resumed.sessionId); assertEquals(original.partId, resumed.partId)
+            assertEquals(original.cloudSource!!.asset, resumed.cloudSource!!.asset)
+            assertEquals(42000L, resumed.resumeMs); assertEquals(42000L, resumed.sourceItem!!.resumeMs)
+            assertEquals(5, resumed.selectedAudioStreamIndex); assertEquals(4, resumed.selectedSubtitleId)
+            assertTrue(resumed.qualitySelectionExplicit); assertEquals("context-g2", resumed.progressToken)
+            assertEquals("Bearer provider-g2", resumed.headers["Authorization"])
+            assertTrue(resumed.subtitles.single().url.contains("ticket=subtitle-g2"))
+            val requests = fixture.requests.drop(before)
+            assertEquals(listOf("/playback/cloud-direct/77/refresh"), requests.map { it.requestUrl!!.encodedPath })
+            val body = JSONObject(requests.single().body.readUtf8())
+            assertEquals("resume", body.getString("reason")); assertFalse(body.has("playback_context_token"))
+            assertEquals(8, body.getInt("library_view_id")); assertEquals(501, body.getInt("view_item_id"))
+        } }
+    }
+
+    @Test fun wakingPreparingCloudReauthorizesTheSameAssetWithoutReusingItsOldContext() = runBlocking {
+        withTimeout(15000) { Fixture(preparing()).use { fixture ->
+            val client = fixture.client
+            val original = client.playback(item, deferSubtitles = true)
+            fixture.decide = { decision(ready("g2")) }
+            val before = fixture.requests.size
+            val resumed = client.resumePlayback(original, 42000, 5)
+            assertTrue(resumed.isCloudDirect); assertEquals(original.sessionId, resumed.sessionId)
+            assertEquals(original.cloudSource!!.asset, resumed.cloudSource!!.asset)
+            assertEquals("context-g2", resumed.progressToken); assertEquals(42000L, resumed.resumeMs)
+            assertEquals(5, resumed.selectedAudioStreamIndex)
+            val requests = fixture.requests.drop(before)
+            assertEquals(listOf("/playback/decision"), requests.map { it.requestUrl!!.encodedPath })
+            val body = JSONObject(requests.single().body.readUtf8())
+            assertEquals(77, body.getInt("part_id")); assertEquals(original.sessionId, body.getString("client_session_id"))
+            assertFalse(body.has("playback_context_token"))
+        } }
+    }
+
+    @Test fun preparingWakeRejectsChangedAssetOrFileAndReadyWakeDoesNotBypassForbiddenRefresh() = runBlocking {
+        withTimeout(15000) { Fixture(preparing()).use { fixture ->
+            val client = fixture.client
+            val original = client.playback(item, deferSubtitles = true)
+            fixture.decide = { decision(ready("g2").put("asset", asset().put("revision", "different-bytes"))) }
+            assertEquals(502, (runCatching { client.resumePlayback(original, 42000) }.exceptionOrNull() as ApiException).status)
+            fixture.decide = { decision(ready("g2")).put("selected", JSONObject().put("part_id", 78)) }
+            assertEquals(403, (runCatching { client.resumePlayback(original, 42000) }.exceptionOrNull() as ApiException).status)
+        } }
+        withTimeout(15000) { Fixture(ready()).use { fixture ->
+            val client = fixture.client; val original = client.playback(item, deferSubtitles = true)
+            fixture.refresh = { json("{}", 403) }
+            val before = fixture.requests.size
+            assertEquals(403, (runCatching { client.resumePlayback(original, 42000) }.exceptionOrNull() as ApiException).status)
+            assertEquals(listOf("/playback/cloud-direct/77/refresh"), fixture.requests.drop(before).map { it.requestUrl!!.encodedPath })
         } }
     }
 

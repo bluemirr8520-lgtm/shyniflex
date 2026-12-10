@@ -120,6 +120,27 @@ class ShyniHlsClientTest {
         assertEquals(70_000L, renewed.streamStartPositionMs)
     }
 
+    @Test fun wakingExpiredHlsCreatesOneFreshContextAndLeaseAtTheSavedSourcePosition() = runBlocking {
+        val old = original().copy(url = server.url("/transcode/hls/${id(99)}/index.m3u8?ticket=expired").toString(),
+            hlsSessionId = id(99), hlsMode = "audio", hlsSegmentFormat = "mpegts", progressToken = "expired-context",
+            streamStartPositionMs = 10000, selectedSubtitleId = 4)
+        val resumed = client.resumePlayback(PlaybackSpec.fromJson(old.toJson()), 65000, 5)
+        assertTrue(resumed.isHlsConversion); assertEquals("audio", resumed.hlsMode)
+        assertNotEquals(old.hlsSessionId, resumed.hlsSessionId); assertNotEquals(old.sessionId, resumed.sessionId)
+        assertEquals("context", resumed.progressToken); assertEquals(65000L, resumed.streamStartPositionMs)
+        assertEquals(5, resumed.selectedAudioStreamIndex); assertEquals(4, resumed.selectedSubtitleId)
+        val requests = drain()
+        assertEquals("/playback/decision", requests.first().requestUrl!!.encodedPath)
+        val decision = JSONObject(requests.first().body.readUtf8())
+        assertEquals(90, decision.getInt("part_id")); assertEquals(resumed.sessionId, decision.getString("client_session_id"))
+        assertFalse(decision.has("playback_context_token"))
+        val create = requests.single { it.requestUrl!!.encodedPath == "/transcode/90/hls" }.requestUrl!!
+        assertEquals("audio", create.queryParameter("mode")); assertEquals("65000", create.queryParameter("start_ms"))
+        assertEquals("5", create.queryParameter("audio_stream_index")); assertEquals(resumed.sessionId, create.queryParameter("client_session_id"))
+        assertEquals(1, created.get())
+        assertTrue(requests.none { it.requestUrl!!.queryParameter("playback_context_token") == "expired-context" })
+    }
+
     @Test fun onlyUnsupported404FallsBackAndPolicyOrServerFailuresRemainErrors() = runBlocking {
         hlsStatus = 404
         assertFalse(client.convertPlayback(original(), 480, 0).isHlsConversion)

@@ -341,6 +341,12 @@ class NativePlayerActivity : AppCompatActivity() {
     private var exiting = false
     private var refreshing = false
     private var resumeWhenVisible = true
+    private var suspendPlaybackCandidate: PlaybackSpec? = null
+    private var needsForegroundReconnect = false
+    private var foregroundReconnectJob: Job? = null
+    private var foregroundReconnectRevision = 0L
+    private var foregroundReconnectAuthentication: Long? = null
+    private var suspendedAudioStreamIndex: Int? = null
     private var watchedMs = 0L
     private var watchingSince: Long? = null
     private var lastSyncAt = 0L
@@ -547,6 +553,17 @@ class NativePlayerActivity : AppCompatActivity() {
             } ?: SubtitleVerticalAlignment.DEFAULT)
         watchedMs = savedInstanceState?.getLong("watched", 0) ?: 0
         resumeWhenVisible = savedInstanceState?.getBoolean("playing", true) ?: true
+        savedInstanceState?.getString("suspendedEngine")?.let { name ->
+            PlaybackEnginePreference.values().firstOrNull { it.name == name }?.let { choice ->
+                enginePreferenceForContent = choice
+                enginePreferenceContentKey = "${spec.libraryId}:${spec.itemId}:${spec.partId}:${spec.viewItemId}"
+            }
+        }
+        fun restoredTrack(key: String): PlaybackTrackPreference? = savedInstanceState?.getBundle(key)?.let {
+            PlaybackTrackPreference(it.getString("language"), it.getString("label"))
+        }
+        pendingAudioPreference = restoredTrack("suspendedAudioPreference")
+        pendingTextPreference = restoredTrack("suspendedTextPreference")
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         WindowCompat.setDecorFitsSystemWindows(window, false)
         buildViews()
@@ -727,7 +744,14 @@ class NativePlayerActivity : AppCompatActivity() {
                 else leavePlayer()
             }
         })
-        preparePlayback(resumeWhenVisible)
+        val restoredError = savedInstanceState?.getString("suspendedPlaybackError")
+        if (restoredError != null) showError(restoredError)
+        else if (savedInstanceState != null) {
+            // A saved transport can outlive its HTTP connection, ticket or HLS session.
+            // Wait for onResume before obtaining a new connection at the saved position.
+            needsForegroundReconnect = true
+            suspendedAudioStreamIndex = savedInstanceState.getInt("suspendedAudioStreamIndex", -1).takeIf { it >= 0 }
+        } else preparePlayback(resumeWhenVisible)
     }
 
     private fun buildViews() {
@@ -1518,6 +1542,9 @@ class NativePlayerActivity : AppCompatActivity() {
     }
 
     private fun preparePlayback(autoStart: Boolean, liveSubrip: LiveSubripHandoff? = null) {
+        cancelForegroundReconnect()
+        needsForegroundReconnect = false
+        suspendPlaybackCandidate = null
         rememberHlsTransport(spec)
         // Resume may be changed after playback/decision (verified progress,
         // next episode, or Activity recreation). A fixed HLS origin cannot be rewritten.
@@ -1935,6 +1962,11 @@ class NativePlayerActivity : AppCompatActivity() {
             }
             override fun onPlaybackStateChanged(state: Int) {
                 if (player !== created) return
+                if (state == Player.STATE_ENDED && !visible &&
+                    suspendPlaybackCandidate?.let { samePlaybackPresenceSource(it, spec) } == true) {
+                    needsForegroundReconnect = true
+                    return
+                }
                 if (state != Player.STATE_READY) exoNetworkRecoveryPolicy.interrupted()
                 if (state == Player.STATE_READY) {
                     if (created is ExoPlayer && !exoValidated) {
@@ -1950,7 +1982,9 @@ class NativePlayerActivity : AppCompatActivity() {
                     if (mpvProbePending) { finishMpvProbe?.invoke(); return }
                     if (created is ExoPlayer && !exoValidated) { fallbackFromExo(created); return }
                     handler.post {
-                        if (player === created && !exiting && !refreshing && !isExoEmbeddedSeekPending(created) && !maybeRepeatStudy(created) && created.reconcilePlaybackCompletion())
+                        if (player === created && !exiting && !refreshing &&
+                            (visible || suspendPlaybackCandidate == null) &&
+                            !isExoEmbeddedSeekPending(created) && !maybeRepeatStudy(created) && created.reconcilePlaybackCompletion())
                             finishCompletedPlayback()
                     }
                 }
@@ -1985,6 +2019,12 @@ class NativePlayerActivity : AppCompatActivity() {
             }
             override fun onPlayerError(error: PlaybackException) {
                 if (player !== created) return
+                // The transport was healthy when it was suspended. A disconnect after
+                // the screen turns off belongs to the old connection, not the next one.
+                if (!visible && suspendPlaybackCandidate?.let { samePlaybackPresenceSource(it, spec) } == true) {
+                    needsForegroundReconnect = true
+                    return
+                }
                 if (spec.sourceItem?.isSpoiler == false) Log.w("ShyniflexPlayback",
                     "stage=player_error engine=${if (created is ExoPlayer) "exo" else "mpv"} " +
                         playbackFailureDiagnostic(error.errorCode, error.cause))
@@ -2377,7 +2417,111 @@ class NativePlayerActivity : AppCompatActivity() {
             .apply { if (spec.isHlsConversion) setMimeType(MimeTypes.APPLICATION_M3U8) }.build()
     }
 
-    private fun refreshTicketAndRestart() = refreshTicketAndRestart(true)
+    private fun refreshTicketAndRestart() {
+        if (refreshing || navigationLoading || exiting) return
+        capturePosition()
+        captureTrackPreferencesForReplacement()
+        suspendedAudioStreamIndex = if (spec.isServerConversion) spec.selectedAudioStreamIndex else
+            player?.selectedAudioStreamIndex() ?: spec.selectedAudioStreamIndex
+        resumeWhenVisible = true
+        needsForegroundReconnect = true
+        reconnectPlaybackAfterSuspension()
+    }
+
+    private fun reconnectPlaybackAfterSuspension() {
+        if (!needsForegroundReconnect || foregroundReconnectJob != null || !visible || !activityStarted ||
+            refreshing || navigationLoading || exiting || isDestroyed || closeLockedSpoilerPlayback()) return
+        if (playbackAuthentication.captureProgress() == null) return
+        val previous = specWithCurrentSourceAudioCodec()
+        rememberHlsTransport(previous)
+        val account = client.token
+        if (SessionStore(this).load(client.server)?.token != account) {
+            playbackAuthentication.beginRotation()
+            progressDeliveryJob?.cancel()
+            releasePlayer(); prepared = false; needsForegroundReconnect = false
+            showError("서버에 다시 로그인한 뒤 현재 영상을 열어 주세요.")
+            return
+        }
+        val position = lastPosition.coerceAtLeast(0)
+        val playing = resumeWhenVisible
+        val audio = suspendedAudioStreamIndex ?: previous.selectedAudioStreamIndex
+        settleWatchTime(false)
+        enqueueProgress("paused", position)
+        val authentication = playbackAuthentication.beginRotation()
+        foregroundReconnectAuthentication = authentication
+        progressDeliveryJob?.cancel()
+        val revision = ++foregroundReconnectRevision
+        fun stillCurrent() = revision == foregroundReconnectRevision && visible && activityStarted &&
+            !exiting && !isDestroyed && client.token == account &&
+            SessionStore(this).load(client.server)?.token == account &&
+            playbackAuthentication.isCurrent(authentication) && samePlaybackPresenceSource(previous, spec) &&
+            (previous.sourceItem?.isSpoiler != true || client.spoilerUnlocked)
+        presenceLifecycle.close(endSession = false)
+        releasePlayer()
+        prepared = false
+        refreshing = true
+        showError("현재 위치에서 영상 연결을 다시 준비하고 있습니다…")
+        errorPanel.getChildAt(1).isEnabled = false
+        foregroundReconnectJob = scope.launch(start = CoroutineStart.LAZY) {
+            try {
+                val refreshed = reconnectSuspendedPlayback(::stillCurrent) {
+                    if (previous.url.startsWith("http://", true) || previous.url.startsWith("https://", true))
+                        client.resumePlayback(previous, position, audio)
+                    else previous.copy(resumeMs = position)
+                }.also(::rememberHlsTransport)
+                if (!stillCurrent()) return@launch
+                check(refreshed.partId == previous.partId && refreshed.itemId == previous.itemId &&
+                    refreshed.libraryId == previous.libraryId && refreshed.viewItemId == previous.viewItemId)
+                spec = refreshed.copy(resumeMs = position, requestedPartId = previous.requestedPartId)
+                if (refreshed.sessionId != previous.sessionId) watchedMs = 0
+                lastPosition = position
+                lastDuration = maxOf(lastDuration, refreshed.durationMs)
+                needsForegroundReconnect = false
+                suspendPlaybackCandidate = null
+                if (!playbackAuthentication.completeRotation(authentication)) return@launch
+                foregroundReconnectAuthentication = null
+                foregroundReconnectJob = null
+                refreshing = false
+                pendingSeek = null
+                updatePlaybackButtons()
+                preparePlayback(playing)
+                handler.removeCallbacks(ticker); handler.post(ticker)
+            } catch (_: kotlinx.coroutines.CancellationException) {
+                // Backgrounding interrupts only this attempt. The next foreground
+                // still owns the same position and may establish a new connection.
+                if (revision == foregroundReconnectRevision && visible && !exiting && !isDestroyed &&
+                    samePlaybackPresenceSource(previous, spec)) {
+                    needsForegroundReconnect = false
+                    showError("재생 권한이 변경되었습니다. 라이브러리에서 영상을 다시 열어 주세요.")
+                }
+            } catch (_: Exception) {
+                if (stillCurrent()) {
+                    needsForegroundReconnect = false
+                    showError("현재 위치에서 영상을 다시 연결하지 못했습니다. 서버 연결을 확인한 뒤 다시 시도해 주세요.")
+                }
+            } finally {
+                playbackAuthentication.completeRotation(authentication)
+                if (revision == foregroundReconnectRevision) {
+                    foregroundReconnectAuthentication = null
+                    foregroundReconnectJob = null
+                    refreshing = false
+                    errorPanel.getChildAt(1).isEnabled = true
+                }
+                retireUnusedHlsTransports()
+            }
+        }
+        foregroundReconnectJob?.start()
+    }
+
+    private fun cancelForegroundReconnect() {
+        if (foregroundReconnectJob == null) return
+        foregroundReconnectRevision++
+        foregroundReconnectJob?.cancel(); foregroundReconnectJob = null
+        foregroundReconnectAuthentication?.let(playbackAuthentication::completeRotation)
+        foregroundReconnectAuthentication = null
+        refreshing = false
+        if (::errorPanel.isInitialized) errorPanel.getChildAt(1).isEnabled = true
+    }
 
     private fun refreshTicketAndRestart(autoStart: Boolean, positionOverrideMs: Long? = null) {
         if (refreshing || navigationLoading || exiting || closeLockedSpoilerPlayback()) return
@@ -4975,6 +5119,10 @@ class NativePlayerActivity : AppCompatActivity() {
     }
 
     private fun capturePosition() {
+        if (!visible) suspendPlaybackCandidate?.takeIf { samePlaybackPresenceSource(it, spec) }?.let {
+            lastPosition = it.resumeMs
+            return
+        }
         val active = player ?: return
         if (completed) return
         pendingSeek?.let { lastPosition = it; return }
@@ -5084,6 +5232,7 @@ class NativePlayerActivity : AppCompatActivity() {
     }
 
     private fun finishCompletedPlayback() {
+        if (!visible && suspendPlaybackCandidate?.let { samePlaybackPresenceSource(it, spec) } == true) return
         if (exiting || endingAfterCompletion || isDestroyed || movieServerConflict) return
         if (player?.let { maybeRepeatStudy(it) } == true) {
             handler.removeCallbacks(ticker); handler.postDelayed(ticker, 50)
@@ -5535,6 +5684,17 @@ class NativePlayerActivity : AppCompatActivity() {
             client.clearSpoilerGrant()
             closeLockedSpoilerPlayback()
         }
+        if (!exiting && !endingAfterCompletion && !isFinishing &&
+            suspendPlaybackCandidate?.let { samePlaybackPresenceSource(it, spec) } == true) {
+            capturePosition()
+            captureTrackPreferencesForReplacement()
+            suspendedAudioStreamIndex = if (spec.isServerConversion) spec.selectedAudioStreamIndex else
+                player?.selectedAudioStreamIndex() ?: spec.selectedAudioStreamIndex
+            needsForegroundReconnect = true
+            presenceLifecycle.close(endSession = false)
+            releasePlayer()
+            prepared = false
+        }
         super.onStop()
     }
 
@@ -5542,6 +5702,15 @@ class NativePlayerActivity : AppCompatActivity() {
         super.onResume(); visible = true; hideSystemBars()
         if (closeLockedSpoilerPlayback()) return
         if (endingAfterCompletion || exiting) return
+        if (suspendPlaybackCandidate?.let { samePlaybackPresenceSource(it, spec) } == true &&
+            (player?.playerError != null || player?.playbackState == Player.STATE_ENDED)) needsForegroundReconnect = true
+        if (needsForegroundReconnect) {
+            suspendPlaybackCandidate?.takeIf { samePlaybackPresenceSource(it, spec) }?.let { lastPosition = it.resumeMs }
+            hlsBackgroundAt = null
+            reconnectPlaybackAfterSuspension()
+            return
+        }
+        suspendPlaybackCandidate = null
         val backgroundAt = hlsBackgroundAt
         hlsBackgroundAt = null
         if (::spec.isInitialized && spec.isHlsConversion && !refreshing && backgroundAt != null &&
@@ -5571,6 +5740,20 @@ class NativePlayerActivity : AppCompatActivity() {
     }
 
     override fun onPause() {
+        if (::spec.isInitialized && ::gestures.isInitialized) capturePosition()
+        suspendPlaybackCandidate = if (::spec.isInitialized && ::errorPanel.isInitialized) spec.takeIf {
+            prepared && player != null && player?.playerError == null && errorPanel.visibility != View.VISIBLE &&
+                player?.playbackState in setOf(Player.STATE_READY, Player.STATE_BUFFERING) &&
+                !completed && !endingAfterCompletion && !exiting && !refreshing && !navigationLoading &&
+                !conversionLoading && !spoilerPreparing && !mpvProbePending &&
+                (player !is ExoPlayer || exoValidated)
+        }?.copy(resumeMs = lastPosition) else null
+        if (suspendPlaybackCandidate != null) {
+            captureTrackPreferencesForReplacement()
+            suspendedAudioStreamIndex = if (spec.isServerConversion) spec.selectedAudioStreamIndex else
+                player?.selectedAudioStreamIndex() ?: spec.selectedAudioStreamIndex
+        }
+        cancelForegroundReconnect()
         stopColorSampler()
         dismissColorConsistency()
         cancelCloudSourceLifecycle(showFailure = true)
@@ -5601,6 +5784,7 @@ class NativePlayerActivity : AppCompatActivity() {
             if (mpvProbePending) finishMpvProbe?.invoke()
             gestures.cancelSeekGesture()?.let { lastPosition = it; pendingSeek = it }
             pendingSeek?.let { target -> player?.seekTo(target) }
+            suspendPlaybackCandidate = suspendPlaybackCandidate?.copy(resumeMs = pendingSeek ?: lastPosition)
             capturePosition(); settleWatchTime(false); enqueueProgress(if (completed) "completed" else if (exiting) "stopped" else "paused")
             if (spec.isHlsConversion) pauseForHlsReplacement() else player?.pause()
         }
@@ -5610,6 +5794,18 @@ class NativePlayerActivity : AppCompatActivity() {
     override fun onSaveInstanceState(outState: Bundle) {
         outState.putBoolean("endingAfterCompletion", endingAfterCompletion || continuousPrevious != null)
         if (::spec.isInitialized) {
+            captureTrackPreferencesForReplacement()
+            fun saveTrack(key: String, preference: PlaybackTrackPreference?) {
+                preference?.let { outState.putBundle(key, Bundle().apply {
+                    putString("language", it.language); putString("label", it.label)
+                }) }
+            }
+            saveTrack("suspendedAudioPreference", pendingAudioPreference)
+            saveTrack("suspendedTextPreference", pendingTextPreference)
+            outState.putString("suspendedEngine", enginePreferenceForContent.name)
+            if (!needsForegroundReconnect && !refreshing && ::errorPanel.isInitialized && errorPanel.visibility == View.VISIBLE)
+                outState.putString("suspendedPlaybackError", errorText.text.toString())
+            outState.putInt("suspendedAudioStreamIndex", suspendedAudioStreamIndex ?: player?.selectedAudioStreamIndex() ?: spec.selectedAudioStreamIndex ?: -1)
             capturePosition(); outState.putString("spec", (continuousPrevious?.spec ?: spec).toJson()); outState.putLong("position", lastPosition)
             outState.putLong("duration", lastDuration); outState.putLong("watched", watchedMs); outState.putFloat("speed", speed)
             outState.putStringArrayList("watchedReached", ArrayList(watchedReached + completionGates.filterValues { it.eligible }.keys))
@@ -5629,6 +5825,13 @@ class NativePlayerActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        cancelForegroundReconnect()
+        if (needsForegroundReconnect) {
+            // The next Activity will own a new transport/context. Do not drain
+            // an old paused packet into that newly resumed session.
+            playbackAuthentication.beginRotation()
+            progressDeliveryJob?.cancel()
+        }
         stopColorSampler()
         dismissColorConsistency()
         studyDialog?.dismiss(); studyDialog = null
