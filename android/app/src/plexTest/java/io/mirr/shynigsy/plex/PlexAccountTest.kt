@@ -10,6 +10,51 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class PlexAccountTest {
+    @Test fun serverOwnershipParsesExplicitFlagsAndPreservesUnknownValues() {
+        val values: List<Pair<Any?, Boolean?>> = listOf(true to true, false to false,
+            1 to true, 0 to false, "1" to true, "0" to false, "true" to true, "false" to false,
+            null to null, org.json.JSONObject.NULL to null, "yes" to null, 2 to null, "TRUE" to null)
+        val resources = org.json.JSONArray()
+        values.forEachIndexed { index, (value, _) -> resources.put(ownedResource("server-$index", value)) }
+        assertEquals(values.map { it.second }, parseServerConnections(resources).map { it.owned })
+    }
+
+    @Test fun duplicateResourcesNeverUpgradeSharedOrUnknownOwnership() {
+        val cases = listOf(listOf(true, true) to true, listOf(true, false) to false,
+            listOf(true, null) to null, listOf(false, null) to false, listOf(null, null) to null)
+        for ((values, expected) in cases) {
+            val resources = org.json.JSONArray()
+            values.forEach { resources.put(ownedResource("same-machine", it)) }
+            assertEquals(expected, parseServerConnections(resources).single().owned)
+        }
+    }
+
+    @Test fun matchingEnteredAliasPreservesOwnerSharedAndUnknownFlags() = runBlocking {
+        MockWebServer().use { cloud ->
+            MockWebServer().use { alias ->
+                cloud.start(); alias.start()
+                val account = PlexAccount("test-device", resourcesBase = cloud.url("/api/v2/"))
+                val address = alias.url("/proxy").toString()
+                for (owned in listOf(true, false, null)) {
+                    cloud.enqueue(MockResponse().setBody(org.json.JSONArray().put(ownedResource("same-machine", owned)).toString()))
+                    alias.enqueue(MockResponse().setBody("""{"MediaContainer":{"machineIdentifier":"same-machine"}}"""))
+                    val selected = account.servers("account-token", address).single()
+                    assertEquals(address, selected.urls.first())
+                    assertEquals(owned, selected.owned)
+                    assertEquals("pms-token", selected.token)
+                    assertNull(alias.takeRequest().getHeader("X-Plex-Token"))
+                    assertEquals("account-token", cloud.takeRequest().getHeader("X-Plex-Token"))
+                }
+            }
+        }
+    }
+
+    private fun ownedResource(id: String, owned: Any?) = org.json.JSONObject().apply {
+        put("clientIdentifier", id); put("name", "Fixture"); put("provides", "server"); put("accessToken", "pms-token")
+        put("connections", org.json.JSONArray().put(org.json.JSONObject().put("uri", "https://official.example/$id")))
+        if (owned != null) put("owned", owned)
+    }
+
     @Test fun enteredAliasRequiresMatchingAnonymousPmsIdentity() = runBlocking {
         MockWebServer().use { cloud ->
             MockWebServer().use { alias ->

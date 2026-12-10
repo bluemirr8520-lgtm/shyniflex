@@ -24,6 +24,8 @@ import io.mirr.shynigsy.data.MediaItem
 import io.mirr.shynigsy.data.PlaybackSpec
 import io.mirr.shynigsy.data.currentPlaybackNetwork
 import io.mirr.shynigsy.data.PlexClient
+import io.mirr.shynigsy.data.PlexCollectionOwnership
+import io.mirr.shynigsy.data.PlexCollectionUpdates
 import io.mirr.shynigsy.data.SessionStore
 import io.mirr.shynigsy.player.PlaybackCompletionSignals
 import kotlinx.coroutines.CancellationException
@@ -141,7 +143,7 @@ internal class PlexBrowseModel(application: Application) : AndroidViewModel(appl
             val candidate = PlexClient(url, server.token, deviceId)
             candidate to candidate.libraries()
         }
-        finishSession(active, libraries, server.token, save = true, machineId = server.id)
+        finishSession(active, libraries, server.token, save = true, machineId = server.id, owned = server.owned)
     }
 
     private suspend fun openSession(server: String, token: String, save: Boolean) {
@@ -150,10 +152,12 @@ internal class PlexBrowseModel(application: Application) : AndroidViewModel(appl
     }
 
     private suspend fun finishSession(active: PlexClient, libraries: List<Library>, token: String,
-                                     save: Boolean, machineId: String? = null) {
+                                     save: Boolean, machineId: String? = null, owned: Boolean? = null) {
         val switching = switchingServer
+        if (save) PlexCollectionUpdates.invalidateAccount()
         if (save) withContext(Dispatchers.IO) {
             sessions.save(active.server, token, "Plex")
+            PlexCollectionOwnership(getApplication()).save(active.server, token, owned)
             when {
                 machineId != null -> accountStore.rememberServer(machineId)
                 switching -> accountStore.rememberServer("")
@@ -190,6 +194,7 @@ internal class PlexBrowseModel(application: Application) : AndroidViewModel(appl
     }
 
     fun disconnect() {
+        PlexCollectionUpdates.invalidateAccount()
         dismissLibraryIndex()
         stopVisibleSync()
         request?.cancel()
@@ -407,8 +412,16 @@ internal class PlexBrowseModel(application: Application) : AndroidViewModel(appl
         playbackRefresh?.cancel()
         ongoingRequest?.cancel()
         PlaybackCompletionSignals.invalidateForManualChoice(libraryOrderScope, item)
+        val choiceRevision = PlaybackCompletionSignals.choiceRevision()
         runRequest {
             PlaybackCompletionSignals.withWatchMutation { active.setWatched(item.id, watched) }
+            if (watched && active === client) {
+                val saved = withContext(Dispatchers.IO) { sessions.loadLast() }
+                if (saved != null && saved.server == active.server &&
+                    PlaybackCompletionSignals.scope(saved.server, saved.token) == libraryOrderScope)
+                    PlexCollectionUpdates.enqueue(getApplication(), saved.server, saved.token, deviceId,
+                        item, choiceRevision)
+            }
             val visible = (history + page).flatMap {
                 when (it) {
                     is PlexPage.Home -> it.recent + it.ongoing

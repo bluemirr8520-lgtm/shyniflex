@@ -21,7 +21,7 @@ import org.xml.sax.helpers.DefaultHandler
 import javax.xml.parsers.DocumentBuilderFactory
 
 internal data class LinkCode(val id: Long, val code: String, val lifetimeSeconds: Long)
-internal class PlexServerResource(val id: String, val title: String, val token: String, val urls: List<String>) {
+internal class PlexServerResource(val id: String, val title: String, val token: String, val urls: List<String>, val owned: Boolean? = null) {
     fun matches(address: String) = urls.any { samePlexAddress(it, address) }
 }
 
@@ -93,7 +93,7 @@ internal class PlexAccount(
         val machineId = identify(alias) ?: return servers
         return servers.map { server ->
             if (server.id == machineId) PlexServerResource(server.id, server.title, server.token,
-                listOf(alias.toString().trimEnd('/')) + server.urls) else server
+                listOf(alias.toString().trimEnd('/')) + server.urls, server.owned) else server
         }
     }
 
@@ -175,10 +175,20 @@ internal fun parseServerConnections(resources: JSONArray): List<PlexServerResour
         val urls = endpoints.sortedBy { it.second }.map { it.first }.distinct()
         if (urls.isNotEmpty()) {
             val id = server.optString("clientIdentifier").ifBlank { urls.first() }
-            add(PlexServerResource(id, server.optString("name", "Plex Media Server"), token, urls))
+            val owned = when (server.opt("owned")) {
+                true, 1, "1", "true" -> true
+                false, 0, "0", "false" -> false
+                else -> null
+            }
+            add(PlexServerResource(id, server.optString("name", "Plex Media Server"), token, urls, owned))
         }
     }
 }.groupBy { it.id }.values.map { entries ->
     val first = entries.first()
-    PlexServerResource(first.id, first.title, first.token, entries.flatMap { it.urls }.distinct())
+    val owned = when {
+        entries.any { it.owned == false } -> false
+        entries.all { it.owned == true } -> true
+        else -> null
+    }
+    PlexServerResource(first.id, first.title, first.token, entries.flatMap { it.urls }.distinct(), owned)
 }

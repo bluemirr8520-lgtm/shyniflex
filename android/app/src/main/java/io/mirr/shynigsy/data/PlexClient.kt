@@ -1,12 +1,14 @@
 package io.mirr.shynigsy.data
 
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.sync.Mutex
 import okhttp3.Call
 import okhttp3.Callback
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import org.json.JSONArray
 import org.json.JSONException
@@ -39,6 +41,7 @@ class PlexClient(server: String, token: String, deviceId: String) {
     val server: String = base.toString().trimEnd('/')
     internal val personSearchCache = PlexPersonSearchCache()
     internal val actorChoiceCache = PlexActorChoiceCache()
+    internal val collectionUpdateMutex = Mutex()
     @Volatile internal var excludedSearchSections: Set<Int> = emptySet()
         private set
 
@@ -83,14 +86,19 @@ class PlexClient(server: String, token: String, deviceId: String) {
         maximumResponseBytes: Long? = null,
         playbackControl: Boolean = false,
         playbackPreparation: Boolean = false,
+        method: String = "GET",
     ): JSONObject {
+        require(method == "GET" || method == "PUT")
+        require(method != "PUT" || (!playbackControl && !playbackPreparation))
         val url = requireNotNull(resource(path)).newBuilder().apply {
             query.forEach { (key, value) -> addQueryParameter(key, value) }
         }.build()
         val request = Request.Builder().url(url).header("Accept", "application/json").apply {
             this@PlexClient.headers.forEach { (key, value) -> header(key, value) }
+            if (method == "PUT") put("".toRequestBody())
         }.build()
         val transport = when {
+            method == "PUT" -> collectionHttp
             playbackControl -> controlHttp
             playbackPreparation -> playbackHttp
             else -> http
@@ -823,6 +831,8 @@ class PlexClient(server: String, token: String, deviceId: String) {
         val controlHttp = http.newBuilder().dispatcher(okhttp3.Dispatcher(http.dispatcher.executorService).apply {
             maxRequestsPerHost = 1
         }).build()
+        // Collection metadata uses the catalog queue and must not replay an uncertain write.
+        val collectionHttp = http.newBuilder().retryOnConnectionFailure(false).build()
         val videoTypes = setOf("movie", "show", "season", "episode")
         val timelineStates = setOf("playing", "paused", "buffering", "stopped")
         val markerTypes = setOf("intro", "credits", "recap", "preview")

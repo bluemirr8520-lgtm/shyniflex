@@ -43,6 +43,7 @@ internal fun MobileMoreMenu(
     onSpoilerAccess: (() -> Unit)?,
     onServerConnection: (() -> Unit)? = null,
     onLanguageStudy: () -> Unit = {},
+    onWatchedCollections: (() -> Unit)? = null,
 ) {
     val screenHeight = LocalConfiguration.current.screenHeightDp.dp
     ModalBottomSheet(onDismissRequest = onDismiss,
@@ -77,6 +78,11 @@ internal fun MobileMoreMenu(
             item(key = "language-study") {
                 MobileMoreAction("어학 학습", Icons.Rounded.MenuBook, "mobile-more-study") {
                     onDismiss(); onLanguageStudy()
+                }
+            }
+            if (onWatchedCollections != null) item(key = "watched-collections") {
+                MobileMoreAction("시청 완료 컬렉션", cinemaIcon(CinemaGlyph.Library), "mobile-more-watched-collections") {
+                    onDismiss(); onWatchedCollections()
                 }
             }
             if (onLibraryOrder != null) item(key = "library-order") {

@@ -588,6 +588,13 @@ class NativePlayerActivity : AppCompatActivity() {
                                         // The watch write can succeed even when the position write failed.
                                         // Resolve every receipt, including repeated EOF snapshots.
                                         PlaybackCompletionSignals.acknowledgeLocal(update.localCompletionSequence)
+                                        if (BuildConfig.IS_PLEX) {
+                                            io.mirr.shynigsy.data.completedCollectionItem(update.spec, update.state)?.let { item ->
+                                                io.mirr.shynigsy.data.PlexCollectionUpdates.enqueue(applicationContext,
+                                                    server, session.token, deviceId, item, update.choiceRevision,
+                                                    playedPartId = update.spec.partId, playbackSession = update.spec.sessionId)
+                                            }
+                                        }
                                         if (watchedConfirmed.add(key)) {
                                             val item = update.spec.sourceItem?.takeIf { it.id == update.spec.itemId &&
                                                 it.libraryId == update.spec.libraryId && it.viewItemId == update.spec.viewItemId }

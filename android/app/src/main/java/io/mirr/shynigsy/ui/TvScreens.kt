@@ -134,7 +134,7 @@ internal fun TvSidebar(onLibraries: () -> Unit, onRefresh: () -> Unit, onLogout:
     spoilerUnlocked: Boolean = false, onLockSpoiler: () -> Unit = {}, onUpdate: (() -> Unit)? = {},
     onSearch: () -> Unit = {}, searchSelected: Boolean = false, onAppearance: () -> Unit = {},
     onLibraryOrder: (() -> Unit)? = null, appName: String = "SHYNIFLEX",
-    onServerConnection: (() -> Unit)? = null) {
+    onServerConnection: (() -> Unit)? = null, onWatchedCollections: (() -> Unit)? = null) {
     val fontScale = LocalDensity.current.fontScale
     val sidebarWidth = 216.dp + 64.dp * (fontScale - 1f).coerceIn(0f, 1f)
     // Keep focus indicators and headings inside the TV overscan-safe area.
@@ -188,6 +188,10 @@ internal fun TvSidebar(onLibraries: () -> Unit, onRefresh: () -> Unit, onLogout:
                     TvSidebarItem("라이브러리 순서", cinemaIcon(CinemaGlyph.Library), false, onLibraryOrder,
                         Modifier.testTag("sidebar-library-order"))
                 }
+                if (onWatchedCollections != null) item(key = "sidebar-watched-collections") {
+                    TvSidebarItem("시청 완료 컬렉션", cinemaIcon(CinemaGlyph.Library), false, onWatchedCollections,
+                        Modifier.testTag("sidebar-watched-collections"))
+                }
                 if (onUpdate != null) item(key = "sidebar-update") { TvSidebarItem("업데이트", cinemaIcon(CinemaGlyph.Update), false, onUpdate) }
                 item(key = "sidebar-account") { TvSidebarItem("계정", cinemaIcon(CinemaGlyph.Account), false, onLogout) }
             }
@@ -221,6 +225,8 @@ internal fun TvSidebar(onLibraries: () -> Unit, onRefresh: () -> Unit, onLogout:
             TvSidebarItem("화면 스타일", cinemaIcon(CinemaGlyph.Palette), false, onAppearance, Modifier.testTag("sidebar-appearance"))
             if (onLibraryOrder != null) TvSidebarItem("라이브러리 순서", cinemaIcon(CinemaGlyph.Library), false,
                 onLibraryOrder, Modifier.testTag("sidebar-library-order"))
+            if (onWatchedCollections != null) TvSidebarItem("시청 완료 컬렉션", cinemaIcon(CinemaGlyph.Library), false,
+                onWatchedCollections, Modifier.testTag("sidebar-watched-collections"))
             if (onUpdate != null) TvSidebarItem("업데이트", cinemaIcon(CinemaGlyph.Update), false, onUpdate)
             TvSidebarItem("계정", cinemaIcon(CinemaGlyph.Account), false, onLogout)
         }

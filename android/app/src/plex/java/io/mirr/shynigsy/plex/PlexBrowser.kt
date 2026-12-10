@@ -19,8 +19,12 @@ import androidx.compose.ui.unit.dp
 import io.mirr.shynigsy.data.*
 import io.mirr.shynigsy.isTelevision
 import io.mirr.shynigsy.ui.*
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
-private enum class BrowserMenu { LIBRARIES, MORE, APPEARANCE, ORDER, ACCOUNT, STUDY }
+private enum class BrowserMenu { LIBRARIES, MORE, APPEARANCE, ORDER, ACCOUNT, STUDY, COLLECTIONS }
 
 @Composable
 internal fun PlexBrowser(appName: String, model: PlexBrowseModel, play: (MediaItem, Boolean) -> Unit, onUpdate: () -> Unit) {
@@ -53,6 +57,16 @@ private fun PlexSessionBrowser(appName: String, model: PlexBrowseModel, play: (M
     val appearance = LocalCinemaAppearance.current
     var menu by rememberSaveable { mutableStateOf<BrowserMenu?>(null) }
     var watchItem by remember { mutableStateOf<MediaItem?>(null) }
+    val collectionStore = remember(context) { WatchedCollectionStore(context) }
+    var collectionSettings by remember(collectionStore) { mutableStateOf(collectionStore.read()) }
+    var collectionSaving by remember { mutableStateOf(false) }
+    var collectionError by remember { mutableStateOf<String?>(null) }
+    val collectionSaveScope = rememberCoroutineScope()
+    val openCollections: () -> Unit = {
+        collectionSettings = collectionStore.read()
+        collectionError = null
+        menu = BrowserMenu.COLLECTIONS
+    }
     val orders = remember(context) { LibraryOrderStore(context) }
     val scope = model.libraryOrderScope
     var orderRevision by remember(scope) { mutableIntStateOf(0) }
@@ -140,7 +154,8 @@ private fun PlexSessionBrowser(appName: String, model: PlexBrowseModel, play: (M
                     onUpdate = { close(); onUpdate() }, onSearch = { close(); if (!search) model.openSearch() }, searchSelected = search,
                     onAppearance = { close(); menu = BrowserMenu.APPEARANCE },
                     onLibraryOrder = orderAction?.let { action -> { close(); action() } }, appName = appName,
-                    onServerConnection = { close(); model.switchServer() })
+                    onServerConnection = { close(); model.switchServer() },
+                    onWatchedCollections = { close(); openCollections() })
             }, content = content)
             else MobilePullToRefresh(screenKey, model.busy, model::reload, content)
         }
@@ -152,8 +167,25 @@ private fun PlexSessionBrowser(appName: String, model: PlexBrowseModel, play: (M
         BrowserMenu.MORE -> MobileMoreMenu(false, { menu = null }, model::reload, { menu = BrowserMenu.APPEARANCE },
             onLibraryOrder = orderAction, onUpdate = onUpdate, onTvQrScan = null,
             onLogout = { menu = BrowserMenu.ACCOUNT }, onSpoilerAccess = null, onServerConnection = model::switchServer,
-            onLanguageStudy = { menu = BrowserMenu.STUDY })
+            onLanguageStudy = { menu = BrowserMenu.STUDY }, onWatchedCollections = openCollections)
         BrowserMenu.STUDY -> LanguageStudyPreferencesDialog(onDismiss = { menu = null })
+        BrowserMenu.COLLECTIONS -> CollectionSettingsDialog(collectionSettings, collectionSaving,
+            onSave = { settings ->
+                if (!collectionSaving) {
+                    collectionSaving = true
+                    collectionError = null
+                    collectionSaveScope.launch {
+                        try {
+                            collectionSettings = withContext(Dispatchers.IO) { collectionStore.save(settings) }
+                            menu = null
+                        } catch (cancel: CancellationException) {
+                            throw cancel
+                        } catch (_: Exception) {
+                            collectionError = "컬렉션 이름 설정을 저장하지 못했습니다. 다시 시도해 주세요."
+                        } finally { collectionSaving = false }
+                    }
+                }
+            }, onDismiss = { if (!collectionSaving) menu = null }, error = collectionError)
         BrowserMenu.APPEARANCE -> CinemaAppearanceSettings(appearance.backgroundArgb, { menu = null },
             { appearance.save(it); menu = null })
         BrowserMenu.ORDER -> if (scope != null) LibraryOrderDialog(libraries, false, order.isNotEmpty(),
