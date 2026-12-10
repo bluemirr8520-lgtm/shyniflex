@@ -47,7 +47,9 @@ class SuspendPlaybackRecoveryTest {
         val caught = runCatching {
             reconnectSuspendedPlaybackWithTiming({ true }, {}, 1_000) { calls++; throw failure }
         }.exceptionOrNull()
-        assertSame(failure, caught)
+        // Coroutine stack-trace recovery may copy an IOException across a suspension.
+        assertTrue(caught is IOException)
+        assertEquals(failure.message, caught?.message)
         assertEquals(4, calls)
     }
 
@@ -148,7 +150,8 @@ class SuspendPlaybackRecoveryTest {
         val caught = runCatching {
             reconnectSuspendedPlaybackWithTiming({ true }, {}, 1_000) { calls++; throw cancellation }
         }.exceptionOrNull()
-        assertSame(cancellation, caught)
+        assertTrue(caught is CancellationException)
+        assertEquals(cancellation.message, caught?.message)
         assertEquals(1, calls)
     }
 
