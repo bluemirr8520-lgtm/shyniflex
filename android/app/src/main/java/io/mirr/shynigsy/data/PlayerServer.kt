@@ -13,6 +13,9 @@ internal abstract class PlayerServer(val server: String, val token: String) {
     abstract suspend fun playbackNeighbors(spec: PlaybackSpec): PlaybackNeighbors
     open suspend fun continuousPlaybackNeighbors(spec: PlaybackSpec): PlaybackNeighbors = playbackNeighbors(spec)
     abstract suspend fun renewPlayback(spec: PlaybackSpec, positionMs: Long, audioStreamIndex: Int?): PlaybackSpec
+    /** A suspended connection may have lost its server-side playback authority. */
+    open suspend fun resumePlayback(spec: PlaybackSpec, positionMs: Long, audioStreamIndex: Int?): PlaybackSpec =
+        renewPlayback(spec, positionMs, audioStreamIndex)
     abstract suspend fun saveProgress(spec: PlaybackSpec, positionMs: Long, durationMs: Long, state: String,
         watchedMs: Long, completionEligible: Boolean)
     abstract suspend fun markPlaybackWatched(spec: PlaybackSpec)
@@ -35,6 +38,8 @@ internal class ShyniPlayerServer(server: String, token: String, deviceId: String
         audioStreamIndex: Int?, subtitleStreamIndex: Int?) = shyni.convertPlayback(spec, height, positionMs, audioStreamIndex)
     override suspend fun renewPlayback(spec: PlaybackSpec, positionMs: Long, audioStreamIndex: Int?) =
         shyni.renewPlayback(spec, positionMs, audioStreamIndex)
+    override suspend fun resumePlayback(spec: PlaybackSpec, positionMs: Long, audioStreamIndex: Int?) =
+        shyni.resumePlayback(spec, positionMs, audioStreamIndex)
     override suspend fun saveProgress(spec: PlaybackSpec, positionMs: Long, durationMs: Long, state: String,
         watchedMs: Long, completionEligible: Boolean) =
         shyni.saveProgress(spec, positionMs, durationMs, state, watchedMs, completionEligible)

@@ -44,8 +44,8 @@ android {
         manifestPlaceholders["plexAppLabel"] = if (isRenewedPlex) "PLEXMINI Renewed" else "@string/plex_app_name"
         minSdk = 26
         targetSdk = 36
-        versionCode = if (isPlex) 37 else 103
-        versionName = if (isPlex) "1.0.36" else "1.0.102"
+        versionCode = if (isPlex) 38 else 103
+        versionName = if (isPlex) "1.0.37" else "1.0.102"
         buildConfigField("boolean", "IS_PLEX", isPlex.toString())
         buildConfigField("String", "OPENSUBTITLES_API_KEY", "\"$subtitleApplicationKey\"")
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"

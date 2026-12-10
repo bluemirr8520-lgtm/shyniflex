@@ -284,7 +284,7 @@ class ShyniClient(
         currentCoroutineContext().ensureActive(); requireAuthorization()
         val decision = try {
             request("/playback/decision", decisionBody(item, current.partId).put("client_session_id", sessionId),
-                spoiler = true).objectValue()
+                spoiler = item.isSpoiler).objectValue()
         } catch (error: ApiException) {
             // The already-authorized exact episode file retains the same narrow
             // legacy recovery as ordinary playback; permission errors never fall through.
@@ -294,7 +294,7 @@ class ShyniClient(
         currentCoroutineContext().ensureActive(); requireAuthorization()
         val original = if (decision == null) {
             request("/stream-ticket/${current.partId}?library_view_id=${current.libraryId}&view_item_id=${current.viewItemId}",
-                JSONObject(), spoiler = true).objectValue().also {
+                JSONObject(), spoiler = item.isSpoiler).objectValue().also {
                 currentCoroutineContext().ensureActive(); requireAuthorization()
                 if (it.exactPositiveInt("library_view_id") != current.libraryId ||
                     it.exactPositiveInt("view_item_id") != current.viewItemId ||
@@ -308,11 +308,11 @@ class ShyniClient(
         if (decision != null && (selected?.exactPositiveInt("part_id") != current.partId ||
                 decision.exactPositiveInt("library_view_id") != current.libraryId ||
                 decision.exactPositiveInt("view_item_id") != current.viewItemId)) {
-            throw ApiException("스포일러 재생 파일이나 라이브러리 항목이 변경되었습니다.", 403)
+            throw ApiException("재생 파일이나 라이브러리 항목이 변경되었습니다.", 403)
         }
         val context = decision?.stringOrNull("playback_context_token")
         if (decision != null && (context == null || context == current.progressToken)) {
-            throw ApiException("새 스포일러 재생 권한을 확인하지 못했습니다.", 403)
+            throw ApiException("새 재생 권한을 확인하지 못했습니다.", 403)
         }
         val duration = current.durationMs.takeIf { it > 0 }
             ?: selected?.optLong("duration_ms")?.takeIf { it > 0 }
@@ -2545,6 +2545,37 @@ class ShyniClient(
             playbackTransport(current, if (maxHeight == null) null else "video", maxHeight, positionMs,
                 audioStreamIndex, requireAuthorization = authorization)
         }
+    }
+
+    /** A stopped/restored player obtains current authority before reopening its exact source. */
+    suspend fun resumePlayback(
+        current: PlaybackSpec,
+        positionMs: Long,
+        audioStreamIndex: Int? = current.selectedAudioStreamIndex,
+    ): PlaybackSpec {
+        val item = current.sourceItem
+        val url = runCatching { current.url.toHttpUrl() }.getOrNull()
+        if (item == null || !item.playable || item.id != current.itemId || item.libraryId != current.libraryId ||
+            item.viewItemId != current.viewItemId || current.itemId <= 0 || current.partId <= 0 ||
+            current.libraryId <= 0 || current.viewItemId?.let { it > 0 } != true || positionMs < 0 ||
+            (audioStreamIndex != null && audioStreamIndex < 0) || url == null || !sameOrigin(url) ||
+            url.encodedPath !in setOf("/stream/${current.partId}", "/transcode/${current.partId}",
+                "/transcode/music/${current.partId}")) {
+            throw ApiException("현재 재생 파일과 라이브러리 정보를 확인할 수 없습니다.", 403)
+        }
+        val authorize = playbackTransportAuthorization(current)
+        currentCoroutineContext().ensureActive(); authorize()
+        // Recheck current account/View/PIN authority without retrying the old context.
+        val (fresh, original) = reauthenticatedPlaybackSource(current, item, audioStreamIndex, authorize)
+        currentCoroutineContext().ensureActive(); authorize()
+        val resumed = renewPlayback(fresh, positionMs, audioStreamIndex, original, preserveSessionId = true)
+        currentCoroutineContext().ensureActive(); authorize()
+        if (resumed.partId != current.partId || resumed.itemId != current.itemId ||
+            resumed.libraryId != current.libraryId || resumed.viewItemId != current.viewItemId ||
+            resumed.sourceItem?.isSpoiler != item.isSpoiler) {
+            throw ApiException("재생 파일이나 라이브러리 항목이 변경되었습니다.", 403)
+        }
+        return resumed
     }
 
     /** Refresh the active delivery method; a retry must not silently restore the original. */
