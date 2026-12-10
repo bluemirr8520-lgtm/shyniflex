@@ -3,6 +3,8 @@ package io.mirr.shynigsy.plex
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.grid.*
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items as rowItems
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.*
@@ -47,8 +49,10 @@ internal fun PlexCinemaHome(appName: String, home: PlexPage.Home, model: PlexBro
 }
 
 @Composable
-internal fun PlexCatalog(shelf: PlexPage.Shelf, model: PlexBrowseModel, onWatch: (MediaItem) -> Unit) {
+internal fun PlexCatalog(shelf: PlexPage.Shelf, model: PlexBrowseModel, play: (MediaItem, Boolean) -> Unit,
+    onWatch: (MediaItem) -> Unit) {
     val tv = LocalContext.current.isTelevision()
+    val continuing = model.libraryContinue(shelf.library.id)
     val dataset = listOf(shelf.library.id, shelf.sort, shelf.contentType, shelf.watchFilter, shelf.query,
         shelf.startOffset, shelf.indexJumpRevision)
     val indexScope = listOf(model.artworkSession, shelf.library.id, shelf.contentType, shelf.watchFilter, shelf.query)
@@ -61,9 +65,12 @@ internal fun PlexCatalog(shelf: PlexPage.Shelf, model: PlexBrowseModel, onWatch:
             key(dataset) {
                 val grid = rememberLazyGridState()
                 var focused by rememberSaveable { mutableStateOf<Int?>(null) }
-                val target = focused?.takeIf { id -> shelf.items.any { it.id == id } } ?: shelf.items.firstOrNull()?.id
+                val restoredGridTarget = focused?.takeIf { id -> shelf.items.any { it.id == id } }
+                val focusContinue = restoredGridTarget == null && shelf.indexJumpRevision == 0 &&
+                    shelf.startOffset == 0 && continuing.isNotEmpty()
+                val target = if (focusContinue) null else restoredGridTarget ?: shelf.items.firstOrNull()?.id
                 var requested by remember { mutableStateOf(false) }
-                LaunchedEffect(tv, model.busy, target) {
+                LaunchedEffect(tv, model.busy, target, focusContinue) {
                     if (tv && !model.busy && !requested) {
                         withFrameNanos { }
                         requested = runCatching { initial.requestFocus() }.getOrDefault(false)
@@ -76,10 +83,13 @@ internal fun PlexCatalog(shelf: PlexPage.Shelf, model: PlexBrowseModel, onWatch:
                     verticalArrangement = Arrangement.spacedBy(18.dp), modifier = Modifier.weight(1f).fillMaxHeight().testTag("tv-library")) {
                     item(span = { GridItemSpan(maxLineSpan) }) {
                         Column {
+                            // Keep this inside the existing first header: grid pagination keeps its two-header geometry.
+                            if (continuing.isNotEmpty()) PlexLibraryContinueRow(continuing, model, play, onWatch,
+                                initialFocus = initial.takeIf { focusContinue })
                             PlexLibraryToolbar(shelf.library, shelf.sort, shelf.contentType, model.busy, false,
                                 onSort = { model.setLibraryOptions(sort = it) },
                                 onContentType = { model.setLibraryOptions(contentType = it) },
-                                firstControlModifier = if (target == null) Modifier.focusRequester(initial) else Modifier)
+                                firstControlModifier = if (!focusContinue && target == null) Modifier.focusRequester(initial) else Modifier)
                             CatalogFilters(shelf, model)
                         }
                     }
@@ -111,6 +121,31 @@ internal fun PlexCatalog(shelf: PlexPage.Shelf, model: PlexBrowseModel, onWatch:
             }
             LibraryTitleIndexRail(model.libraryIndex, model.busy, model::jumpLibraryIndex, model::retryLibraryIndex,
                 modifier = Modifier.width(if (tv) 44.dp else 40.dp).fillMaxHeight(), contentFocusRequester = initial)
+        }
+    }
+}
+
+@Composable
+private fun PlexLibraryContinueRow(items: List<MediaItem>, model: PlexBrowseModel,
+    play: (MediaItem, Boolean) -> Unit, onWatch: (MediaItem) -> Unit, initialFocus: FocusRequester? = null) {
+    val tv = LocalContext.current.isTelevision()
+    Column(Modifier.fillMaxWidth().padding(bottom = 14.dp).testTag("plex-library-continue"),
+        verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text("이어보기", style = MaterialTheme.typography.titleMedium)
+        LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            rowItems(items, key = { "${it.libraryId}:${it.id}" }) { item ->
+                Column(Modifier.width(if (tv) 208.dp else 180.dp)
+                    .testTag("plex-library-continue-${item.libraryId}-${item.id}")) {
+                    CinemaMediaCard(item, modifier = if (item.id == items.first().id && initialFocus != null)
+                        Modifier.focusRequester(initialFocus) else Modifier,
+                        wide = true, onClick = { play(item, false) },
+                        onWatchOptions = { onWatch(item) }) {
+                        PlexArtwork(item.thumbnail ?: item.poster, model, Modifier.fillMaxSize())
+                    }
+                    if (item.resumeMs > 0) Text("${timeLabel(item.resumeMs)}까지 시청",
+                        style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
         }
     }
 }
@@ -150,9 +185,11 @@ private fun CatalogFilters(shelf: PlexPage.Shelf, model: PlexBrowseModel) {
 @Composable
 internal fun PlexDetails(detail: PlexPage.Detail, model: PlexBrowseModel, play: (MediaItem, Boolean) -> Unit,
     onWatch: (MediaItem) -> Unit) {
-    val discovery = rememberPlexDiscovery(detail.item, detail.cast, model)
+    val discovery = rememberPlexDiscovery(detail.item, detail.cast, model,
+        ready = !model.busy && !detail.childrenLoading)
     CompactDetailContent(MediaDetails(detail.item, detail.children, detail.seasons, detail.selectedSeasonId, detail.cast),
         versions = detail.versions, selectedPartId = detail.selectedPartId, busy = model.busy, error = model.error,
+        childrenLoading = model.busy || detail.childrenLoading,
         spoilerUnlocked = false, onPlay = play, onOpenItem = model::openItem, onSelectSeason = model::selectSeason,
         onSelectVersion = model::selectVersion, onWatchOptions = onWatch, onWatchedChange = model::setWatched,
         artwork = { item, modifier -> PlexMediaArtwork(item, model, modifier) }, overviewFirst = true,

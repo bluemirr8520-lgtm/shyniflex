@@ -1,7 +1,10 @@
 package io.mirr.shynigsy.data
 
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.withContext
 import okhttp3.Call
 import okhttp3.Callback
 import okhttp3.HttpUrl
@@ -100,7 +103,7 @@ class PlexClient(server: String, token: String, deviceId: String) {
         val transport = when {
             method == "PUT" -> collectionHttp
             playbackControl -> controlHttp
-            playbackPreparation -> playbackHttp
+            playbackPreparation || currentCoroutineContext()[PlexInteractiveRequest.Key] != null -> playbackHttp
             else -> http
         }
         val call = transport.newCall(request)
@@ -171,12 +174,14 @@ class PlexClient(server: String, token: String, deviceId: String) {
         val personPath = personSearch?.path
         if (personPath != null) query.remove("title")
         val container = request(personPath ?: "/library/sections/${library.id}/all", query)
-        val rows = container.rows("Metadata")
-        val items = rows.mapNotNull { mediaItem(it, library.id) }
-        val count = container.optInt("size", rows.size)
-        val end = offset + count
-        val total = container.optInt("totalSize", if (count == limit && container.has("offset")) end + 1 else end)
-        return PlexLibraryPage(items, total, end, personSearchIncomplete = personSearch?.incomplete == true)
+        return withContext(Dispatchers.Default) {
+            val rows = container.rows("Metadata")
+            val items = rows.mapNotNull { mediaItem(it, library.id) }
+            val count = container.optInt("size", rows.size)
+            val end = offset + count
+            val total = container.optInt("totalSize", if (count == limit && container.has("offset")) end + 1 else end)
+            PlexLibraryPage(items, total, end, personSearchIncomplete = personSearch?.incomplete == true)
+        }
     }
 
     /** PMS supplies counts for the entire authorized catalog, without downloading its media rows. */
@@ -299,14 +304,17 @@ class PlexClient(server: String, token: String, deviceId: String) {
         var offset = 0
         while (true) {
             val container = request("/library/metadata/$id/children", paging(offset, limit) + ("includeMedia" to "1"))
-            val rows = container.rows("Metadata")
+            val (rowCount, items) = withContext(Dispatchers.Default) {
+                val rows = container.rows("Metadata")
+                rows.size to rows.mapNotNull { mediaItem(it, libraryId) }
+            }
             val previous = result.size
-            rows.mapNotNull { mediaItem(it, libraryId) }.forEach { result[it.id] = it }
-            offset += rows.size
-            if (rows.isEmpty() || result.size == previous) break
+            items.forEach { result[it.id] = it }
+            offset += rowCount
+            if (rowCount == 0 || result.size == previous) break
             val total = container.indexOrNull("totalSize")
             if (total != null && offset >= total) break
-            if (total == null && rows.size < limit) break
+            if (total == null && rowCount < limit) break
         }
         return result.values.toList()
     }
@@ -336,8 +344,10 @@ class PlexClient(server: String, token: String, deviceId: String) {
             it.optString("hubIdentifier") == "home.continue" || it.optString("context") == "hub.home.continue" ||
                 it.optString("key").substringBefore('?').trimEnd('/').endsWith("/continueWatching")
         } ?: hubs.singleOrNull()
-        return (hub ?: container).rows("Metadata").mapNotNull { mediaItem(it, 0) }
-            .filter { it.playable }.distinctBy { it.id }
+        return withContext(Dispatchers.Default) {
+            (hub ?: container).rows("Metadata").mapNotNull { mediaItem(it, 0) }
+                .filter { it.playable }.distinctBy { it.id }
+        }
     }
 
     suspend fun search(query: String, libraries: List<Library>? = null): List<MediaItem> =
@@ -363,9 +373,13 @@ class PlexClient(server: String, token: String, deviceId: String) {
         return row
     }
 
-    suspend fun detail(item: MediaItem): MediaItem =
-        mediaItem(metadata(item.id), item.libraryId)?.withListedEpisodeContext(item)
-            ?: throw IOException("작품 정보를 읽지 못했습니다.")
+    suspend fun detail(item: MediaItem): MediaItem {
+        val row = metadata(item.id)
+        return withContext(Dispatchers.Default) {
+            mediaItem(row, item.libraryId)?.withListedEpisodeContext(item)
+                ?: throw IOException("작품 정보를 읽지 못했습니다.")
+        }
+    }
 
     private fun MediaItem.withListedEpisodeContext(listed: MediaItem): MediaItem {
         if (type != "episode" || listed.type != type || id != listed.id || libraryId != listed.libraryId ||
@@ -378,18 +392,21 @@ class PlexClient(server: String, token: String, deviceId: String) {
 
     suspend fun itemInfo(item: MediaItem): PlexItemInfo {
         val row = metadata(item.id)
-        val updated = mediaItem(row, item.libraryId)?.withListedEpisodeContext(item)
-            ?: throw IOException("작품 정보를 읽지 못했습니다.")
-        val versions = playbackVersions(row.rows("Media")).values.map { media ->
-            val part = media.rows("Part").first()
-            val resolution = media.stringOrNull("videoResolution")?.let {
-                when { it.equals("4k", true) -> "2160p"; it.all(Char::isDigit) -> "${it}p"; else -> it }
-            } ?: media.intOrNull("height")?.let { "${it}p" }
-            MediaVersion(part.getInt("id"), resolution ?: "원본", resolution, media.stringOrNull("videoCodec"),
-                media.stringOrNull("audioCodec"), part.optLong("size").takeIf { it > 0 },
-                media.optLong("bitrate").takeIf { it > 0 }?.times(1000), updated.id)
+        return withContext(Dispatchers.Default) {
+            val resolved = playbackVersions(row.rows("Media"))
+            val updated = mediaItem(row, item.libraryId, resolved)?.withListedEpisodeContext(item)
+                ?: throw IOException("작품 정보를 읽지 못했습니다.")
+            val versions = resolved.values.map { media ->
+                val part = media.rows("Part").first()
+                val resolution = media.stringOrNull("videoResolution")?.let {
+                    when { it.equals("4k", true) -> "2160p"; it.all(Char::isDigit) -> "${it}p"; else -> it }
+                } ?: media.intOrNull("height")?.let { "${it}p" }
+                MediaVersion(part.getInt("id"), resolution ?: "원본", resolution, media.stringOrNull("videoCodec"),
+                    media.stringOrNull("audioCodec"), part.optLong("size").takeIf { it > 0 },
+                    media.optLong("bitrate").takeIf { it > 0 }?.times(1000), updated.id)
+            }
+            PlexItemInfo(updated, versions, plexCast(row, this@PlexClient), plexFiles(row))
         }
-        return PlexItemInfo(updated, versions, plexCast(row, this), plexFiles(row))
     }
 
     private fun isPlayableVersion(version: JSONObject): Boolean {
@@ -514,7 +531,10 @@ class PlexClient(server: String, token: String, deviceId: String) {
         return tracks.any { list -> list.isEmpty() || list.any { it.stringOrNull("codec") == null } }
     }
 
-    internal fun mediaItem(row: JSONObject, libraryId: Int): MediaItem? {
+    internal fun mediaItem(row: JSONObject, libraryId: Int): MediaItem? =
+        mediaItem(row, libraryId, null)
+
+    private fun mediaItem(row: JSONObject, libraryId: Int, resolved: VersionSet?): MediaItem? {
         val id = row.intOrNull("ratingKey") ?: return null
         val type = row.optString("type").takeIf { it in videoTypes } ?: return null
         val index = row.indexOrNull("index")
@@ -529,7 +549,7 @@ class PlexClient(server: String, token: String, deviceId: String) {
             else -> null
         }
         val media = row.rows("Media")
-        val playableVersion = playbackVersions(media).values.firstOrNull()
+        val playableVersion = (resolved ?: playbackVersions(media)).values.firstOrNull()
         val partId = playableVersion?.rows("Part")?.first()?.intOrNull("id")
         val displayVersion = playableVersion ?: media.firstOrNull { !it.has("Part") }
         val markers = row.rows("Marker").mapNotNull {
@@ -572,7 +592,10 @@ class PlexClient(server: String, token: String, deviceId: String) {
 
     suspend fun playback(item: MediaItem, selectedPartId: Int? = null): PlaybackSpec {
         val row = metadata(item.id, playbackPreparation = true)
-        return originalPlayback(row, item, selectVersion(row.rows("Media"), selectedPartId))
+        return withContext(Dispatchers.Default) {
+            val resolved = playbackVersions(row.rows("Media"))
+            originalPlayback(row, item, selectVersion(resolved, selectedPartId), resolved)
+        }
     }
 
     /** One fresh authenticated snapshot belongs only to this start, including its data-saving decision. */
@@ -580,16 +603,20 @@ class PlexClient(server: String, token: String, deviceId: String) {
         network: () -> PlaybackNetwork, requireCurrent: () -> Unit = {}): PlaybackSpec {
         val row = metadata(item.id, playbackPreparation = true)
         requireCurrent()
-        val original = originalPlayback(row, item, selectVersion(row.rows("Media"), selectedPartId))
+        val (original, resolved) = withContext(Dispatchers.Default) {
+            val resolved = playbackVersions(row.rows("Media"))
+            originalPlayback(row, item, selectVersion(resolved, selectedPartId), resolved) to resolved
+        }
+        requireCurrent()
         val prepared = original.copy(resumeMs = if (fromStart) 0L else original.resumeMs)
         return applyPlaybackNetworkQuality(prepared, network()) { source, height, position ->
             requireCurrent()
-            convertPlaybackFromMetadata(source, height, position, source.selectedAudioStreamIndex, null, row)
+            convertPlaybackFromMetadata(source, height, position, source.selectedAudioStreamIndex, null, row,
+                resolved, requireCurrent)
         }
     }
 
-    private fun selectVersion(versions: List<JSONObject>, selectedPartId: Int?): JSONObject {
-        val resolved = playbackVersions(versions)
+    private fun selectVersion(resolved: VersionSet, selectedPartId: Int?): JSONObject {
         val selected = resolved.values.firstOrNull { version ->
             selectedPartId == null || version.rows("Part").any { it.intOrNull("id") == selectedPartId }
         } ?: throw IOException(when {
@@ -601,8 +628,9 @@ class PlexClient(server: String, token: String, deviceId: String) {
         return selected
     }
 
-    private fun originalPlayback(row: JSONObject, item: MediaItem, media: JSONObject, audioIndex: Int? = null): PlaybackSpec {
-        val selected = mediaItem(row, item.libraryId)?.withListedEpisodeContext(item)?.takeIf { it.playable }
+    private fun originalPlayback(row: JSONObject, item: MediaItem, media: JSONObject, resolved: VersionSet,
+        audioIndex: Int? = null): PlaybackSpec {
+        val selected = mediaItem(row, item.libraryId, resolved)?.withListedEpisodeContext(item)?.takeIf { it.playable }
             ?: throw IOException("이 작품은 재생할 수 없습니다.")
         val parts = media.rows("Part")
         val part = parts.first()
@@ -663,13 +691,17 @@ class PlexClient(server: String, token: String, deviceId: String) {
     }
 
     private suspend fun convertPlaybackFromMetadata(spec: PlaybackSpec, height: Int?, positionMs: Long,
-        audioIndex: Int?, subtitleIndex: Int?, row: JSONObject): PlaybackSpec {
+        audioIndex: Int?, subtitleIndex: Int?, row: JSONObject, resolved: VersionSet? = null,
+        requireCurrent: () -> Unit = {}): PlaybackSpec {
         val source = spec.sourceItem?.takeIf { it.id == spec.itemId && row.intOrNull("ratingKey") == it.id }
             ?: throw ApiException("재생 중인 Plex 항목을 확인할 수 없습니다.")
         val profile = height?.let { plexResolution(it) }
         val versions = row.rows("Media")
-        val media = selectVersion(versions, spec.partId)
-        val original = originalPlayback(row, source, media, audioIndex)
+        val (media, original) = withContext(Dispatchers.Default) {
+            val freshVersions = resolved ?: playbackVersions(versions)
+            val media = selectVersion(freshVersions, spec.partId)
+            media to originalPlayback(row, source, media, freshVersions, audioIndex)
+        }
         val position = positionMs.coerceIn(0, original.durationMs.takeIf { it > 0 } ?: Long.MAX_VALUE)
         val current = original.copy(resumeMs = position, sessionId = spec.sessionId ?: original.sessionId,
             qualitySelectionExplicit = spec.qualitySelectionExplicit)
@@ -711,6 +743,7 @@ class PlexClient(server: String, token: String, deviceId: String) {
                 "add-transcode-target(type=videoProfile&context=streaming&protocol=http&container=mkv&videoCodec=h264&audioCodec=aac&subtitleCodec=srt,ass,pgs,vobsub&replace=true)",
         )
         selectedAudio?.intOrNull("id")?.let { params["audioStreamID"] = it.toString() }
+        requireCurrent()
         val decision = try { request("/video/:/transcode/universal/decision", params, playbackPreparation = true) }
             catch (error: PlexRequestException) { throw ApiException(error.message ?: "Plex 서버가 변환을 거부했습니다.", error.status) }
         val general = decision.optInt("generalDecisionCode")

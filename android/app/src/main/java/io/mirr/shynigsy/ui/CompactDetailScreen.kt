@@ -147,6 +147,7 @@ internal fun CompactDetailContent(
     onBack: (() -> Unit)? = null,
     onRefreshDetail: (() -> Unit)? = null,
     ratingScope: String? = null,
+    childrenLoading: Boolean = busy,
     backdropArtwork: @Composable (MediaItem, Modifier) -> Unit = artwork,
 ) {
     val item = detail.item
@@ -163,6 +164,7 @@ internal fun CompactDetailContent(
             hasDiscovery = detail.castMembers.isNotEmpty() || frame?.let {
                 it.relatedItems.isNotEmpty() || it.relatedLoading || it.relatedError != null
             } == true,
+            childrenLoading = childrenLoading,
         ) {
             DetailDiscoverySections(item, detail.castMembers, frame, libraries, spoilerUnlocked, busy,
                 onSelectActor, onOpenItem, onWatchOptions, onRetryRelated, artwork, portrait,
@@ -334,8 +336,8 @@ internal fun CompactDetailContent(
                         onWatchedChange = onWatchedChange)
                 }
                 if (children.isEmpty()) item(key = "episode-status") {
-                    Text(if (busy) "회차를 불러오는 중입니다" else "표시할 회차가 없습니다", fontSize = 12.sp,
-                        modifier = Modifier.testTag(if (busy) "compact-episodes-loading" else "compact-episodes-empty"))
+                    Text(if (childrenLoading) "회차를 불러오는 중입니다" else "표시할 회차가 없습니다", fontSize = 12.sp,
+                        modifier = Modifier.testTag(if (childrenLoading) "compact-episodes-loading" else "compact-episodes-empty"))
                 }
             }
             if (item.playable && fileInformation != null) item(key = "file-information") { fileInformation() }

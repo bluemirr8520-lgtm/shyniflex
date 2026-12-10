@@ -174,6 +174,8 @@ class NativePlayerActivity : AppCompatActivity() {
     private lateinit var seriesSubtitles: SeriesSubtitlePreferences
     private var deferredSubtitlePreference: SubtitleTrack? = null
     private var playbackFirstFrameReported = false
+    private var playbackFirstPlayReported = false
+    private var playbackOpenDiagnostics: ExoPlaybackOpenDiagnostics? = null
     private var subtitleDialog: AlertDialog? = null
     private var tvSubtitlePositionDialog: TvSubtitlePositionDialog? = null
     private var subtitleSelectionRevision = 0
@@ -1202,6 +1204,9 @@ class NativePlayerActivity : AppCompatActivity() {
         diagnosticStartedAt = SystemClock.elapsedRealtime()
         lastDiagnosticAt = 0L
         playbackFirstFrameReported = false
+        playbackFirstPlayReported = false
+        playbackOpenDiagnostics = if (spec.sourceItem?.isSpoiler == false)
+            ExoPlaybackOpenDiagnostics(spec.sourceContainer, { Log.i("ShyniflexPlayback", it) }) else null
         playerView.visibility = View.VISIBLE
         errorPanel.getChildAt(1).apply { visibility = View.VISIBLE; isEnabled = true }
         completionGate().seek(lastPosition)
@@ -1276,9 +1281,14 @@ class NativePlayerActivity : AppCompatActivity() {
                 // Keep its logs off; this activity reports only sanitized error codes.
                 androidx.media3.common.util.Log.setLogLevel(androidx.media3.common.util.Log.LOG_LEVEL_OFF)
                 val http = ExoPlaybackHttpTransport.client
-                val data = DefaultDataSource.Factory(this, OkHttpDataSource.Factory(http).setDefaultRequestProperties(headers))
+                val network = playbackOpenDiagnostics?.dataSourceFactory(http, headers)
+                    ?: OkHttpDataSource.Factory(http).setDefaultRequestProperties(headers)
+                val data = DefaultDataSource.Factory(this, network)
                 // The source may contain SRT even if the server omitted its row.
-                val subripSeek = if (!spec.isServerConversion) MatroskaSubripSeek() else null
+                val subripSeek = if (!spec.isServerConversion) MatroskaSubripSeek(
+                    initialTextRequested = subtitlesEnabled && externalSubtitleId == null &&
+                        localSubtitleActiveId == null && !(manualExo && manualIgnoreText && preparedEmbedded != null),
+                ) else null
                 matroskaSubripSeek = subripSeek
                 val mediaSource = if (subripSeek == null) DefaultMediaSourceFactory(data)
                     else DefaultMediaSourceFactory(data, subripSeek.extractors())
@@ -1288,6 +1298,7 @@ class NativePlayerActivity : AppCompatActivity() {
                         ExoPictureRenderersFactory(this@NativePlayerActivity, passthrough)
                     else ExoAudioRenderersFactory(this@NativePlayerActivity, passthrough))
                 }.setMediaSourceFactory(mediaSource)
+                    .setLoadControl(exoPlaybackLoadControl())
                     .setHandleAudioBecomingNoisy(true).build().apply {
                         initializingExo = this
                         setAudioAttributes(AudioAttributes.DEFAULT, true)
@@ -1501,6 +1512,12 @@ class NativePlayerActivity : AppCompatActivity() {
             override fun onIsPlayingChanged(isPlaying: Boolean) {
                 if (player !== created) return
                 if (mpvProbePending) return
+                if (isPlaying && !playbackFirstPlayReported) {
+                    playbackFirstPlayReported = true
+                    if (spec.sourceItem?.isSpoiler == false) Log.i("ShyniflexPlayback",
+                        "stage=first_play engine=${if (created is ExoPlayer) "exo" else "mpv"}" +
+                            " elapsed_ms=${(SystemClock.elapsedRealtime() - diagnosticStartedAt).coerceAtLeast(0)}")
+                }
                 if (!isPlaying) capturePosition()
                 settleWatchTime(visible && isPlaying)
                 if (prepared && !isPlaying && !gestures.isSeekGestureActive && !refreshing && !exiting) enqueueProgress("paused")

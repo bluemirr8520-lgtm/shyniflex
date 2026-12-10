@@ -24,6 +24,7 @@ import io.mirr.shynigsy.data.MediaItem
 import io.mirr.shynigsy.data.PlaybackSpec
 import io.mirr.shynigsy.data.currentPlaybackNetwork
 import io.mirr.shynigsy.data.PlexClient
+import io.mirr.shynigsy.data.PlexInteractiveRequest
 import io.mirr.shynigsy.data.PlexCollectionOwnership
 import io.mirr.shynigsy.data.PlexCollectionUpdates
 import io.mirr.shynigsy.data.SessionStore
@@ -66,7 +67,8 @@ internal sealed interface PlexPage {
     data class Detail(val item: MediaItem, val children: List<MediaItem> = emptyList(),
         val seasons: List<MediaItem> = emptyList(), val selectedSeasonId: Int? = null,
         val versions: List<MediaVersion> = emptyList(), val selectedPartId: Int? = null,
-        val cast: List<CastMember> = emptyList(), val files: List<MediaFileInfo> = emptyList()) : PlexPage
+        val cast: List<CastMember> = emptyList(), val files: List<MediaFileInfo> = emptyList(),
+        val childrenLoading: Boolean = false) : PlexPage
 }
 
 internal class PlexBrowseModel(application: Application) : AndroidViewModel(application) {
@@ -99,6 +101,8 @@ internal class PlexBrowseModel(application: Application) : AndroidViewModel(appl
     private val history = mutableListOf<PlexPage>()
     private var client: PlexClient? = null
     private var request: Job? = null
+    private var requestRevision = 0L
+    private var interruptibleShelfRead = false
     private var ongoingRequest: Job? = null
     private var heroRequest: Job? = null
     private var selectedHeroId: Int? = null
@@ -106,6 +110,7 @@ internal class PlexBrowseModel(application: Application) : AndroidViewModel(appl
     private var recentGeneration = 0L
     private var home: PlexPage.Home? by mutableStateOf(null)
     val libraries: List<Library> get() = home?.libraries.orEmpty()
+    fun libraryContinue(libraryId: Int): List<MediaItem> = plexLibraryContinue(home?.ongoing.orEmpty(), libraryId)
     var libraryOrderScope: String? by mutableStateOf(null)
         private set
     private var launchedItem: MediaItem? = null
@@ -197,7 +202,7 @@ internal class PlexBrowseModel(application: Application) : AndroidViewModel(appl
         PlexCollectionUpdates.invalidateAccount()
         dismissLibraryIndex()
         stopVisibleSync()
-        request?.cancel()
+        cancelRequest()
         ongoingRequest?.cancel()
         recentRequest?.cancel()
         playbackRefresh?.cancel()
@@ -218,8 +223,12 @@ internal class PlexBrowseModel(application: Application) : AndroidViewModel(appl
 
     fun headersFor(url: String) = client?.headersFor(url).orEmpty()
 
-    suspend fun actorWorks(actor: CastMember): ActorWorks =
-        client?.actorLibraryWorks(actor, libraries) ?: ActorWorks(emptyList())
+    suspend fun actorWorks(actor: CastMember, interactive: Boolean = false): ActorWorks {
+        val active = client ?: return ActorWorks(emptyList())
+        val scope = libraries
+        return if (interactive) withContext(PlexInteractiveRequest) { active.actorLibraryWorks(actor, scope) }
+            else active.actorLibraryWorks(actor, scope)
+    }
 
     private fun showHome(active: PlexClient, libraries: List<Library>) {
         dismissLibraryIndex()
@@ -248,7 +257,7 @@ internal class PlexBrowseModel(application: Application) : AndroidViewModel(appl
         val current = home ?: return
         dismissLibraryIndex()
         stopVisibleSync()
-        request?.cancel()
+        cancelRequest()
         history.clear()
         page = current
         busy = false
@@ -298,12 +307,13 @@ internal class PlexBrowseModel(application: Application) : AndroidViewModel(appl
         if (history.isEmpty()) return
         dismissLibraryIndex()
         stopVisibleSync()
-        request?.cancel()
+        cancelRequest()
         busy = false
         error = null
         page = history.removeAt(history.lastIndex)
         prepareLibraryIndex()
         if ((page as? PlexPage.Shelf)?.needsRefresh == true) reload()
+        else if ((page as? PlexPage.Detail)?.childrenLoading == true) reload()
     }
 
     fun playerReturned(returned: MediaItem?) {
@@ -331,6 +341,12 @@ internal class PlexBrowseModel(application: Application) : AndroidViewModel(appl
         playbackRefresh = viewModelScope.launch {
             PlaybackCompletionSignals.progressWriters.first { it == 0 }
             if (client !== active) return@launch
+            // A continue-row tap can preempt an unfinished shelf request.
+            (page as? PlexPage.Shelf)?.takeIf { it.needsRefresh }?.let { interrupted ->
+                runRequest(interruptibleShelfRead = true) { page = refreshPlexShelfPrefix(interrupted) { shelf, append, limit ->
+                    readShelf(active, shelf, append, limit)
+                } }
+            }
             // The continue hub is independent of season/detail hydration. Let it update
             // immediately after final writes drain, even when a large season is slow.
             refreshOngoing()
@@ -389,9 +405,16 @@ internal class PlexBrowseModel(application: Application) : AndroidViewModel(appl
         val current = page as? PlexPage.Detail ?: return
         val active = client ?: return
         if (current.seasons.none { it.id == season.id } || current.selectedSeasonId == season.id) return
-        val next = current.copy(selectedSeasonId = season.id, children = emptyList())
+        val next = current.copy(selectedSeasonId = season.id, children = emptyList(), childrenLoading = true)
         page = next
-        runRequest { page = next.copy(children = active.children(season)) }
+        runRequest(blocking = false) {
+            val revision = requestRevision
+            val children = active.children(season)
+            currentCoroutineContext().ensureActive()
+            val shown = page as? PlexPage.Detail
+            if (revision == requestRevision && active === client && detailRequestMatches(next, shown))
+                page = shown!!.copy(children = children, childrenLoading = false)
+        }
     }
 
     fun selectVersion(partId: Int?) {
@@ -409,6 +432,7 @@ internal class PlexBrowseModel(application: Application) : AndroidViewModel(appl
     fun setWatched(item: MediaItem, watched: Boolean) {
         val active = client ?: return
         if (busy || !(item.playable || item.type in setOf("show", "season"))) return
+        val interruptedDetail = (page as? PlexPage.Detail)?.takeIf { it.childrenLoading }
         playbackRefresh?.cancel()
         ongoingRequest?.cancel()
         PlaybackCompletionSignals.invalidateForManualChoice(libraryOrderScope, item)
@@ -448,6 +472,7 @@ internal class PlexBrowseModel(application: Application) : AndroidViewModel(appl
             for (parent in parents.distinctBy { it.id }) updateCachedItems(listOf(active.detail(parent)))
             val shelf = page as? PlexPage.Shelf
             if (shelf != null && shelf.watchFilter != LibraryWatchFilter.ALL) page = readShelf(active, shelf, false)
+            if (interruptedDetail != null && detailRequestMatches(interruptedDetail, page as? PlexPage.Detail)) reload()
         }
     }
 
@@ -468,22 +493,42 @@ internal class PlexBrowseModel(application: Application) : AndroidViewModel(appl
             }
             is PlexPage.Search -> if (current.query.isNotBlank()) search(current.query)
             is PlexPage.Detail -> runRequest {
+                val revision = requestRevision
+                fun currentDetail(): PlexPage.Detail? = (page as? PlexPage.Detail)?.takeIf {
+                    revision == requestRevision && active === client && detailRequestMatches(current, it)
+                }
                 val info = active.itemInfo(current.item)
+                currentCoroutineContext().ensureActive()
+                if (currentDetail() == null) return@runRequest
                 val details = current.copy(item = info.item, versions = info.versions, cast = info.cast, files = info.files,
                     selectedPartId = current.selectedPartId?.takeIf { id -> info.versions.any { it.partId == id } }
-                        ?: info.versions.firstOrNull()?.partId)
+                        ?: info.versions.firstOrNull()?.partId, childrenLoading = info.item.type in setOf("show", "season"))
                 page = details
                 updateCachedItems(listOf(info.item))
+                busy = false
                 if (info.item.type == "show") {
                     val seasons = active.children(info.item)
+                    currentCoroutineContext().ensureActive()
+                    val shown = currentDetail() ?: return@runRequest
                     val resume = home?.ongoing?.firstOrNull { it.showId == info.item.id }
                     val selected = seasons.firstOrNull { it.id == current.selectedSeasonId } ?:
                         seasons.firstOrNull { it.seasonNumber == resume?.seasonNumber } ?:
                         seasons.firstOrNull { (it.seasonNumber ?: 0) > 0 } ?: seasons.firstOrNull()
-                    val overview = details.copy(seasons = seasons, selectedSeasonId = selected?.id)
+                    val overview = shown.copy(seasons = seasons, selectedSeasonId = selected?.id,
+                        childrenLoading = selected != null)
                     page = overview
-                    if (selected != null) page = overview.copy(children = active.children(selected))
-                } else if (info.item.type == "season") page = details.copy(children = active.children(info.item))
+                    if (selected != null) {
+                        val children = active.children(selected)
+                        currentCoroutineContext().ensureActive()
+                        val latest = page as? PlexPage.Detail
+                        if (revision == requestRevision && active === client && detailRequestMatches(overview, latest))
+                            page = latest!!.copy(children = children, childrenLoading = false)
+                    }
+                } else if (info.item.type == "season") {
+                    val children = active.children(info.item)
+                    currentCoroutineContext().ensureActive()
+                    currentDetail()?.let { page = it.copy(children = children, childrenLoading = false) }
+                }
             }
         }
     }
@@ -581,7 +626,7 @@ internal class PlexBrowseModel(application: Application) : AndroidViewModel(appl
     }
 
     private fun loadShelf(active: PlexClient, shelf: PlexPage.Shelf, append: Boolean) =
-        runRequest { page = readShelf(active, shelf, append) }
+        runRequest(interruptibleShelfRead = true) { page = readShelf(active, shelf, append) }
 
     private suspend fun readShelf(active: PlexClient, shelf: PlexPage.Shelf, append: Boolean,
         limit: Int = 60): PlexPage.Shelf {
@@ -804,27 +849,44 @@ internal class PlexBrowseModel(application: Application) : AndroidViewModel(appl
     suspend fun playback(item: MediaItem, fromStart: Boolean): Pair<String, PlaybackSpec>? {
         val active = client ?: return null
         val source = page
-        if (busy || !item.playable) return null
+        val sourceShelf = source as? PlexPage.Shelf
+        val continueItem = sourceShelf?.let { shelf -> libraryContinue(shelf.library.id)
+            .firstOrNull { samePlexContinueItem(it, item) } }
+        val canInterruptRead = continueItem != null && interruptibleShelfRead && request?.isActive == true
+        if ((busy && !canInterruptRead) || !item.playable) return null
         val sourceDetail = source as? PlexPage.Detail
         val available = when (source) {
             is PlexPage.Home -> (source.ongoing + source.recent).any { it.id == item.id }
             is PlexPage.Detail -> source.item.id == item.id || source.children.any { it.id == item.id }
+            is PlexPage.Shelf -> continueItem != null
             else -> false
         }
         if (!available) return null
+        if (sourceShelf != null && canInterruptRead) page = sourceShelf.copy(needsRefresh = true)
+        cancelRequest()
+        (page as? PlexPage.Detail)?.let { page = it.copy(childrenLoading = false) }
         stopVisibleSync()
-        fun current() = active === client && if (sourceDetail == null) page is PlexPage.Home
-            else (page as? PlexPage.Detail)?.item?.id == sourceDetail.item.id
+        val preparationRevision = requestRevision
+        fun ownsPreparation() = preparationRevision == requestRevision && active === client
+        fun current() = ownsPreparation() && when {
+            sourceShelf != null -> (page as? PlexPage.Shelf)?.library?.id == sourceShelf.library.id &&
+                libraryContinue(sourceShelf.library.id).any { samePlexContinueItem(it, item) }
+            sourceDetail != null -> (page as? PlexPage.Detail)?.let {
+                samePlexContinueItem(it.item, sourceDetail.item) } == true
+            else -> page is PlexPage.Home
+        }
         busy = true
         error = null
+        var prepared = false
         return try {
-            val spec = active.preparePlayback(item, sourceDetail?.takeIf { it.item.id == item.id }?.selectedPartId,
+            val spec = active.preparePlayback(continueItem ?: item, sourceDetail?.takeIf { it.item.id == item.id }?.selectedPartId,
                 fromStart, { currentPlaybackNetwork(getApplication()) }) {
                 if (!current()) throw CancellationException("Playback source changed")
             }
             currentCoroutineContext().ensureActive()
             if (!current()) return null
             launchedItem = spec.sourceItem ?: item
+            prepared = true
             active.server to spec.copy(
                 headers = emptyMap(), subtitles = spec.subtitles.map { it.copy(headers = emptyMap()) },
             )
@@ -833,21 +895,53 @@ internal class PlexBrowseModel(application: Application) : AndroidViewModel(appl
         } catch (failure: Exception) {
             if (current()) error = readableError(failure)
             null
-        } finally { if (current()) busy = false }
+        } finally {
+            if (ownsPreparation()) {
+                busy = false
+                // Failed or invalidated preparation never returns through the player Activity.
+                if (!prepared) (page as? PlexPage.Shelf)?.takeIf { it.needsRefresh }?.let { interrupted ->
+                    val preparationError = error
+                    runRequest(interruptibleShelfRead = true) {
+                        page = refreshPlexShelfPrefix(interrupted) { shelf, append, limit ->
+                            readShelf(active, shelf, append, limit)
+                        }
+                        error = preparationError
+                    }
+                }
+            }
+        }
     }
 
-    private fun runRequest(action: suspend () -> Unit) {
+    private fun cancelRequest() {
+        requestRevision++
+        request?.cancel()
+        request = null
+        interruptibleShelfRead = false
+    }
+
+    private fun runRequest(blocking: Boolean = true, interruptibleShelfRead: Boolean = false,
+        action: suspend () -> Unit) {
         prepareLibraryIndex()
         stopVisibleSync()
-        request?.cancel()
+        cancelRequest()
+        val revision = requestRevision
+        this.interruptibleShelfRead = interruptibleShelfRead
         error = null
-        busy = true
+        busy = blocking
         request = viewModelScope.launch {
-            try { action(); busy = false } catch (cancel: CancellationException) {
+            try {
+                withContext(PlexInteractiveRequest) { action() }
+                if (revision == requestRevision) busy = false
+            } catch (cancel: CancellationException) {
                 throw cancel
             } catch (failure: Exception) {
-                error = readableError(failure)
-                busy = false
+                if (revision == requestRevision) {
+                    error = readableError(failure)
+                    busy = false
+                    (page as? PlexPage.Detail)?.let { page = it.copy(childrenLoading = false) }
+                }
+            } finally {
+                if (revision == requestRevision) this@PlexBrowseModel.interruptibleShelfRead = false
             }
         }
     }

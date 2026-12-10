@@ -134,7 +134,7 @@ private fun PlexSessionBrowser(appName: String, model: PlexBrowseModel, play: (M
                     when (page) {
                         is PlexPage.Home -> PlexCinemaHome(appName, page, model, libraries, play,
                             onAppearance = { menu = BrowserMenu.APPEARANCE }, onWatch = { watchItem = it })
-                        is PlexPage.Shelf -> PlexCatalog(page, model) { watchItem = it }
+                        is PlexPage.Shelf -> PlexCatalog(page, model, play) { watchItem = it }
                         is PlexPage.Search -> GlobalSearchContent(page.query, page.items, libraries,
                             model.busy, model.error, page.failedLibraryCount, false, model::search, model::openItem, { watchItem = it },
                             artwork = { item, modifier -> PlexMediaArtwork(item, model, modifier) },

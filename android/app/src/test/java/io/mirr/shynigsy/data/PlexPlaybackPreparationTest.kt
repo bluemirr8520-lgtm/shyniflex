@@ -1,13 +1,16 @@
 package io.mirr.shynigsy.data
 
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.mockwebserver.Dispatcher
@@ -168,6 +171,64 @@ class PlexPlaybackPreparationTest {
             assertTrue(runCatching { client(server).preparePlayback(item, null, false, { PlaybackNetwork.CELLULAR }) }
                 .exceptionOrNull() is ApiException)
             assertEquals(2, server.requestCount)
+        }
+    }
+
+    @Test fun metadataMappingKeepsNetworkAndOwnershipCallbacksOnTheCallerDispatcher() = runBlocking {
+        Executors.newSingleThreadExecutor().asCoroutineDispatcher().use { caller ->
+            MockWebServer().use { server ->
+                server.enqueue(metadata())
+                server.enqueue(decision())
+                withContext(caller) {
+                    val callerThread = Thread.currentThread()
+                    var checkedNetwork = false
+                    var checkedOwnership = false
+                    val spec = client(server).preparePlayback(item, 90, false, {
+                        assertSame(callerThread, Thread.currentThread())
+                        checkedNetwork = true
+                        PlaybackNetwork.CELLULAR
+                    }) {
+                        assertSame(callerThread, Thread.currentThread())
+                        checkedOwnership = true
+                    }
+                    assertTrue(checkedNetwork)
+                    assertTrue(checkedOwnership)
+                    assertEquals(90, spec.partId)
+                    assertEquals(2, spec.selectedAudioStreamIndex)
+                    assertEquals(700, spec.selectedSubtitleId)
+                    assertEquals(2, server.requestCount)
+                }
+            }
+        }
+    }
+
+    @Test fun sourceChangeQueuedWhileConversionMetadataMapsStopsBeforeDecision() = runBlocking {
+        val executor = Executors.newSingleThreadExecutor()
+        executor.asCoroutineDispatcher().use { caller ->
+            MockWebServer().use { server ->
+                server.enqueue(metadata())
+                withContext(caller) {
+                    var current = true
+                    var networkRead = false
+                    var changeQueued = false
+                    val failure = runCatching {
+                        client(server).preparePlayback(item, 90, false, {
+                            networkRead = true
+                            PlaybackNetwork.CELLULAR
+                        }) {
+                            if (!current) throw CancellationException("Changed owner during mapping")
+                            if (networkRead && !changeQueued) {
+                                changeQueued = true
+                                // This caller event runs when conversion's pure mapping yields to Default.
+                                executor.execute { current = false }
+                            }
+                        }
+                    }.exceptionOrNull()
+                    assertTrue(changeQueued)
+                    assertTrue(failure is CancellationException)
+                    assertEquals(1, server.requestCount)
+                }
+            }
         }
     }
 

@@ -61,7 +61,8 @@ internal fun MobileDetailContent(
     onSelectSeason: (MediaItem) -> Unit, onSelectVersion: (Int?) -> Unit,
     onWatchOptions: (MediaItem) -> Unit, artwork: @Composable (MediaItem, Modifier) -> Unit,
     backdrop: @Composable (MediaItem, Modifier) -> Unit, modifier: Modifier,
-    fileInformation: (@Composable () -> Unit)?, hasDiscovery: Boolean, discovery: @Composable () -> Unit,
+    fileInformation: (@Composable () -> Unit)?, hasDiscovery: Boolean, childrenLoading: Boolean = busy,
+    discovery: @Composable () -> Unit,
 ) {
     val identity = compactMediaIdentity(item)
     val list = rememberLazyListState()
@@ -172,9 +173,9 @@ internal fun MobileDetailContent(
                 if (!item.playable) {
                     if (children.isNotEmpty()) mobileDetailEpisodes(children, busy, onOpen, onWatchOptions, artwork)
                     else item(key = "episode-status") {
-                        Text(if (busy) "회차를 불러오는 중입니다" else "표시할 회차가 없습니다",
+                        Text(if (childrenLoading) "회차를 불러오는 중입니다" else "표시할 회차가 없습니다",
                             Modifier.windowInsetsPadding(pageInsets).padding(horizontal = 16.dp)
-                                .testTag(if (busy) "compact-episodes-loading" else "compact-episodes-empty"),
+                                .testTag(if (childrenLoading) "compact-episodes-loading" else "compact-episodes-empty"),
                             color = DetailSecondary, fontSize = 14.sp)
                     }
                 }

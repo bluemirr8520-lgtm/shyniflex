@@ -24,19 +24,27 @@ import io.mirr.shynigsy.player.subtitles.ManualSubtitleCue
 
 /** One instance per Exo source. A video keyframe can follow the beginning of an
  * active SRT cue. Retain Media3's timed text samples while they are being read. */
-internal class MatroskaSubripSeek {
+internal class MatroskaSubripSeek(initialTextRequested: Boolean) {
     private val cues = LinkedHashSet<Pair<Int, ManualSubtitleCue>>()
     private val subripTracks = LinkedHashSet<Int>()
     @Volatile private var matroska = false
-    @Volatile private var selectedTrack: Int? = null
-    val hasSelectedSubrip: Boolean get() = matroska && selectedTrack != null
+    private data class Selection(val allowUnresolvedFallback: Boolean, val track: Int? = null)
+    // The extractor reads this on its loader thread; never read activity/UI state there.
+    @Volatile private var selection = Selection(initialTextRequested)
+    val hasSelectedSubrip: Boolean get() = matroska && selection.track != null
 
     fun select(tracks: Tracks) {
         if (tracks.isEmpty) return
-        val selected = tracks.groups.filter { it.type == C.TRACK_TYPE_TEXT }.flatMap { group ->
+        selectTextFormats(tracks.groups.filter { it.type == C.TRACK_TYPE_TEXT }.flatMap { group ->
             (0 until group.length).filter(group::isTrackSelected).map(group::getTrackFormat)
-        }.singleOrNull()
-        selectedTrack = selected?.takeIf { exoSubtitleMimeMatches("srt", it.sampleMimeType, it.codecs) }?.id?.toIntOrNull()
+        })
+    }
+
+    /** Publish one resolved selection snapshot from the player's tracks event. */
+    internal fun selectTextFormats(formats: List<Format>) {
+        val selected = formats.singleOrNull()
+        selection = Selection(allowUnresolvedFallback = false,
+            track = selected?.takeIf { exoSubtitleMimeMatches("srt", it.sampleMimeType, it.codecs) }?.id?.toIntOrNull())
     }
 
     @Synchronized
@@ -47,17 +55,33 @@ internal class MatroskaSubripSeek {
 
     @Synchronized
     fun textAt(positionMs: Long): String {
-        val track = selectedTrack ?: return ""
+        val track = selection.track ?: return ""
         return cues.asSequence().filter { (number, cue) ->
             number == track && positionMs >= cue.startMs && positionMs < cue.endMs
         }.map { it.second }.sortedBy { it.startMs }.joinToString("\n\n") { it.text }
     }
 
     @Synchronized
-    private fun registerSubripTrack(track: Int) { subripTracks.add(track) }
+    internal fun registerSubripTrack(track: Int) { subripTracks.add(track) }
 
     @Synchronized
-    private fun prerollTrack(): Int? = selectedTrack ?: subripTracks.singleOrNull()
+    private fun prerollTrack(): Int? {
+        val current = selection
+        return current.track ?: subripTracks.singleOrNull().takeIf { current.allowUnresolvedFallback }
+    }
+
+    /** Preserve the native seek map unless a requested SRT cue needs preceding samples. */
+    internal fun prerollSeekMap(seekMap: SeekMap): SeekMap = object : ForwardingSeekMap(seekMap) {
+        override fun getSeekPoints(timeUs: Long): SeekMap.SeekPoints {
+            val original = seekMap.getSeekPoints(timeUs)
+            // A first resume can precede the tracks event. Only requested text may
+            // use that fallback; known disabled/non-SRT tracks must not read extra video.
+            val track = prerollTrack() ?: return original
+            if (textAt(timeUs / 1000).isNotEmpty()) return original
+            val earlier = subtitleCluster(seekMap, timeUs, original.first, track) ?: return original
+            return SeekMap.SeekPoints(SeekPoint(original.first.timeUs, earlier.position), original.second)
+        }
+    }
 
     fun extractors(): ExtractorsFactory {
         val defaults = DefaultExtractorsFactory()
@@ -79,18 +103,7 @@ internal class MatroskaSubripSeek {
                     }
 
                     override fun seekMap(seekMap: SeekMap) {
-                        super.seekMap(object : ForwardingSeekMap(seekMap) {
-                            override fun getSeekPoints(timeUs: Long): SeekMap.SeekPoints {
-                                val original = seekMap.getSeekPoints(timeUs)
-                                // The first resume seek can run before the main thread receives
-                                // its selected-track event. One known SRT stream is enough to
-                                // read its preceding cluster; it does not enable that subtitle.
-                                val track = prerollTrack() ?: return original
-                                if (textAt(timeUs / 1000).isNotEmpty()) return original
-                                val earlier = subtitleCluster(seekMap, timeUs, original.first, track) ?: return original
-                                return SeekMap.SeekPoints(SeekPoint(original.first.timeUs, earlier.position), original.second)
-                            }
-                        })
+                        super.seekMap(prerollSeekMap(seekMap))
                     }
                 })
             }
