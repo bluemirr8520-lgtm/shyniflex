@@ -1,0 +1,85 @@
+diff --git a/player/command.c b/player/command.c
+index da61e1c..4bcc1d4 100644
+--- a/player/command.c
++++ b/player/command.c
+@@ -3975,6 +3975,12 @@ static int mp_property_lavf_demuxers(void *ctx, struct m_property *prop,
+     return M_PROPERTY_NOT_IMPLEMENTED;
+ }
+ 
++static int mp_property_android_gles_compute_storage(void *ctx,
++            struct m_property *prop, int action, void *arg)
++{
++    return m_property_bool_ro(action, arg, true);
++}
++
+ static int mp_property_version(void *ctx, struct m_property *prop,
+                                int action, void *arg)
+ {
+@@ -4843,6 +4849,7 @@ static const struct m_property mp_properties_base[] = {
+     {"demuxer-lavf-list", mp_property_lavf_demuxers},
+     {"input-key-list", mp_property_keylist},
+ 
++    {"android-gles-compute-storage", mp_property_android_gles_compute_storage},
+     {"mpv-version", mp_property_version},
+     {"mpv-configuration", mp_property_configuration},
+     {"ffmpeg-version", mp_property_ffmpeg},
+diff --git a/video/out/opengl/common.c b/video/out/opengl/common.c
+index a5de79c..ceee70a 100644
+--- a/video/out/opengl/common.c
++++ b/video/out/opengl/common.c
+@@ -156,6 +156,7 @@ static const struct gl_functions gl_functions[] = {
+         .provides = MPGL_CAP_ROW_LENGTH | MPGL_CAP_1D_TEX,
+         .functions = (const struct gl_function[]) {
+             DEF_FN(DrawBuffer),
++            DEF_FN(TexStorage2D),
+             DEF_FN(GetTexLevelParameteriv),
+             DEF_FN(ReadBuffer),
+             DEF_FN(TexImage1D),
+@@ -192,6 +193,7 @@ static const struct gl_functions gl_functions[] = {
+     {
+         .ver_es_core = 310,
+         .functions = (const struct gl_function[]) {
++            DEF_FN(TexStorage2D),
+             DEF_FN(GetTexLevelParameteriv),
+             {0}
+         },
+diff --git a/video/out/opengl/common.h b/video/out/opengl/common.h
+index b79fd4c..0731740 100644
+--- a/video/out/opengl/common.h
++++ b/video/out/opengl/common.h
+@@ -117,6 +117,7 @@ struct GL {
+                                   GLenum, GLenum, const GLvoid *);
+     void (GLAPIENTRY *TexImage2D)(GLenum, GLint, GLint, GLsizei, GLsizei,
+                                   GLint, GLenum, GLenum, const GLvoid *);
++    void (GLAPIENTRY *TexStorage2D)(GLenum, GLsizei, GLenum, GLsizei, GLsizei);
+     void (GLAPIENTRY *TexSubImage2D)(GLenum, GLint, GLint, GLint,
+                                      GLsizei, GLsizei, GLenum, GLenum,
+                                      const GLvoid *);
+diff --git a/video/out/opengl/ra_gl.c b/video/out/opengl/ra_gl.c
+index abeff23..4b3a025 100644
+--- a/video/out/opengl/ra_gl.c
++++ b/video/out/opengl/ra_gl.c
+@@ -350,9 +350,20 @@ static struct ra_tex *gl_tex_create(struct ra *ra,
+                        0, tex_gl->format, tex_gl->type, params->initial_data);
+         break;
+     case 2:
+-        gl->TexImage2D(tex_gl->target, 0, tex_gl->internal_format, params->w,
+-                       params->h, 0, tex_gl->format, tex_gl->type,
+-                       params->initial_data);
++        // GLES image units require immutable texture storage for imageStore.
++        if (gl->es >= 310 && params->storage_dst && gl->TexStorage2D) {
++            gl->TexStorage2D(tex_gl->target, 1, tex_gl->internal_format,
++                             params->w, params->h);
++            if (params->initial_data) {
++                gl->TexSubImage2D(tex_gl->target, 0, 0, 0, params->w,
++                                  params->h, tex_gl->format, tex_gl->type,
++                                  params->initial_data);
++            }
++        } else {
++            gl->TexImage2D(tex_gl->target, 0, tex_gl->internal_format, params->w,
++                           params->h, 0, tex_gl->format, tex_gl->type,
++                           params->initial_data);
++        }
+         break;
+     case 3:
+         gl->TexImage3D(tex_gl->target, 0, tex_gl->internal_format, params->w,
