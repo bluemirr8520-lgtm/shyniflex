@@ -4575,7 +4575,7 @@ class NativePlayerActivity : AppCompatActivity() {
                 exoQualityEffect?.graphOutputSize.takeIf { exoPictureOwner === active })
             // A quick toggle back to the installed mode needs no stream/decoder replacement.
             if (desiredGraph == installedGraph) return@Runnable
-            val wasPlaying = if (exoValidated && visible) active.playWhenReady else resumeWhenVisible
+            val wasPlaying = gestures.playWhenReadyBeforeSeek ?: if (exoValidated && visible) active.playWhenReady else resumeWhenVisible
             lastPosition = gestures.cancelSeekGesture() ?: exoFallbackPosition(lastPosition,
                 active.currentPosition, exoValidated, playbackFirstFrameReported)
             pendingSeek = null; finishRemoteSeeking()
