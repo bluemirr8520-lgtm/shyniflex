@@ -23,6 +23,23 @@
       "x86_64": "541802a6809928124a68867a2e5e8b9a7fbd3b22027872aff06b959419fb5c0a"
     }
   },
+  "gles_compute_build": {
+    "workflow": ".github/workflows/mpv-gles-compute.yml",
+    "source_commit": "63eac1f7ba3710a35ea4d1a68f90040b07a02bd5",
+    "build": "https://github.com/bluemirr8520-lgtm/shyniflex/actions/runs/48824772071",
+    "patches": [
+      {
+        "path": "experiments/mpv-hdr/gles-compute-storage.patch",
+        "sha256": "0857b3f9d07859600c5a7362ba97a1c68758b32560e934ec07af4cc8c77ccadb"
+      }
+    ],
+    "verified_binaries": "android/native-overrides/<abi>/libmpv.so",
+    "abi_sha256": {
+      "arm64-v8a": "dd88afcc5489cc52b17b048455c1af88bfacee0314efb081bcb2d0ab09b0055a",
+      "armeabi-v7a": "2d8cf18e90e3095d9c6d32afde342e222bbf94798853a0decbefc38f3f9d2284",
+      "x86_64": "8a5d03f5aa36463c1becc14ea03466d0abb2cfe915ab48a04cdf5ccb4966e877"
+    }
+  },
   "runtime_release": "2026-09-17",
   "evidence": [
     "android/runtime-source/release.json: body Full set of build dependencies",
@@ -52,7 +69,7 @@
       "armeabi-v7a",
       "x86_64"
     ],
-    "changes": "Libraries copied unmodified from the pinned APK. Do not include the upstream APK in a corresponding-source archive."
+    "changes": "The upstream MPV Android APK provides 27 libraries across the three ABIs; libmpv.so is rebuilt with the GLES compute patch."
   },
   "dependencies": [
     {
@@ -432,7 +449,7 @@
     },
     {
       "path": "jniLibs/arm64-v8a/libmpv.so",
-      "sha256": "03d2d02db0451cebf4da2648188df7b2502005c6409fad1841b1d2b91ca8a814"
+      "sha256": "dd88afcc5489cc52b17b048455c1af88bfacee0314efb081bcb2d0ab09b0055a"
     },
     {
       "path": "jniLibs/arm64-v8a/libplayer.so",
@@ -472,7 +489,7 @@
     },
     {
       "path": "jniLibs/armeabi-v7a/libmpv.so",
-      "sha256": "433381171115bce0d02b53b1402943815678a852fa5eee9a6c38873b25bf5c26"
+      "sha256": "2d8cf18e90e3095d9c6d32afde342e222bbf94798853a0decbefc38f3f9d2284"
     },
     {
       "path": "jniLibs/armeabi-v7a/libplayer.so",
@@ -512,7 +529,7 @@
     },
     {
       "path": "jniLibs/x86_64/libmpv.so",
-      "sha256": "97f0621d8f6e236ed5491a89565c2ed526f5450074ec58df560ada5f5f1bc5f8"
+      "sha256": "8a5d03f5aa36463c1becc14ea03466d0abb2cfe915ab48a04cdf5ccb4966e877"
     },
     {
       "path": "jniLibs/x86_64/libplayer.so",

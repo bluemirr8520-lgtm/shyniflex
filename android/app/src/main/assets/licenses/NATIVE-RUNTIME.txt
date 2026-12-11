@@ -5,7 +5,7 @@ Official asset: app-default-universal-release.apk
 SHA256: c3b505e45b919b767b9867e7f0d16fd823d77bc7c9a6e6b181b80ea60c018a70
 Verified against the GitHub release asset digest before extraction.
 
-Extracted lib/<ABI>/*.so without modification for arm64-v8a, armeabi-v7a and x86_64.
+Extracted nine libraries per ABI from the original APK for arm64-v8a, armeabi-v7a and x86_64.
 The matching Kotlin JNI declarations retain the required is.xyz.mpv.MPVLib name.
 The official CA bundle was extracted from assets/cacert.pem.
 
@@ -74,3 +74,5 @@ If you are unsure then the `universal` APK will work everywhere.
 **Note**: Android TV is supported, but only available on F-Droid or by installing the APK manually using e.g. [Downloader](https://play.google.com/store/apps/details?id=com.esaba.downloader).
 
 The ExoPlayer audio renderer uses AndroidX Media3 1.10.1 and FFmpeg 6.0 through libffmpegJNI.so. Its matching sources, JNI changes, source archive, 3 ABI binaries, licenses and rebuild scripts are in app-source.zip under android/ffmpeg-extension/. See BUILDING.md and provenance/SHA256SUMS in that module.
+
+The upstream MPV Android APK provides 27 libraries across the three ABIs; libmpv.so is rebuilt with the GLES compute patch. The gles_compute_build manifest entry identifies the patches, build recipe, source commit and per-ABI SHA-256. Build record: https://github.com/bluemirr8520-lgtm/shyniflex/actions/runs/48824772071
