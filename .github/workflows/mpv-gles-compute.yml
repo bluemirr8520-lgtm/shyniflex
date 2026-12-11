@@ -1,0 +1,112 @@
+name: MPV GLES compute shader build
+
+on:
+  push:
+    branches: [codex/mpv-gles-compute-141]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: github.ref == 'refs/heads/codex/mpv-gles-compute-141'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            abi: arm64-v8a
+            triple: aarch64-linux-android
+          - arch: armv7l
+            abi: armeabi-v7a
+            triple: armv7a-linux-androideabi
+          - arch: x86_64
+            abi: x86_64
+            triple: x86_64-linux-android
+    env:
+      ARCH: ${{ matrix.arch }}
+      TRIPLE: ${{ matrix.triple }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Install native build tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y autoconf automake autopoint gettext pkgconf libtool ninja-build python3-venv gperf nasm
+          python3 -m venv "$RUNNER_TEMP/mpv-tools"
+          printf '%s\n' 'meson==1.11.0 --hash=sha256:9774eb62bbf2cb8043aa3feb771c09b510d112c0c382221e29aea7453ecce753' > "$RUNNER_TEMP/meson-requirements.txt"
+          "$RUNNER_TEMP/mpv-tools/bin/pip" install --require-hashes --only-binary=:all: -r "$RUNNER_TEMP/meson-requirements.txt"
+          echo "$RUNNER_TEMP/mpv-tools/bin" >> "$GITHUB_PATH"
+          python3 -m unittest discover -s experiments/mpv-hdr -p 'test_*.py'
+      - name: Install pinned Android toolchain
+        shell: bash
+        run: |
+          set -eu
+          sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          test -x "$sdkmanager"
+          set +o pipefail
+          yes | "$sdkmanager" --licenses >/dev/null
+          yes | "$sdkmanager" --install 'ndk;30.0.16248370' 'platforms;android-36' 'build-tools;36.0.0'
+          test -x "$ANDROID_HOME/ndk/30.0.16248370/toolchains/llvm/prebuilt/linux-x86_64/bin/${TRIPLE}23-clang"
+      - name: Restore and patch pinned corresponding sources
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/mpv-bundle"
+          curl --fail --location --retry 3 --output "$RUNNER_TEMP/mpv-source.zip" 'https://github.com/bluemirr8520-lgtm/shyniflex/releases/download/v1.0.123-renewed/shyniflex-corresponding-source.zip'
+          echo '142d683c79d902e171d869af7f03040c0d71d56d358de9f3e44b9551975e983f  '"$RUNNER_TEMP/mpv-source.zip" | sha256sum -c -
+          unzip -q "$RUNNER_TEMP/mpv-source.zip" -d "$RUNNER_TEMP/mpv-bundle"
+          python3 experiments/mpv-hdr/restore-native-sources.py --bundle "$RUNNER_TEMP/mpv-bundle" --destination "$RUNNER_TEMP/mpv-restored"
+          src="$RUNNER_TEMP/mpv-restored/mpv-android-2026-09-17"
+          git -C "$src/buildscripts/deps/mpv" apply --check "$GITHUB_WORKSPACE/experiments/mpv-hdr/plezy-hdr-egl.patch"
+          git -C "$src/buildscripts/deps/mpv" apply "$GITHUB_WORKSPACE/experiments/mpv-hdr/plezy-hdr-egl.patch"
+          git -C "$src/buildscripts/deps/mpv" apply "$GITHUB_WORKSPACE/experiments/mpv-hdr/gles-compute-storage.patch"
+          mkdir -p "$src/buildscripts/sdk"
+          ln -s "$ANDROID_HOME" "$src/buildscripts/sdk/android-sdk-linux"
+          ln -s "$ANDROID_HOME/ndk/30.0.16248370" "$src/buildscripts/sdk/android-ndk-r30"
+      - name: Build experimental native libraries
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/mpv-restored/mpv-android-2026-09-17/buildscripts"
+          export cores=2
+          ./buildall.sh --arch "$ARCH" mpv
+          test -f "prefix/$ARCH/lib/libmpv.so"
+      - name: Strip and verify libmpv
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/mpv-restored/mpv-android-2026-09-17/buildscripts"
+          tools="$ANDROID_HOME/ndk/30.0.16248370/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          out="$RUNNER_TEMP/compute-artifact"
+          save() {
+            mkdir -p "$out/$1"
+            "$tools/llvm-strip" --strip-unneeded -o "$out/$1/libmpv.so" "$2"
+            (cd "$out/$1" && "$tools/llvm-readelf" -lWd libmpv.so > elf.txt && sha256sum libmpv.so > SHA256SUMS)
+          }
+          save shyni "$root/prefix/$ARCH/lib/libmpv.so"
+          cd "$root/deps/mpv"
+          git apply -R "$GITHUB_WORKSPACE/experiments/mpv-hdr/plezy-hdr-egl.patch"
+          build_file=$(find "$PWD" -maxdepth 2 -name build.ninja -print -quit)
+          test -n "$build_file"
+          build_dir=$(dirname "$build_file")
+          ninja -C "$build_dir" -j2
+          lib=$(find "$build_dir" -maxdepth 1 -type f -name 'libmpv.so*' -print -quit)
+          test -n "$lib"
+          save plex "$lib"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mpv-gles-compute-${{ matrix.abi }}
+          path: ${{ runner.temp }}/compute-artifact/
+          if-no-files-found: error
+          retention-days: 7
