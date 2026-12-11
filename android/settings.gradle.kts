@@ -17,3 +17,4 @@ dependencyResolutionManagement {
 }
 rootProject.name = "shyniflex"
 include(":app")
+include(":ffmpeg-extension")

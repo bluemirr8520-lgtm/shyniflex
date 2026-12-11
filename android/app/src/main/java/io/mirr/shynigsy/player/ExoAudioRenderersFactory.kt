@@ -1,14 +1,18 @@
 package io.mirr.shynigsy.player
 
 import android.content.Context
+import android.os.Handler
 import androidx.annotation.RequiresApi
 import androidx.media3.common.Format
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.DefaultRenderersFactory
+import androidx.media3.exoplayer.Renderer
 import androidx.media3.exoplayer.audio.AudioOffloadSupport
+import androidx.media3.exoplayer.audio.AudioRendererEventListener
 import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.audio.ForwardingAudioSink
+import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 
 /** Audio policy shared by neutral and picture-corrected Exo playback. */
 @UnstableApi
@@ -16,6 +20,21 @@ internal open class ExoAudioRenderersFactory(
     context: Context,
     private val audioPassthroughEnabled: Boolean = false,
 ) : DefaultRenderersFactory(context) {
+    override fun buildAudioRenderers(
+        context: Context,
+        extensionRendererMode: Int,
+        mediaCodecSelector: MediaCodecSelector,
+        enableDecoderFallback: Boolean,
+        audioSink: AudioSink,
+        eventHandler: Handler,
+        eventListener: AudioRendererEventListener,
+        out: ArrayList<Renderer>,
+    ) {
+        // Prefer device decoding or configured passthrough, then decode unsupported audio to PCM.
+        super.buildAudioRenderers(context, EXTENSION_RENDERER_MODE_ON, mediaCodecSelector,
+            enableDecoderFallback, audioSink, eventHandler, eventListener, out)
+    }
+
     override fun buildAudioSink(
         context: Context,
         enableFloatOutput: Boolean,
