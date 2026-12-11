@@ -55,11 +55,22 @@ index b79fd4c..0731740 100644
      void (GLAPIENTRY *TexSubImage2D)(GLenum, GLint, GLint, GLint,
                                       GLsizei, GLsizei, GLenum, GLenum,
                                       const GLvoid *);
+diff --git a/video/out/gpu/shader_cache.c b/video/out/gpu/shader_cache.c
+--- a/video/out/gpu/shader_cache.c
++++ b/video/out/gpu/shader_cache.c
+@@ -724,7 +724,7 @@
+             // type of data we will be reading/writing to this image.
+             const char *fmt = u->v.tex->params.format->glsl_format;
+ 
+-            if (sc->ra->glsl_vulkan) {
++            if (sc->ra->glsl_vulkan || sc->ra->glsl_es) {
+                 if (fmt) {
+                     ADD(dst, "layout(binding=%d, %s) ", u->input.binding, fmt);
+                 } else {
 diff --git a/video/out/opengl/ra_gl.c b/video/out/opengl/ra_gl.c
-index abeff23..4b3a025 100644
 --- a/video/out/opengl/ra_gl.c
 +++ b/video/out/opengl/ra_gl.c
-@@ -350,9 +350,20 @@ static struct ra_tex *gl_tex_create(struct ra *ra,
+@@ -350,9 +350,20 @@
                         0, tex_gl->format, tex_gl->type, params->initial_data);
          break;
      case 2:
@@ -83,3 +94,17 @@ index abeff23..4b3a025 100644
          break;
      case 3:
          gl->TexImage3D(tex_gl->target, 0, tex_gl->internal_format, params->w,
+@@ -912,8 +923,12 @@
+         // the texture/image unit bindings after creating the shader program,
+         // since specifying it directly requires GLSL 4.20+
+         switch (params->inputs[n].type) {
++        case RA_VARTYPE_IMG_W:
++            // GLES image units are fixed by the shader layout at link time.
++            if (gl->es)
++                break;
++            MP_FALLTHROUGH;
+         case RA_VARTYPE_TEX:
+-        case RA_VARTYPE_IMG_W:
+             gl->Uniform1i(loc, params->inputs[n].binding);
+             break;
+         }
