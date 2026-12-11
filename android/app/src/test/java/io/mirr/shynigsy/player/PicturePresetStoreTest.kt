@@ -30,9 +30,26 @@ class PicturePresetStoreTest {
         assertEquals(listOf(saved), store.list())
     }
 
+    @Test fun retiredShaderSelectionIsRemovedWithoutRewritingOtherPreferences() {
+        for (id in listOf("plezy/anime4k_hq_modeCA", 12)) {
+            val preferences = MemoryPreferences()
+            val original = PictureSettings(4, 3, -2, darkNoise = 1, shaderRealtime = false)
+            val stored = org.json.JSONObject(encodePictureSettings(original))
+                .put("libraryShaderId", id).put("futureSetting", "preserved")
+            preferences.edit().putString("picture_settings_v1", stored.toString()).apply()
+            val store = PicturePresetStore(preferences)
+            store.migrateSmoothPlaybackOnce()
+            assertEquals(original, store.readCurrent())
+            assertEquals(original, store.readCurrent())
+            val migrated = org.json.JSONObject(preferences.getString("picture_settings_v1", null)!!)
+            assertFalse(migrated.has("libraryShaderId"))
+            assertEquals("preserved", migrated.getString("futureSetting"))
+        }
+    }
+
     @Test fun smoothPlaybackMigrationDoesNotOverrideALaterOriginalShaderChoice() {
         val preferences = MemoryPreferences()
-        val original = PictureSettings(4, 3, -2, libraryShaderId = "plezy/anime4k_fast_modeA",
+        val original = PictureSettings(4, 3, -2, libraryShaderId = "plezy/artcnn_c4f32_dn",
             shaderRealtime = false)
         val store = PicturePresetStore(preferences)
         store.writeCurrent(original)
