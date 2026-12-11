@@ -68,4 +68,4 @@ ExoPlayer의 FFmpeg 오디오 디코더는 AndroidX Media3 1.10.1과 FFmpeg 6.0�
 
 ## MPV GLES 셰이더 런타임
 
-gles-compute-storage.patch를 적용했습니다. 함께 제공하는 android/native-overrides의 libmpv.so 세 파일은 이 빌드의 결과입니다. android/setup-mpv.ps1은 이 파일들과 기존 라이브러리 27개의 SHA-256을 대조한 후 설치합니다. 패치와 소스 복원 도구는 experiments/mpv-hdr에 있습니다. [실제 빌드 기록](https://github.com/bluemirr8520-lgtm/shyniflex/actions/runs/48824772071) · [빌드 명령](../.github/workflows/mpv-gles-compute.yml)
+gles-compute-storage.patch를 적용했습니다. 함께 제공하는 android/native-overrides의 libmpv.so 세 파일은 이 빌드의 결과입니다. android/setup-mpv.ps1은 이 파일들과 기존 라이브러리 27개의 SHA-256을 대조한 후 설치합니다. 패치와 소스 복원 도구는 experiments/mpv-hdr에 있습니다. [실제 빌드 기록](https://github.com/bluemirr8520-lgtm/shyniflex/actions/runs/48855010004) · [빌드 명령](../.github/workflows/mpv-gles-compute.yml)
