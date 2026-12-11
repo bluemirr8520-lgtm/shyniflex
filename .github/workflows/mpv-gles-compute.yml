@@ -88,6 +88,7 @@ jobs:
           set -euo pipefail
           root="$RUNNER_TEMP/mpv-restored/mpv-android-2026-09-17/buildscripts"
           tools="$ANDROID_HOME/ndk/30.0.16248370/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export PATH="$tools:$PATH"
           out="$RUNNER_TEMP/compute-artifact"
           save() {
             mkdir -p "$out/$1"
