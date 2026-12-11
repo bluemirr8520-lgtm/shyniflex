@@ -40,8 +40,8 @@
 #	define F float
 #endif
 
-// Adreno uses native medium precision for the convolution only.
-#ifdef GL_QCOM_shader_framebuffer_fetch_noncoherent
+// This Adreno compute-stage extension identifies drivers with fast mediump convolution.
+#ifdef GL_QCOM_YUV_texture_gather
 precision mediump float;
 #endif
 const ivec2 ksize = ivec2(3, 3);
@@ -160,7 +160,7 @@ void hook() {
     imageStore(out_image, output_base + ivec2(3, 1), result7);
 }
 
-#ifdef GL_QCOM_shader_framebuffer_fetch_noncoherent
+#ifdef GL_QCOM_YUV_texture_gather
 precision highp float;
 #endif
 
@@ -184,8 +184,8 @@ precision highp float;
 #	define F float
 #endif
 
-// Adreno uses native medium precision for the convolution only.
-#ifdef GL_QCOM_shader_framebuffer_fetch_noncoherent
+// This Adreno compute-stage extension identifies drivers with fast mediump convolution.
+#ifdef GL_QCOM_YUV_texture_gather
 precision mediump float;
 #endif
 const ivec2 ksize = ivec2(3, 3);
@@ -878,7 +878,7 @@ void hook() {
     imageStore(out_image, output_base + ivec2(3, 1), max(result7, V4(0.0)));
 }
 
-#ifdef GL_QCOM_shader_framebuffer_fetch_noncoherent
+#ifdef GL_QCOM_YUV_texture_gather
 precision highp float;
 #endif
 
@@ -902,8 +902,8 @@ precision highp float;
 #	define F float
 #endif
 
-// Adreno uses native medium precision for the convolution only.
-#ifdef GL_QCOM_shader_framebuffer_fetch_noncoherent
+// This Adreno compute-stage extension identifies drivers with fast mediump convolution.
+#ifdef GL_QCOM_YUV_texture_gather
 precision mediump float;
 #endif
 const ivec2 ksize = ivec2(3, 3);
@@ -1596,7 +1596,7 @@ void hook() {
     imageStore(out_image, output_base + ivec2(3, 1), max(result7, V4(0.0)));
 }
 
-#ifdef GL_QCOM_shader_framebuffer_fetch_noncoherent
+#ifdef GL_QCOM_YUV_texture_gather
 precision highp float;
 #endif
 
@@ -1620,8 +1620,8 @@ precision highp float;
 #	define F float
 #endif
 
-// Adreno uses native medium precision for the convolution only.
-#ifdef GL_QCOM_shader_framebuffer_fetch_noncoherent
+// This Adreno compute-stage extension identifies drivers with fast mediump convolution.
+#ifdef GL_QCOM_YUV_texture_gather
 precision mediump float;
 #endif
 const ivec2 ksize = ivec2(3, 3);
@@ -2314,7 +2314,7 @@ void hook() {
     imageStore(out_image, output_base + ivec2(3, 1), max(result7, V4(0.0)));
 }
 
-#ifdef GL_QCOM_shader_framebuffer_fetch_noncoherent
+#ifdef GL_QCOM_YUV_texture_gather
 precision highp float;
 #endif
 
@@ -2338,8 +2338,8 @@ precision highp float;
 #	define F float
 #endif
 
-// Adreno uses native medium precision for the convolution only.
-#ifdef GL_QCOM_shader_framebuffer_fetch_noncoherent
+// This Adreno compute-stage extension identifies drivers with fast mediump convolution.
+#ifdef GL_QCOM_YUV_texture_gather
 precision mediump float;
 #endif
 const ivec2 ksize = ivec2(3, 3);
@@ -3032,7 +3032,7 @@ void hook() {
     imageStore(out_image, output_base + ivec2(3, 1), max(result7, V4(0.0)));
 }
 
-#ifdef GL_QCOM_shader_framebuffer_fetch_noncoherent
+#ifdef GL_QCOM_YUV_texture_gather
 precision highp float;
 #endif
 
@@ -3056,8 +3056,8 @@ precision highp float;
 #	define F float
 #endif
 
-// Adreno uses native medium precision for the convolution only.
-#ifdef GL_QCOM_shader_framebuffer_fetch_noncoherent
+// This Adreno compute-stage extension identifies drivers with fast mediump convolution.
+#ifdef GL_QCOM_YUV_texture_gather
 precision mediump float;
 #endif
 const ivec2 ksize = ivec2(3, 3);
@@ -3750,7 +3750,7 @@ void hook() {
     imageStore(out_image, output_base + ivec2(3, 1), result7);
 }
 
-#ifdef GL_QCOM_shader_framebuffer_fetch_noncoherent
+#ifdef GL_QCOM_YUV_texture_gather
 precision highp float;
 #endif
 
@@ -3775,8 +3775,8 @@ precision highp float;
 #	define F float
 #endif
 
-// Adreno uses native medium precision for the convolution only.
-#ifdef GL_QCOM_shader_framebuffer_fetch_noncoherent
+// This Adreno compute-stage extension identifies drivers with fast mediump convolution.
+#ifdef GL_QCOM_YUV_texture_gather
 precision mediump float;
 #endif
 const ivec2 ksize = ivec2(3, 3);
@@ -3951,7 +3951,7 @@ void hook() {
     imageStore(out_image, output_base + ivec2(0, 0), result0);
 }
 
-#ifdef GL_QCOM_shader_framebuffer_fetch_noncoherent
+#ifdef GL_QCOM_YUV_texture_gather
 precision highp float;
 #endif
 
