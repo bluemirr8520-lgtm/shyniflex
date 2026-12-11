@@ -40,6 +40,10 @@
 #	define F float
 #endif
 
+// Adreno uses native medium precision for the convolution only.
+#ifdef GL_QCOM_shader_framebuffer_fetch_noncoherent
+precision mediump float;
+#endif
 const ivec2 ksize = ivec2(3, 3);
 const ivec2 offset = ksize / 2;
 const ivec2 wg_size = ivec2(gl_WorkGroupSize);
@@ -112,6 +116,10 @@ void hook() {
     imageStore(out_image, output_base + ivec2(1, 1), result3);
 }
 
+#ifdef GL_QCOM_shader_framebuffer_fetch_noncoherent
+precision highp float;
+#endif
+
 //!DESC ArtCNN C4F16 DN (Conv2D-1-ReLU)
 //!COMPUTE 24 32 12 16
 //!HOOK LUMA
@@ -132,6 +140,10 @@ void hook() {
 #	define F float
 #endif
 
+// Adreno uses native medium precision for the convolution only.
+#ifdef GL_QCOM_shader_framebuffer_fetch_noncoherent
+precision mediump float;
+#endif
 const ivec2 ksize = ivec2(3, 3);
 const ivec2 offset = ksize / 2;
 const ivec2 wg_size = ivec2(gl_WorkGroupSize);
@@ -342,6 +354,10 @@ void hook() {
     imageStore(out_image, output_base + ivec2(1, 1), max(result3, V4(0.0)));
 }
 
+#ifdef GL_QCOM_shader_framebuffer_fetch_noncoherent
+precision highp float;
+#endif
+
 //!DESC ArtCNN C4F16 DN (Conv2D-2-ReLU)
 //!COMPUTE 24 32 12 16
 //!HOOK LUMA
@@ -362,6 +378,10 @@ void hook() {
 #	define F float
 #endif
 
+// Adreno uses native medium precision for the convolution only.
+#ifdef GL_QCOM_shader_framebuffer_fetch_noncoherent
+precision mediump float;
+#endif
 const ivec2 ksize = ivec2(3, 3);
 const ivec2 offset = ksize / 2;
 const ivec2 wg_size = ivec2(gl_WorkGroupSize);
@@ -572,6 +592,10 @@ void hook() {
     imageStore(out_image, output_base + ivec2(1, 1), max(result3, V4(0.0)));
 }
 
+#ifdef GL_QCOM_shader_framebuffer_fetch_noncoherent
+precision highp float;
+#endif
+
 //!DESC ArtCNN C4F16 DN (Conv2D-3-ReLU)
 //!COMPUTE 24 32 12 16
 //!HOOK LUMA
@@ -592,6 +616,10 @@ void hook() {
 #	define F float
 #endif
 
+// Adreno uses native medium precision for the convolution only.
+#ifdef GL_QCOM_shader_framebuffer_fetch_noncoherent
+precision mediump float;
+#endif
 const ivec2 ksize = ivec2(3, 3);
 const ivec2 offset = ksize / 2;
 const ivec2 wg_size = ivec2(gl_WorkGroupSize);
@@ -802,6 +830,10 @@ void hook() {
     imageStore(out_image, output_base + ivec2(1, 1), max(result3, V4(0.0)));
 }
 
+#ifdef GL_QCOM_shader_framebuffer_fetch_noncoherent
+precision highp float;
+#endif
+
 //!DESC ArtCNN C4F16 DN (Conv2D-4-ReLU)
 //!COMPUTE 24 32 12 16
 //!HOOK LUMA
@@ -822,6 +854,10 @@ void hook() {
 #	define F float
 #endif
 
+// Adreno uses native medium precision for the convolution only.
+#ifdef GL_QCOM_shader_framebuffer_fetch_noncoherent
+precision mediump float;
+#endif
 const ivec2 ksize = ivec2(3, 3);
 const ivec2 offset = ksize / 2;
 const ivec2 wg_size = ivec2(gl_WorkGroupSize);
@@ -1032,6 +1068,10 @@ void hook() {
     imageStore(out_image, output_base + ivec2(1, 1), max(result3, V4(0.0)));
 }
 
+#ifdef GL_QCOM_shader_framebuffer_fetch_noncoherent
+precision highp float;
+#endif
+
 //!DESC ArtCNN C4F16 DN (Conv2D-5)
 //!COMPUTE 24 32 12 16
 //!HOOK LUMA
@@ -1052,6 +1092,10 @@ void hook() {
 #	define F float
 #endif
 
+// Adreno uses native medium precision for the convolution only.
+#ifdef GL_QCOM_shader_framebuffer_fetch_noncoherent
+precision mediump float;
+#endif
 const ivec2 ksize = ivec2(3, 3);
 const ivec2 offset = ksize / 2;
 const ivec2 wg_size = ivec2(gl_WorkGroupSize);
@@ -1262,6 +1306,10 @@ void hook() {
     imageStore(out_image, output_base + ivec2(1, 1), result3);
 }
 
+#ifdef GL_QCOM_shader_framebuffer_fetch_noncoherent
+precision highp float;
+#endif
+
 //!DESC ArtCNN C4F16 DN (Conv2D-6)
 //!COMPUTE 12 16 12 16
 //!HOOK LUMA
@@ -1283,6 +1331,10 @@ void hook() {
 #	define F float
 #endif
 
+// Adreno uses native medium precision for the convolution only.
+#ifdef GL_QCOM_shader_framebuffer_fetch_noncoherent
+precision mediump float;
+#endif
 const ivec2 ksize = ivec2(3, 3);
 const ivec2 offset = ksize / 2;
 const ivec2 wg_size = ivec2(gl_WorkGroupSize);
@@ -1378,6 +1430,10 @@ void hook() {
     const ivec2 output_base = ivec2(gl_GlobalInvocationID) * ivec2(1, 1);
     imageStore(out_image, output_base + ivec2(0, 0), result0);
 }
+
+#ifdef GL_QCOM_shader_framebuffer_fetch_noncoherent
+precision highp float;
+#endif
 
 //!DESC ArtCNN C4F16 DN (Depth-To-Space)
 //!COMPUTE 12 16 12 16
