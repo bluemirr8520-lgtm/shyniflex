@@ -23,6 +23,27 @@
       "x86_64": "541802a6809928124a68867a2e5e8b9a7fbd3b22027872aff06b959419fb5c0a"
     }
   },
+  "gles_compute_build": {
+    "workflow": ".github/workflows/mpv-gles-compute.yml",
+    "source_commit": "63eac1f7ba3710a35ea4d1a68f90040b07a02bd5",
+    "build": "https://github.com/bluemirr8520-lgtm/shyniflex/actions/runs/48824772071",
+    "patches": [
+      {
+        "path": "experiments/mpv-hdr/plezy-hdr-egl.patch",
+        "sha256": "d1a64e4ad5fd33037b47bc0abab5b9170b41f5e40f90578c142c0118bdbc9fd0"
+      },
+      {
+        "path": "experiments/mpv-hdr/gles-compute-storage.patch",
+        "sha256": "0857b3f9d07859600c5a7362ba97a1c68758b32560e934ec07af4cc8c77ccadb"
+      }
+    ],
+    "verified_binaries": "android/native-overrides/<abi>/libmpv.so",
+    "abi_sha256": {
+      "arm64-v8a": "78f8196320e14c14ea5e6f4cc2d7dfa0f4086562062b9e29f457650ea0578903",
+      "armeabi-v7a": "0a7cd132740c76bba008c343be588435c69bd1a233d62e722cb9ae692b992012",
+      "x86_64": "361ba6bdca7a4b09933bfa98886a121bc9d44d18d83e7ace4fb67f8cc5232149"
+    }
+  },
   "runtime_release": "2026-09-17",
   "evidence": [
     "android/runtime-source/release.json: body Full set of build dependencies",
@@ -52,7 +73,7 @@
       "armeabi-v7a",
       "x86_64"
     ],
-    "changes": "The original APK provides the JNI bridge, C++ runtime and CA bundle. The other eight libraries per ABI were rebuilt from the pinned sources with the Android EGL patch."
+    "changes": "The upstream APK provides the JNI bridge and C++ runtime. The seven FFmpeg libraries per ABI match the existing pinned HDR build. libmpv.so is rebuilt with the Android EGL PQ patch and GLES compute patch."
   },
   "dependencies": [
     {
@@ -432,7 +453,7 @@
     },
     {
       "path": "jniLibs/arm64-v8a/libmpv.so",
-      "sha256": "fdc141c2b1cd1fa4a6f63676593483136286594efe1f3c7c92233020e4af3f4c"
+      "sha256": "78f8196320e14c14ea5e6f4cc2d7dfa0f4086562062b9e29f457650ea0578903"
     },
     {
       "path": "jniLibs/arm64-v8a/libplayer.so",
@@ -472,7 +493,7 @@
     },
     {
       "path": "jniLibs/armeabi-v7a/libmpv.so",
-      "sha256": "44987267033db7456e6a2a27100e33ba2378d489575c3cf1b5bcc5fa4fe6b757"
+      "sha256": "0a7cd132740c76bba008c343be588435c69bd1a233d62e722cb9ae692b992012"
     },
     {
       "path": "jniLibs/armeabi-v7a/libplayer.so",
@@ -512,7 +533,7 @@
     },
     {
       "path": "jniLibs/x86_64/libmpv.so",
-      "sha256": "cf1aa9eeaa32af6237dd638b1374c21e3e92b37c1ec488390300ecb8aa262f04"
+      "sha256": "361ba6bdca7a4b09933bfa98886a121bc9d44d18d83e7ace4fb67f8cc5232149"
     },
     {
       "path": "jniLibs/x86_64/libplayer.so",

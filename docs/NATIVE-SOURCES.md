@@ -70,3 +70,7 @@ HDR 빌드는 Meson 1.11.0을 사용합니다. APK의 네이티브 명세에는 
 ## ExoPlayer 오디오 디코더
 
 ExoPlayer의 FFmpeg 오디오 디코더는 AndroidX Media3 1.10.1과 FFmpeg 6.0을 사용합니다. 대응 소스의 app-source.zip에는 세 ABI의 libffmpegJNI.so, FFmpeg 원본 압축 파일, JNI 수정 내용, 빌드 스크립트와 라이선스가 들어 있습니다. [재빌드 방법](../android/ffmpeg-extension/BUILDING.md)
+
+## MPV GLES 셰이더 런타임
+
+plezy-hdr-egl.patch와 gles-compute-storage.patch를 차례로 적용했습니다. 함께 제공하는 android/native-overrides의 libmpv.so 세 파일은 이 빌드의 결과입니다. android/setup-mpv.ps1은 이 파일들과 기존 라이브러리 27개의 SHA-256을 대조한 후 설치합니다. 패치와 소스 복원 도구는 experiments/mpv-hdr에 있습니다. [실제 빌드 기록](https://github.com/bluemirr8520-lgtm/shyniflex/actions/runs/48824772071) · [빌드 명령](../.github/workflows/mpv-gles-compute.yml)
