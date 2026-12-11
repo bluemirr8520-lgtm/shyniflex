@@ -1,0 +1,31 @@
+
+Elf file type is DYN (Shared object file)
+Entry point 0x0
+There are 10 program headers, starting at offset 52
+
+Program Headers:
+  Type           Offset   VirtAddr   PhysAddr   FileSiz MemSiz  Flg Align
+  PHDR           0x000034 0x00000034 0x00000034 0x00140 0x00140 R   0x4
+  LOAD           0x000000 0x00000000 0x00000000 0x72917 0x72917 R   0x4000
+  LOAD           0x072940 0x00076940 0x00076940 0xfd480 0xfd480 R E 0x4000
+  LOAD           0x16fdc0 0x00177dc0 0x00177dc0 0x16ab4 0x16ab4 RW  0x4000
+  LOAD           0x186874 0x00192874 0x00192874 0x000ac 0x22f814 RW  0x4000
+  DYNAMIC        0x186034 0x0018e034 0x0018e034 0x000d0 0x000d0 RW  0x4
+  GNU_RELRO      0x16fdc0 0x00177dc0 0x00177dc0 0x16ab4 0x18240 R   0x1
+  GNU_STACK      0x000000 0x00000000 0x00000000 0x00000 0x00000 RW  0x0
+  NOTE           0x000174 0x00000174 0x00000174 0x000bc 0x000bc R   0x4
+  EXIDX          0x018420 0x00018420 0x00018420 0x00158 0x00158 R   0x4
+
+ Section to Segment mapping:
+  Segment Sections...
+   00     
+   01     .note.android.ident .note.gnu.build-id .dynsym .gnu.version .gnu.version_r .gnu.hash .dynstr .rel.dyn .ARM.exidx .rel.plt .ARM.extab .rodata 
+   02     .text .plt 
+   03     .data.rel.ro .fini_array .dynamic .got .got.plt 
+   04     .data .bss 
+   05     .dynamic 
+   06     .data.rel.ro .fini_array .dynamic .got .got.plt 
+   07     
+   08     .note.android.ident .note.gnu.build-id 
+   09     .ARM.exidx 
+   None   .comment .ARM.attributes .shstrtab 

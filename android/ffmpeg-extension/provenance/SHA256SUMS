@@ -1,0 +1,5 @@
+57be87c22d9b49c112b6d24bc67d42508660e6b718b3db89c44e47e289137082  third_party/ffmpeg-6.0.tar.xz
+ad73c0370f0b0a87d1671ed2fd5a9ac9acfd1eb5c43a7fbfbd330f85d19dd632  android-ndk-r26b-linux.zip
+3691320869c45e62b5755a54d1ee605e8b7bd7548eee8f0342ca345556d823db  src/main/jniLibs/arm64-v8a/libffmpegJNI.so
+c341d05b4b664ccefa198f19e752ad653d3788a9d408dcc9531590ffe3f491c0  src/main/jniLibs/armeabi-v7a/libffmpegJNI.so
+541802a6809928124a68867a2e5e8b9a7fbd3b22027872aff06b959419fb5c0a  src/main/jniLibs/x86_64/libffmpegJNI.so

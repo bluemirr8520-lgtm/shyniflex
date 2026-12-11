@@ -1,0 +1,16 @@
+Media3 FFmpeg audio decoder extension
+
+AndroidX Media3 1.10.1 decoder wrapper:
+Copyright The Android Open Source Project, Apache License 2.0.
+Source commit 5fb306449733dd71595700c1227ad6087578c559:
+https://github.com/androidx/media
+
+FFmpeg 6.0 audio decoders:
+Copyright the FFmpeg developers, LGPL version 2.1 or later.
+GPL, version-3 and nonfree components are disabled in this build.
+Corresponding unmodified source:
+https://ffmpeg.org/releases/ffmpeg-6.0.tar.xz
+
+The project ffmpeg-extension module includes the FFmpeg source archive,
+JNI wrapper, generated configurations and rebuild scripts for replacing
+the shared libffmpegJNI.so library.

@@ -1,0 +1,131 @@
+{
+  "media3Version": "1.10.1",
+  "media3Commit": "5fb306449733dd71595700c1227ad6087578c559",
+  "ffmpegVersion": "6.0",
+  "androidApi": 26,
+  "ndk": "r26b",
+  "verification": "ELF, compiled decoder symbols/configuration, JNI exports and dependencies; runtime PCM decoding is verified separately by Android instrumentation",
+  "abis": {
+    "arm64-v8a": {
+      "bytes": 1731040,
+      "sha256": "3691320869c45e62b5755a54d1ee605e8b7bd7548eee8f0342ca345556d823db",
+      "loadAlignments": [
+        16384,
+        16384,
+        16384,
+        16384
+      ],
+      "jniExports": 9,
+      "compiledDecoders": [
+        "aac",
+        "aac_latm",
+        "ac3",
+        "alac",
+        "amrnb",
+        "amrwb",
+        "dca",
+        "eac3",
+        "flac",
+        "mlp",
+        "mp2",
+        "mp2float",
+        "mp3",
+        "mp3float",
+        "opus",
+        "pcm_alaw",
+        "pcm_mulaw",
+        "truehd",
+        "vorbis"
+      ],
+      "dependencies": [
+        "libandroid.so",
+        "libc.so",
+        "libdl.so",
+        "liblog.so",
+        "libm.so"
+      ],
+      "license": "LGPL-2.1-or-later; GPL, version3 and nonfree disabled"
+    },
+    "armeabi-v7a": {
+      "bytes": 1601284,
+      "sha256": "c341d05b4b664ccefa198f19e752ad653d3788a9d408dcc9531590ffe3f491c0",
+      "loadAlignments": [
+        16384,
+        16384,
+        16384,
+        16384
+      ],
+      "jniExports": 9,
+      "compiledDecoders": [
+        "aac",
+        "aac_latm",
+        "ac3",
+        "alac",
+        "amrnb",
+        "amrwb",
+        "dca",
+        "eac3",
+        "flac",
+        "mlp",
+        "mp2",
+        "mp2float",
+        "mp3",
+        "mp3float",
+        "opus",
+        "pcm_alaw",
+        "pcm_mulaw",
+        "truehd",
+        "vorbis"
+      ],
+      "dependencies": [
+        "libandroid.so",
+        "libc.so",
+        "libdl.so",
+        "liblog.so",
+        "libm.so"
+      ],
+      "license": "LGPL-2.1-or-later; GPL, version3 and nonfree disabled"
+    },
+    "x86_64": {
+      "bytes": 1824128,
+      "sha256": "541802a6809928124a68867a2e5e8b9a7fbd3b22027872aff06b959419fb5c0a",
+      "loadAlignments": [
+        16384,
+        16384,
+        16384,
+        16384
+      ],
+      "jniExports": 9,
+      "compiledDecoders": [
+        "aac",
+        "aac_latm",
+        "ac3",
+        "alac",
+        "amrnb",
+        "amrwb",
+        "dca",
+        "eac3",
+        "flac",
+        "mlp",
+        "mp2",
+        "mp2float",
+        "mp3",
+        "mp3float",
+        "opus",
+        "pcm_alaw",
+        "pcm_mulaw",
+        "truehd",
+        "vorbis"
+      ],
+      "dependencies": [
+        "libandroid.so",
+        "libc.so",
+        "libdl.so",
+        "liblog.so",
+        "libm.so"
+      ],
+      "license": "LGPL-2.1-or-later; GPL, version3 and nonfree disabled"
+    }
+  },
+  "ffmpegSourceSha256": "57be87c22d9b49c112b6d24bc67d42508660e6b718b3db89c44e47e289137082"
+}

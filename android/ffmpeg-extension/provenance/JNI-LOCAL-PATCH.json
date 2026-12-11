@@ -1,0 +1,11 @@
+{
+  "PatchedSha256": "0d7cbd24d2cf53232acdba546b87ef18982aef8707e168519782200db1bede96",
+  "UpstreamCommit": "5fb306449733dd71595700c1227ad6087578c559",
+  "Source": "Media3 1.10.1 decoder_ffmpeg JNI",
+  "Files": [
+    "src/main/jni/ffmpeg_jni.cc"
+  ],
+  "Purpose": "Initialize TrueHD stereo/mono channel-count hint and preserve it across context recreation on reset",
+  "UpstreamSha256": "cebafb59c70cd7082d40a94d33680f8627547994758fbd8551ab4b3434d4088c",
+  "Issue": "https://github.com/androidx/media/issues/1843"
+}
