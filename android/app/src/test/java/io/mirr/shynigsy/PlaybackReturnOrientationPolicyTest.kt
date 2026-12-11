@@ -115,4 +115,49 @@ class PlaybackReturnOrientationPolicyTest {
         assertEquals(450L, gate.observe(Surface.ROTATION_0, 0, 1_500))
         assertTrue(gate.isStable(1_950))
     }
+
+    @Test fun neitherMatchingPoseNorElapsedTimeMayReleaseBeforeTheReturnedFrame() {
+        val gate = PlaybackReturnReleaseGate()
+        assertFalse(gate.canRelease(10_000, stablePose = true))
+        assertFalse(gate.canRelease(10_000, stablePose = false))
+        assertNull(gate.timeoutRemainingMs(10_000))
+    }
+
+    @Test fun matchingPoseStillReleasesAfter450MillisecondsOnceTheListHasDrawn() {
+        val pose = PlaybackReturnPoseGate()
+        val release = PlaybackReturnReleaseGate()
+        release.frameDrawn(1_000)
+        pose.observe(Surface.ROTATION_0, 0, 1_000)
+        assertFalse(release.canRelease(1_449, pose.isStable(1_449)))
+        assertTrue(release.canRelease(1_450, pose.isStable(1_450)))
+    }
+
+    @Test fun unknownOrDifferentPoseCannotKeepTheReturnedListLockedBeyondTwoSeconds() {
+        for (angle in listOf(-1, 90, 180, 270)) {
+            val pose = PlaybackReturnPoseGate()
+            val release = PlaybackReturnReleaseGate()
+            release.frameDrawn(1_000)
+            pose.observe(Surface.ROTATION_0, angle, 1_000)
+            assertFalse(release.canRelease(2_999, pose.isStable(2_999)))
+            assertEquals(1L, release.timeoutRemainingMs(2_999))
+            assertTrue(release.canRelease(3_000, pose.isStable(3_000)))
+        }
+    }
+
+    @Test fun additionalDrawsDoNotPostponeTheFallback() {
+        val gate = PlaybackReturnReleaseGate()
+        gate.frameDrawn(1_000)
+        gate.frameDrawn(2_900)
+        assertTrue(gate.canRelease(3_000, stablePose = false))
+    }
+
+    @Test fun aNewPlaybackOrResumeMustDrawAgainBeforeAnyOldDeadlineCanRelease() {
+        val gate = PlaybackReturnReleaseGate()
+        gate.frameDrawn(1_000)
+        gate.reset()
+        assertFalse(gate.canRelease(4_000, stablePose = true))
+        gate.frameDrawn(4_000)
+        assertFalse(gate.canRelease(5_999, stablePose = false))
+        assertTrue(gate.canRelease(6_000, stablePose = false))
+    }
 }

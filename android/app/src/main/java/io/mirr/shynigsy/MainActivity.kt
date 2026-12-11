@@ -210,6 +210,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        if (playbackOrientation.reconcilePendingPlayback()) playbackInFlight.value = false
         playbackOrientation.onResume()
         if (::model.isInitialized && !playbackInFlight.value) model.refreshSpoilerStatus(force = true)
     }

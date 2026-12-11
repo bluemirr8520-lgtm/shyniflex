@@ -661,7 +661,7 @@ class PicturePlaybackRegressionTest {
         assertTrue(NetworkSecurityPolicy.getInstance().isCleartextTrafficPermitted("127.0.0.1"))
         val settings = context.getSharedPreferences("gsy_settings", Context.MODE_PRIVATE)
         val keys = setOf("playback_engine", "playback_speed", "resize_mode", "resize_scale", "subtitle_vertical",
-            "picture_settings_v1", "picture_presets_v1", "picture_selected_preset_v1")
+            "picture_settings_v1", "picture_presets_v1", "picture_selected_preset_v1", "picture_smooth_playback_migrated_v1")
         val previous = keys.associateWith { settings.all[it] }
         val encrypted = context.getSharedPreferences("encrypted_sessions", Context.MODE_PRIVATE)
         val previousServer = encrypted.getString("last_server", null)
@@ -671,7 +671,7 @@ class PicturePlaybackRegressionTest {
                 settings.edit().putString("playback_engine", "exo").putFloat("playback_speed", SPEED)
                     .putInt("resize_mode", 0).putFloat("resize_scale", 1f).putBoolean("subtitle_vertical", false)
                     .putString("picture_settings_v1", encodePictureSettings(initial)).remove("picture_presets_v1")
-                    .remove("picture_selected_preset_v1").commit()
+                    .remove("picture_selected_preset_v1").putBoolean("picture_smooth_playback_migrated_v1", true).commit()
                 sessions.save(fixture.origin, "picture-synthetic-token", "합성 보정 검사")
                 action(fixture, settings)
                 fixture.assertHealthy()

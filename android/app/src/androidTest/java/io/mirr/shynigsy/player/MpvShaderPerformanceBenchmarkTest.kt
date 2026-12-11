@@ -1,0 +1,288 @@
+package io.mirr.shynigsy.player
+
+import android.app.KeyguardManager
+import android.content.Context
+import android.content.pm.ActivityInfo
+import android.graphics.Bitmap
+import android.net.Uri
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.os.PowerManager
+import android.os.SystemClock
+import android.util.Log
+import android.view.PixelCopy
+import android.view.SurfaceView
+import android.view.WindowManager
+import androidx.media3.common.AudioAttributes
+import androidx.media3.common.MediaItem
+import androidx.media3.common.Player
+import androidx.media3.ui.PlayerView
+import androidx.test.core.app.ActivityScenario
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
+import io.mirr.shynigsy.MainActivity
+import io.mirr.shynigsy.player.mpv.MpvPlayer
+import io.mirr.shynigsy.player.mpv.ShaderFrameSize
+import io.mirr.shynigsy.player.mpv.plezyArtcnnGles
+import io.mirr.shynigsy.player.mpv.plezyNvScalerGles
+import io.mirr.shynigsy.player.mpv.realtimeShaderSource
+import `is`.xyz.mpv.MPVLib
+import java.io.File
+import java.security.MessageDigest
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+import kotlin.math.abs
+import org.json.JSONArray
+import org.json.JSONObject
+import org.junit.Assert.*
+import org.junit.Test
+import org.junit.runner.RunWith
+
+/**
+ * Synthetic MPV measurement only. No sessions, server, progress reporting or production preferences.
+ * Reuses the shipped QA application's MpvPlayer; no production benchmark hook is required.
+ * shaderCase=all, 1080, low, or a full case ID; benchmarkLabel=baseline|candidate.
+ * Each case records 0-3s separately from 3-9s, starting at prepare(). Low-resolution media loops.
+ * Performance has NO pass threshold. Missing frames, stalls and shader failures remain in reports.
+ * First-frame time includes decoder/startup/driver compilation; it is NOT pure shader compile time.
+ */
+@RunWith(AndroidJUnit4::class)
+class MpvShaderPerformanceBenchmarkTest {
+    private val instrumentation get() = InstrumentationRegistry.getInstrumentation()
+
+    @Test fun measureRepresentativeOriginalAndRealtimePaths() {
+        val context = instrumentation.targetContext
+        assertEquals("Synthetic benchmark must use the isolated QA app", "io.mirr.shyniflex.renewed.spoilerqa", context.packageName)
+        assertFalse("Unlock the device first", (context.getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager).isKeyguardLocked)
+        val arguments = InstrumentationRegistry.getArguments()
+        val label = arguments.getString("benchmarkLabel").orEmpty()
+            .takeIf { Regex("[A-Za-z0-9][A-Za-z0-9._-]{0,31}").matches(it) } ?: "baseline"
+        val requested = arguments.getString("shaderCase") ?: "all"
+        val sources = listOf(Source("1080", "picture-perf-1080-h264.mp4", 12_000), Source("low", "gesture-av.mp4", 6_000))
+        val families = listOf("nis" to "plezy/nvscaler", "artcnn" to "plezy/artcnn_c4f16_neutral",
+            "anime-fast-a" to "plezy/anime4k_fast_modeA", "anime-hq-ca" to "plezy/anime4k_hq_modeCA")
+        val cases = sources.flatMap { source ->
+            listOf(Case(source, "neutral", null, false),
+                Case(source, "quality", if (source.id == "low") "plezy/quality_upscale" else "plezy/quality_detail", false)) +
+                families.flatMap { (name, id) -> listOf(Case(source, "$name-original", id, false), Case(source, "$name-realtime", id, true)) }
+        }.filter { requested == "all" || requested == it.source.id || requested == it.id }
+        assertTrue("Unknown shaderCase", cases.isNotEmpty())
+        val output = File(context.cacheDir, "mpv-shader-performance").apply { mkdirs() }
+        val reports = JSONArray()
+        try {
+            for (case in cases) {
+                val bytes = instrumentation.context.assets.open("media3/${case.source.asset}").use { it.readBytes() }
+                val clip = File(output, "synthetic-${case.source.asset}").apply { writeBytes(bytes) }
+                val report = try { measure(context, case, clip) } finally { clip.delete() }
+                report.put("label", label).put("case", case.id).put("assetSha256", sha256(bytes))
+                    .put("selectedShaderId", case.shader ?: JSONObject.NULL).put("requestedRealtime", case.realtime)
+                    .put("fixture", case.source.asset).put("sdk", Build.VERSION.SDK_INT)
+                    .put("applicationVersion", context.packageManager.getPackageInfo(context.packageName, 0).versionName)
+                    .put("scope", "Local synthetic SDR; production MpvPlayer in a QA-only PlayerView; no accounts/network/history")
+                    .put("gpuTiming", "Unavailable: shipped JNI has no MPV_FORMAT_NODE getter; no gfxinfo proxy used")
+                File(output, "$label-${case.id}.json").writeText(report.toString(2))
+                reports.put(report)
+                File(output, "$label-summary.json").writeText(JSONObject().put("cases", reports).toString(2))
+                Log.i("MpvShaderBenchmark", JSONObject().put("case", case.id).put("path", report.optString("path"))
+                    .put("firstFrameMs", report.opt("firstFrameMs")).put("initial", report.getJSONObject("initial"))
+                    .put("steady", report.getJSONObject("steady")).put("issues", report.getJSONArray("issues")).toString())
+            }
+        } finally {
+            File(output, "$label-summary.json").writeText(JSONObject().put("cases", reports).toString(2))
+        }
+        assertEquals("All selected cases must produce measurement reports", cases.size, reports.length())
+    }
+
+    private fun measure(context: Context, case: Case, clip: File): JSONObject {
+        val issues = linkedSetOf<String>()
+        val samples = mutableListOf<Sample>()
+        val firstFrame = AtomicLong(-1)
+        val gpuErrors = AtomicInteger()
+        val shaderUnavailable = AtomicInteger()
+        var prepareAt = 0L
+        var shaderReady = -1L
+        var activePath = "pending"
+        var expectedHashes = emptyList<String>()
+        var actualHashes = emptyList<String>()
+        var verifiedAssetPaths = emptyList<String>()
+        var actualRealtime = false
+        var dimensions = JSONObject()
+        var pixelResult = JSONObject()
+        var active: MpvPlayer? = null
+        var view: PlayerView? = null
+        val thermalStart = thermal(context)
+        val errors = object : MPVLib.LogObserver {
+            override fun logMessage(prefix: String, level: Int, text: String) {
+                // Count only; never persist arbitrary native strings, media paths or shader dumps.
+                if (prefix.startsWith("vo/gpu") && level in 1..MPVLib.MpvLogLevel.MPV_LOG_LEVEL_ERROR) gpuErrors.incrementAndGet()
+            }
+        }
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            scenario.onActivity { activity ->
+                activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+                activity.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            }
+            val layoutDeadline = SystemClock.elapsedRealtime() + 4_000
+            while (SystemClock.elapsedRealtime() < layoutDeadline) {
+                var landscape = false
+                scenario.onActivity { landscape = it.resources.configuration.screenWidthDp > it.resources.configuration.screenHeightDp }
+                if (landscape) break
+                Thread.sleep(50)
+            }
+            try {
+                scenario.onActivity { activity ->
+                    activity.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                    view = PlayerView(activity).apply { useController = false; keepScreenOn = true }
+                    activity.setContentView(view)
+                    val player = MpvPlayer(context, headers = emptyMap()).apply {
+                        volume = 0f
+                        setAudioAttributes(AudioAttributes.DEFAULT, false)
+                        onLibraryShaderUnavailable = { shaderUnavailable.incrementAndGet() }
+                        setPictureSettings(PictureSettings(libraryShaderId = case.shader, shaderRealtime = case.realtime))
+                        addListener(object : Player.Listener {
+                            override fun onRenderedFirstFrame() { firstFrame.compareAndSet(-1, SystemClock.elapsedRealtime() - prepareAt) }
+                        })
+                    }
+                    active = player
+                    view!!.player = player
+                    MPVLib.addLogObserver(errors)
+                    player.setMediaItem(MediaItem.fromUri(Uri.fromFile(clip)))
+                    prepareAt = SystemClock.elapsedRealtime()
+                    player.prepare()
+                    // Keep the same local decode workload running for all nine-second windows.
+                    MPVLib.setPropertyString("loop-file", "inf")
+                    player.play()
+                }
+                while (SystemClock.elapsedRealtime() - prepareAt < 9_000) {
+                    scenario.onActivity {
+                        val player = requireNotNull(active)
+                        val elapsed = SystemClock.elapsedRealtime() - prepareAt
+                        player.playerError?.let { issues += "player_error_${it.errorCode}" }
+                        val surface = view!!.videoSurfaceView as? SurfaceView
+                        val width = MPVLib.getPropertyInt("video-params/w") ?: 0
+                        val height = MPVLib.getPropertyInt("video-params/h") ?: 0
+                        val outputWidth = surface?.holder?.surfaceFrame?.width() ?: 0
+                        val outputHeight = surface?.holder?.surfaceFrame?.height() ?: 0
+                        actualRealtime = player.usesRealtimeShader
+                        val size = ShaderFrameSize(width, height, outputWidth, outputHeight)
+                        if (width > 0 && height > 0 && outputWidth > 0 && outputHeight > 0) {
+                            dimensions = JSONObject().put("inputWidth", width).put("inputHeight", height)
+                                .put("outputWidth", outputWidth).put("outputHeight", outputHeight)
+                                .put("osdWidth", number("osd-dimensions/w") ?: JSONObject.NULL)
+                                .put("osdHeight", number("osd-dimensions/h") ?: JSONObject.NULL)
+                                .put("containerFps", number("container-fps") ?: JSONObject.NULL)
+                                .put("displayFps", number("display-fps") ?: JSONObject.NULL)
+                            if (shaderReady < 0 && player.playbackState == Player.STATE_READY) {
+                                val inactive = case.shader == null || size.allPassesInactive(case.shader, false)
+                                val expectedRealtime = case.realtime && !inactive
+                                val assets = if (inactive) emptyList() else BundledShaderCatalog.from(context).find(case.shader)?.assetPaths.orEmpty()
+                                val expected = when {
+                                    inactive -> emptyList()
+                                    expectedRealtime -> listOf(realtimeShaderSource(requireNotNull(case.shader)).toByteArray())
+                                    else -> assets.map { expectedSource(context, it) }
+                                }
+                                val paths = MPVLib.getPropertyString("glsl-shaders").orEmpty().split(':').filter { path -> path.isNotBlank() }
+                                expectedHashes = expected.map(::sha256)
+                                actualHashes = paths.map { path -> File(path).nameWithoutExtension }
+                                if (actualRealtime == expectedRealtime && actualHashes == expectedHashes && paths.all { path -> File(path).isFile }) {
+                                    // Hash-addressed names are checked against bytes once, not on every sample.
+                                    if (paths.map { path -> sha256(File(path).readBytes()) } != expectedHashes) issues += "shader_file_hash_mismatch"
+                                    shaderReady = elapsed
+                                    verifiedAssetPaths = assets
+                                    activePath = when { case.shader == null -> "neutral"; inactive -> "inactive_no_upscale"; actualRealtime -> "realtime"; else -> "original" }
+                                }
+                            }
+                        }
+                        samples += Sample(elapsed, number("time-pos")?.times(1_000), number("video-pts")?.times(1_000),
+                            number("frame-drop-count"), number("decoder-frame-drop-count"), number("vo-delayed-frame-count"),
+                            number("mistimed-frame-count"), number("avsync"), player.playbackState,
+                            number("demuxer-cache-duration"), MPVLib.getPropertyBoolean("paused-for-cache") == true)
+                    }
+                    Thread.sleep(100)
+                }
+                pixelResult = pixels(view!!.videoSurfaceView as? SurfaceView)
+                if (firstFrame.get() < 0) issues += "no_first_frame_in_measurement"
+                if (shaderReady < 0) issues += "requested_chain_not_observed"
+                if (shaderUnavailable.get() > 0) issues += "shader_unavailable"
+                if (gpuErrors.get() > 0) issues += "gpu_error_log"
+            } finally {
+                scenario.onActivity { view?.player = null; active?.release() }
+                MPVLib.removeLogObserver(errors)
+            }
+        }
+        return JSONObject().put("path", activePath).put("actualRealtime", actualRealtime)
+            .put("verifiedAssetPaths", JSONArray(verifiedAssetPaths)).put("expectedShaderHashes", JSONArray(expectedHashes))
+            .put("installedShaderHashes", JSONArray(actualHashes)).put("dimensions", dimensions)
+            .put("firstFrameMs", firstFrame.get().takeIf { it >= 0 } ?: JSONObject.NULL)
+            .put("shaderFilesObservedMs", shaderReady.takeIf { it >= 0 } ?: JSONObject.NULL)
+            .put("gpuErrorCount", gpuErrors.get()).put("shaderUnavailableCount", shaderUnavailable.get())
+            .put("pixels", pixelResult).put("thermalStart", thermalStart).put("thermalEnd", thermal(context))
+            .put("initial", window(samples, 0, 3_000, case.source.durationMs))
+            .put("steady", window(samples, 3_000, 9_000, case.source.durationMs))
+            .put("samples", JSONArray(samples.map { it.json() })).put("issues", JSONArray(issues.toList()))
+    }
+
+    private fun expectedSource(context: Context, path: String): ByteArray {
+        val original = context.assets.open(path).use { it.readBytes() }
+        val raw = original.toString(Charsets.UTF_8)
+        val adapted = when {
+            path.startsWith("shaders/plezy/artcnn/") -> plezyArtcnnGles(path, raw)
+            path == "shaders/plezy/nvscaler/NVScaler.glsl" -> plezyNvScalerGles(raw)
+            else -> raw
+        }
+        return if (adapted === raw) original else
+            ("// Android OpenGL ES adaptation, 2026-11-24. Original notices follow.\n" + adapted).toByteArray()
+    }
+
+    private fun window(all: List<Sample>, start: Long, end: Long, duration: Long): JSONObject {
+        val samples = all.filter { it.ms in start until end }
+        fun counter(get: (Sample) -> Double?): Any {
+            val values = samples.mapNotNull(get)
+            return if (values.size < 2) JSONObject.NULL else values.zipWithNext().sumOf { (a, b) -> (b - a).coerceAtLeast(0.0) }
+        }
+        fun progress(get: (Sample) -> Double?): Any {
+            val values = samples.mapNotNull(get)
+            return if (values.size < 2) JSONObject.NULL else values.zipWithNext().sumOf { (a, b) ->
+                if (b >= a) b - a else if (a > duration * .5 && b < duration * .5) duration - a + b else 0.0
+            }
+        }
+        return JSONObject().put("sampleCount", samples.size)
+            .put("observedWallMs", if (samples.size > 1) samples.last().ms - samples.first().ms else JSONObject.NULL)
+            .put("clockProgressMs", progress { it.clock }).put("videoPtsProgressMs", progress { it.videoPts })
+            .put("voDropDelta", counter { it.voDrops }).put("decoderDropDelta", counter { it.decoderDrops })
+            .put("voDelayedDelta", counter { it.delayed }).put("mistimedDelta", counter { it.mistimed })
+            .put("maxAbsAvsyncSeconds", samples.mapNotNull { it.avsync?.let(::abs) }.maxOrNull() ?: JSONObject.NULL)
+            .put("bufferingSamples", samples.count { it.state == Player.STATE_BUFFERING })
+            .put("cachePausedSamples", samples.count { it.cachePaused })
+    }
+
+    private fun pixels(surface: SurfaceView?): JSONObject {
+        if (surface == null || !surface.holder.surface.isValid) return JSONObject().put("status", "no_surface")
+        val bitmap = Bitmap.createBitmap(48, 27, Bitmap.Config.ARGB_8888)
+        val ready = CountDownLatch(1)
+        var status = PixelCopy.ERROR_UNKNOWN
+        PixelCopy.request(surface, bitmap, { status = it; ready.countDown() }, Handler(Looper.getMainLooper()))
+        val completed = ready.await(2, TimeUnit.SECONDS)
+        val values = IntArray(48 * 27)
+        if (completed && status == PixelCopy.SUCCESS) bitmap.getPixels(values, 0, 48, 0, 0, 48, 27)
+        if (completed) bitmap.recycle()
+        return JSONObject().put("status", if (completed) status else "timeout").put("distinctColors", values.toSet().size)
+    }
+
+    private fun thermal(context: Context): Int = if (Build.VERSION.SDK_INT >= 29)
+        (context.getSystemService(Context.POWER_SERVICE) as PowerManager).currentThermalStatus else -1
+    private fun number(name: String): Double? = MPVLib.getPropertyDouble(name)?.takeIf { it.isFinite() }
+    private fun sha256(bytes: ByteArray) = MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
+    private data class Source(val id: String, val asset: String, val durationMs: Long)
+    private data class Case(val source: Source, val name: String, val shader: String?, val realtime: Boolean) { val id get() = "${source.id}-$name" }
+    private data class Sample(val ms: Long, val clock: Double?, val videoPts: Double?, val voDrops: Double?, val decoderDrops: Double?,
+        val delayed: Double?, val mistimed: Double?, val avsync: Double?, val state: Int, val cache: Double?, val cachePaused: Boolean) {
+        fun json() = JSONObject().put("ms", ms).put("clockMs", clock ?: JSONObject.NULL).put("videoPtsMs", videoPts ?: JSONObject.NULL)
+            .put("voDrops", voDrops ?: JSONObject.NULL).put("decoderDrops", decoderDrops ?: JSONObject.NULL)
+            .put("voDelayed", delayed ?: JSONObject.NULL).put("mistimed", mistimed ?: JSONObject.NULL)
+            .put("avsyncSeconds", avsync ?: JSONObject.NULL).put("state", state).put("cacheSeconds", cache ?: JSONObject.NULL).put("cachePaused", cachePaused)
+    }
+}

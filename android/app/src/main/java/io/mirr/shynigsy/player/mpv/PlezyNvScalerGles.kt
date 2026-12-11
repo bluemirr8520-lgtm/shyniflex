@@ -12,7 +12,17 @@ internal fun plezyNvScalerGles(source: String): String {
         .replace("2 * 1127.f", "2.0 * 1127.f")
     val edge = source.substringAfter("vec4 GetEdgeMap(").substringBefore("void LoadFilterBanksSh(")
     val filters = source.substringAfter("float CalcLTI(").substringBefore("void hook()")
-    val functions = ("vec4 GetEdgeMap(" + edge + "float CalcLTI(" + filters)
+    val normal = filters.substringAfter("float FilterNormal(").substringBefore("float AddDirFilters(")
+    // All six columns use the same vertical phase. Decode its six coefficients once;
+    // leave the multiply/add order, horizontal coefficients and directional filters intact.
+    val cachedNormal = normal.replace("float h_acc = 0.0f;", """
+        float phaseYCoefficients[6];
+        for (int i = 0; i < 6; ++i) {
+            phaseYCoefficients[i] = shCoefScaler[phase_y_frac_int][i];
+        }
+        float h_acc = 0.0f;
+    """.trimIndent()).replace("p[i][j] * shCoefScaler[phase_y_frac_int][i]", "p[i][j] * phaseYCoefficients[i]")
+    val functions = ("vec4 GetEdgeMap(" + edge + "float CalcLTI(" + filters.replace(normal, cachedNormal))
         // Local initializers depend on samples. GLSL ES requires constant expressions for const.
         .replace(Regex("""(?m)^(\s+)const (float|bool|int|vec4) """), "$1$2 ")
         // GLSL ES 3.0 only permits one-dimensional arrays.

@@ -6,6 +6,95 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class PicturePresetStoreTest {
+
+    @Test fun smoothPlaybackMigrationChangesOnlyCurrentBooleanAndKeepsRawPresetData() {
+        val preferences = MemoryPreferences()
+        val store = PicturePresetStore(preferences)
+        val original = PictureSettings(4, 3, -2, libraryShaderId = "plezy/nvscaler", redTone = 9,
+            darkNoise = 2, shaderRealtime = false)
+        val saved = store.save("유지할 설정", original)
+        val raw = JSONObject(encodePictureSettings(original)).put("balanced", true)
+            .put("futureField", JSONObject("""{"enabled":true,"values":[1,"keep",null]}""")).toString()
+        val rawPresets = JSONObject(preferences.getString("picture_presets_v1", null)!!)
+            .put("futurePresetField", "keep").toString()
+        preferences.edit().putString("picture_settings_v1", raw).putString("picture_presets_v1", rawPresets)
+            .putString("picture_selected_preset_v1", saved.id).putString("playback_engine", "mpv")
+            .putInt("resize_mode", 4).putBoolean("picture_plezy_default_migrated_v1", false).apply()
+        val before = preferences.all.toMap()
+        store.migrateSmoothPlaybackOnce()
+        val expectedRaw = JSONObject(raw).put("shaderRealtime", true).toString()
+        assertEquals(before + mapOf("picture_settings_v1" to expectedRaw,
+            "picture_smooth_playback_migrated_v1" to true), preferences.all)
+        assertEquals(original.copy(shaderRealtime = true), store.readCurrent())
+        assertEquals(saved, store.currentPreset())
+        assertEquals(listOf(saved), store.list())
+    }
+
+    @Test fun smoothPlaybackMigrationDoesNotOverrideALaterOriginalShaderChoice() {
+        val preferences = MemoryPreferences()
+        val original = PictureSettings(4, 3, -2, libraryShaderId = "plezy/anime4k_fast_modeA",
+            shaderRealtime = false)
+        val store = PicturePresetStore(preferences)
+        store.writeCurrent(original)
+        store.migrateSmoothPlaybackOnce()
+        assertEquals(original.copy(shaderRealtime = true), store.readCurrent())
+        store.writeCurrent(original)
+        val beforeReopen = preferences.all
+        repeat(2) {
+            val reopened = PicturePresetStore(preferences)
+            reopened.migrateSmoothPlaybackOnce()
+            assertEquals(original, reopened.readCurrent())
+            assertEquals(beforeReopen, preferences.all)
+        }
+    }
+
+    @Test fun smoothPlaybackMigrationKeepsFreshAndAlreadyEnabledStorageUnchanged() {
+        val preferences = MemoryPreferences()
+        val store = PicturePresetStore(preferences)
+        store.migrateSmoothPlaybackOnce()
+        assertEquals(mapOf("picture_smooth_playback_migrated_v1" to true), preferences.all)
+        assertTrue(store.readCurrent().shaderRealtime)
+        for (value in listOf(true, null, "false", 0, JSONObject.NULL)) {
+            val other = MemoryPreferences()
+            val raw = JSONObject(encodePictureSettings(PictureSettings(brightness = 3))).apply {
+                if (value == null) remove("shaderRealtime") else put("shaderRealtime", value)
+            }.toString() + " "
+            other.edit().putString("picture_settings_v1", raw).apply()
+            PicturePresetStore(other).migrateSmoothPlaybackOnce()
+            assertEquals(raw, other.getString("picture_settings_v1", null))
+            assertTrue(other.getBoolean("picture_smooth_playback_migrated_v1", false))
+        }
+    }
+
+    @Test fun smoothPlaybackMigrationConsumesDamagedStorageWithoutOverwritingIt() {
+        for (raw in listOf("", "{broken", "[]", "null", """{"shaderRealtime":false""")) {
+            val preferences = MemoryPreferences()
+            preferences.edit().putString("picture_settings_v1", raw).apply()
+            val store = PicturePresetStore(preferences)
+            store.migrateSmoothPlaybackOnce()
+            assertEquals(raw, preferences.getString("picture_settings_v1", null))
+            assertTrue(preferences.getBoolean("picture_smooth_playback_migrated_v1", false))
+            store.writeCurrent(PictureSettings(shaderRealtime = false))
+            PicturePresetStore(preferences).migrateSmoothPlaybackOnce()
+            assertFalse(store.readCurrent().shaderRealtime)
+        }
+        val wrongType = MemoryPreferences()
+        wrongType.edit().putBoolean("picture_settings_v1", false).apply()
+        PicturePresetStore(wrongType).migrateSmoothPlaybackOnce()
+        assertEquals(false, wrongType.all["picture_settings_v1"])
+        assertTrue(wrongType.getBoolean("picture_smooth_playback_migrated_v1", false))
+    }
+
+    @Test fun enablingRealtimeCannotTurnLegacyManualValuesIntoMigratableDefaults() {
+        val preferences = MemoryPreferences()
+        val original = PictureSettings(brightness = 8, redTone = -8, darkNoise = 1, shaderRealtime = false)
+        preferences.edit().putString("picture_settings_v1", encodePictureSettings(original)).apply()
+        val store = PicturePresetStore(preferences)
+        store.migrateSmoothPlaybackOnce()
+        assertEquals(original.copy(shaderRealtime = true), store.readCurrent())
+        assertEquals(original.copy(shaderRealtime = true), PicturePresetStore(preferences).readCurrent())
+    }
+
     @Test fun presetIdentityIgnoresLegacyRedWithoutChangingSavedPresetData() {
         val preferences = MemoryPreferences()
         val store = PicturePresetStore(preferences)
