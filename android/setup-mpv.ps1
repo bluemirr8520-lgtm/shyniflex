@@ -47,9 +47,9 @@ function Get-VerifiedMpvArtifact {
 $mpvApkPath = Join-Path $mpvSourceDir "mpv-android-$mpvTag.apk"
 $mpvSourcesPath = Join-Path $mpvSourceDir "mpv-android-$mpvTag-source.zip"
 $sourceManifest = Get-Content -Raw -LiteralPath (Join-Path $mpvLicenseDir 'NATIVE-SOURCE-MANIFEST.json') | ConvertFrom-Json
-if ($sourceManifest.hdr_build) {
+if ($sourceManifest.hdr_build -or $RuntimeApk) {
     # The APK embeds this manifest, so pin the distributed native entries individually.
-    $mpvApkUrl = $sourceManifest.hdr_build.apk_url
+    if ($sourceManifest.hdr_build) { $mpvApkUrl = $sourceManifest.hdr_build.apk_url }
     $mpvApkPath = if ($RuntimeApk) { (Resolve-Path -LiteralPath $RuntimeApk).Path }
         else { Join-Path $mpvSourceDir ("shyniflex-" + $sourceManifest.application_release + ".apk") }
     if (!(Test-Path -LiteralPath $mpvApkPath -PathType Leaf)) {
@@ -86,7 +86,18 @@ try {
     if (Compare-Object $expectedPaths @($sourceManifest.native_library_hashes.path)) {
         throw 'The native source manifest does not match the supported ABI set.'
     }
+    $nativeOverrides = @{}
     foreach ($library in $sourceManifest.native_library_hashes) {
+        if ($sourceManifest.gles_compute_build -and $library.path.EndsWith('/libmpv.so')) {
+            $relativePath = $library.path.Substring('jniLibs/'.Length)
+            $override = Join-Path $PSScriptRoot "native-overrides/$relativePath"
+            if (!(Test-Path -LiteralPath $override -PathType Leaf) -or
+                (Get-FileHash -LiteralPath $override -Algorithm SHA256).Hash -ne $library.sha256) {
+                throw "Missing or invalid compute-enabled runtime: $relativePath"
+            }
+            $nativeOverrides[$library.path] = $override
+            continue
+        }
         $name = $library.path.Replace('jniLibs/', 'lib/')
         $entry = $mpvApkArchive.GetEntry($name)
         if (!$entry) { throw "Missing $name" }
@@ -113,7 +124,9 @@ try {
             $mpvEntry = $mpvApkArchive.GetEntry($mpvEntryName)
             if ($null -eq $mpvEntry) { throw "Pinned APK is missing $mpvEntryName" }
             $mpvTarget = Join-Path $mpvAbiDir $mpvLibrary
-            [IO.Compression.ZipFileExtensions]::ExtractToFile($mpvEntry, $mpvTarget, $true)
+            $override = $nativeOverrides["jniLibs/$mpvAbi/$mpvLibrary"]
+            if ($override) { Copy-Item -LiteralPath $override -Destination $mpvTarget -Force }
+            else { [IO.Compression.ZipFileExtensions]::ExtractToFile($mpvEntry, $mpvTarget, $true) }
             $mpvNativeHashes += [PSCustomObject]@{
                 path = "app/src/main/jniLibs/$mpvAbi/$mpvLibrary"
                 sha256 = (Get-FileHash -LiteralPath $mpvTarget -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -155,38 +168,5 @@ $mpvManifest = [ordered]@{
 }
 $mpvManifest | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $mpvSourceDir 'native-manifest.json') -Encoding UTF8
 
-$mpvNotice = @"
-Shyni MPV Android native runtime
-
-Official release: https://github.com/mpv-android/mpv-android/releases/tag/$mpvTag
-APK: $mpvApkUrl
-APK SHA256: $mpvApkSha256
-Matching source: $mpvSourceUrl
-Source SHA256: $mpvSourceSha256
-
-The unmodified official native libraries are bundled for arm64-v8a, armeabi-v7a
-and x86_64. The official CA bundle is copied from assets/cacert.pem.
-The complete matching wrapper/build-recipe source archive is retained in
-android/runtime-source. Individual installed library digests are recorded in
-native-manifest.json. Run setup-mpv.ps1 -Offline to reproduce from cached bytes.
-
-The JNI wrapper is MIT licensed. Its copyright and full license are preserved
-as licenses/mpv-android-MIT.txt. JNI declarations must retain the exact package
-is.xyz.mpv.MPVLib because the bundled libplayer.so resolves that class name.
-
-The bundled libmpv and FFmpeg builds include GPL components and retain their
-upstream licensing. Any redistribution must provide compatible licensing,
-notices and corresponding sources. Exact dependency revisions are documented
-on the pinned release page and in the matching upstream build recipes.
-
-libmpv sources: https://github.com/mpv-player/mpv
-FFmpeg sources: https://github.com/FFmpeg/FFmpeg
-Build recipes: https://github.com/mpv-android/mpv-android/tree/$mpvTag/buildscripts
-"@
-[IO.File]::WriteAllText((Join-Path $mpvSourceDir 'NATIVE-RUNTIME.txt'), $mpvNotice, [Text.UTF8Encoding]::new($false))
-if ($sourceManifest.hdr_build) {
-    Copy-Item -LiteralPath (Join-Path $mpvLicenseDir 'NATIVE-RUNTIME.txt') -Destination (Join-Path $mpvSourceDir 'NATIVE-RUNTIME.txt') -Force
-} else {
-    [IO.File]::WriteAllText((Join-Path $mpvLicenseDir 'NATIVE-RUNTIME.txt'), $mpvNotice, [Text.UTF8Encoding]::new($false))
-}
+Copy-Item -LiteralPath (Join-Path $mpvLicenseDir 'NATIVE-RUNTIME.txt') -Destination (Join-Path $mpvSourceDir 'NATIVE-RUNTIME.txt') -Force
 Write-Output "Installed verified mpv-android ${mpvTag}: $($mpvLibraries.Count) libraries for each of $($mpvAbis.Count) ABIs, CA bundle and license notices."
