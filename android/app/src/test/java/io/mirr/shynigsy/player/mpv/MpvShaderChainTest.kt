@@ -483,7 +483,14 @@ class MpvShaderChainTest {
                 next().invoke()
                 val expected = plezyComputeGles(assetPath, original.toString(Charsets.UTF_8)) { name -> File("src/main/assets", name).readBytes() }
                 assertArrayEquals(expected, applied.last().single().readBytes())
-                assertTrue("//!COMPUTE " in applied.last().single().readText())
+                val hook = applied.last().single().readText()
+                assertTrue("//!COMPUTE " in hook)
+                assertFalse("#extension " in hook)
+                if (path.startsWith("nvscaler/")) {
+                    assertEquals(2, hook.lineSequence().count { it.trim() == "//!SIZE 8 64" })
+                    assertEquals(2, hook.lineSequence().count { it.trim() == "//!FORMAT rgba8" })
+                    assertFalse("//!FORMAT rgba32f" in hook)
+                }
                 chain.rendererFailed()
                 next().invoke()
                 next().invoke()

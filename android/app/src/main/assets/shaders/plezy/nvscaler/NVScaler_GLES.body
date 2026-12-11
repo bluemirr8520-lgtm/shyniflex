@@ -130,6 +130,12 @@ vec4 GetEdgeMap(float p[4][4], int i, int j) {
 	return vec4(weight_0, weight_90, weight_45, weight_135);
 }
 
+// The RGBA8 bank holds the unchanged little-endian IEEE-754 coefficient bytes.
+float readCoefficient(highp sampler2D bank, int tap, int phase) {
+	highp uvec4 bytes = uvec4(round(texelFetch(bank, ivec2(tap, phase), 0) * 255.0));
+	return uintBitsToFloat(bytes.x | (bytes.y << 8u) | (bytes.z << 16u) | (bytes.w << 24u));
+}
+
 void LoadFilterBanksSh(int i0, int di) {
 	// Load up filter banks to shared memory
 	// The work is spread over (kPhaseCount * 2) threads
@@ -138,23 +144,9 @@ void LoadFilterBanksSh(int i0, int di) {
 		int phase = i >> 1;
 		int vIdx = i & 1;
 
-		vec4 v = vec4(texelFetch(coef_scaler, ivec2(vIdx, phase), 0));
-		int filterOffset = vIdx * 4;
-		shCoefScaler[phase][filterOffset + 0] = v.x;
-		shCoefScaler[phase][filterOffset + 1] = v.y;
-		if (vIdx == 0)
-		{
-			shCoefScaler[phase][2] = v.z;
-			shCoefScaler[phase][3] = v.w;
-		}
-
-		v = vec4(texelFetch(coef_usm, ivec2(vIdx, phase), 0));
-		shCoefUSM[phase][filterOffset + 0] = v.x;
-		shCoefUSM[phase][filterOffset + 1] = v.y;
-		if (vIdx == 0)
-		{
-			shCoefUSM[phase][2] = v.z;
-			shCoefUSM[phase][3] = v.w;
+		for (int tap = vIdx; tap < kFilterSize; tap += 2) {
+			shCoefScaler[phase][tap] = readCoefficient(coef_scaler, tap, phase);
+			shCoefUSM[phase][tap] = readCoefficient(coef_usm, tap, phase);
 		}
 	}
 }
