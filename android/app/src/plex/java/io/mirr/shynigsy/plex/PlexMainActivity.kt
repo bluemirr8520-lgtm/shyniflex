@@ -29,6 +29,7 @@ import coil3.ImageLoader
 import coil3.SingletonImageLoader
 import coil3.network.NetworkFetcher
 import coil3.network.okhttp.asNetworkClient
+import io.mirr.shynigsy.PlaybackReturnOrientation
 import io.mirr.shynigsy.data.MediaItem
 import io.mirr.shynigsy.player.NativePlayerActivity
 import io.mirr.shynigsy.player.PlaybackCompletionSignals
@@ -50,10 +51,12 @@ class PlexMainActivity : ComponentActivity() {
     private lateinit var model: PlexBrowseModel
     private lateinit var updates: UpdateViewModel
     private lateinit var installFlow: ActivityUpdateInstaller
+    private val playbackOrientation by lazy { PlaybackReturnOrientation(this) }
     private var preparingPlayback = false
     private val playbackInFlight = MutableStateFlow(false)
     private val player = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
         playbackInFlight.value = false
+        playbackOrientation.playbackReturned()
         val payload = if (result.resultCode == RESULT_OK) result.data else null
         val returned = (payload?.getStringExtra("completedEpisode") ?: payload?.getStringExtra("playedItem"))
             ?.let { runCatching { MediaItem.fromJson(it) }.getOrNull() }
@@ -70,6 +73,7 @@ class PlexMainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         playbackInFlight.value = savedInstanceState?.getBoolean("update_playback_in_flight") ?: false
+        playbackOrientation.restore(savedInstanceState)
         enableEdgeToEdge()
         SingletonImageLoader.setSafe { context ->
             val network = OkHttpClient.Builder().followRedirects(false).followSslRedirects(false).build()
@@ -115,7 +119,29 @@ class PlexMainActivity : ComponentActivity() {
 
     override fun onSaveInstanceState(outState: Bundle) {
         outState.putBoolean("update_playback_in_flight", playbackInFlight.value)
+        playbackOrientation.save(outState)
         super.onSaveInstanceState(outState)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (playbackOrientation.reconcilePendingPlayback()) playbackInFlight.value = false
+        playbackOrientation.onResume()
+    }
+
+    override fun onPause() {
+        playbackOrientation.onPause()
+        super.onPause()
+    }
+
+    override fun onStop() {
+        playbackOrientation.onStop(isChangingConfigurations)
+        super.onStop()
+    }
+
+    override fun onDestroy() {
+        playbackOrientation.onDestroy()
+        super.onDestroy()
     }
 
     private fun play(item: MediaItem, fromStart: Boolean) {
@@ -128,12 +154,15 @@ class PlexMainActivity : ComponentActivity() {
                 preparingPlayback = false
             } ?: return@launch
             val (server, spec) = playback
+            // Keep the browsing direction while the separate landscape player is above it.
+            playbackOrientation.beforePlayback()
             playbackInFlight.value = true
             try {
                 player.launch(Intent(this@PlexMainActivity, NativePlayerActivity::class.java)
                     .putExtra("server", server).putExtra("spec", spec.toJson()))
             } catch (_: RuntimeException) {
                 playbackInFlight.value = false
+                playbackOrientation.launchFailed()
                 Toast.makeText(this@PlexMainActivity, "재생 화면을 열지 못했습니다. 다시 시도해 주세요.", Toast.LENGTH_LONG).show()
             }
         }

@@ -498,6 +498,7 @@ class NativePlayerActivity : AppCompatActivity() {
         }
         savedInstanceState?.getStringArrayList("watchedReached")?.let { watchedReached.addAll(it) }
         val settings = getSharedPreferences("gsy_settings", MODE_PRIVATE)
+        pictureStore.migrateSmoothPlaybackOnce()
         pictureSettings = pictureStore.readCurrent()
         colorSettings = colorStore.read()
         if (pictureSettings.libraryShaderId?.let { BundledShaderCatalog.from(this).find(it) == null } == true) {

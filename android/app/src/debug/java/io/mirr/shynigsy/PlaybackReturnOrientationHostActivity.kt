@@ -25,8 +25,9 @@ class PlaybackReturnOrientationHostActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        returnOrientation.restore(savedInstanceState)
-        returned = savedInstanceState?.getBoolean("qa_returned") == true
+        val restoredState = savedInstanceState ?: intent.getBundleExtra("qa_saved_orientation")
+        returnOrientation.restore(restoredState)
+        returned = restoredState?.getBoolean("qa_returned") == true
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         label = TextView(this).apply {
             text = "화면 방향 복원 검사"
@@ -61,6 +62,18 @@ class PlaybackReturnOrientationHostActivity : ComponentActivity() {
         label.invalidate()
     }
 
+    fun reconcileMissingResult(): Boolean = returnOrientation.reconcilePendingPlayback().also { recovered ->
+        if (recovered) {
+            returned = true
+            label.invalidate()
+        }
+    }
+
+    fun savedOrientation(): Bundle = Bundle().apply {
+        putBoolean("qa_returned", returned)
+        returnOrientation.save(this)
+    }
+
     @Suppress("DEPRECATION")
     private fun frame() = PlaybackReturnOrientationFrame(resources.configuration.orientation,
         windowManager.defaultDisplay.rotation, requestedOrientation)
@@ -70,7 +83,11 @@ class PlaybackReturnOrientationHostActivity : ComponentActivity() {
         if (hasFocus && ::label.isInitialized) label.invalidate()
     }
 
-    override fun onResume() { super.onResume(); returnOrientation.onResume() }
+    override fun onResume() {
+        super.onResume()
+        if (intent.getBooleanExtra("qa_reconcile_missing_result", false)) reconcileMissingResult()
+        returnOrientation.onResume()
+    }
     override fun onPause() { returnOrientation.onPause(); super.onPause() }
     override fun onStop() { returnOrientation.onStop(isChangingConfigurations); super.onStop() }
     override fun onDestroy() { returnOrientation.onDestroy(); super.onDestroy() }

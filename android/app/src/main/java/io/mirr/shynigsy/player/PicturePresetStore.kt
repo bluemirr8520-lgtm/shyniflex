@@ -6,6 +6,22 @@ import org.json.JSONObject
 
 /** Device-local video preferences. No media identity, playback engine or subtitle settings are stored here. */
 internal class PicturePresetStore(private val preferences: SharedPreferences) {
+    /** Apply the chosen smooth-playback mode once, without rewriting any other saved fields. */
+    fun migrateSmoothPlaybackOnce() = synchronized(lock) {
+        if (preferences.all[SMOOTH_PLAYBACK_MIGRATED_KEY] == true) return@synchronized
+        val stored = preferences.all[CURRENT_KEY] as? String
+        val updated = stored?.let { raw -> runCatching {
+            val json = JSONObject(raw)
+            if (json.opt("shaderRealtime") == false) json.put("shaderRealtime", true).toString() else null
+        }.getOrNull() }
+        preferences.edit().apply {
+            if (updated != null) putString(CURRENT_KEY, updated)
+            // Consume this one-time choice even for missing/damaged data. A later repair or
+            // an explicit switch back to original shaders must not be overridden on reopen.
+            putBoolean(SMOOTH_PLAYBACK_MIGRATED_KEY, true)
+        }.apply()
+    }
+
     fun readCurrent(): PictureSettings = synchronized(lock) {
         val stored = preferences.all[CURRENT_KEY]
         if (stored == null) return@synchronized defaultAndroidPicture
@@ -14,7 +30,8 @@ internal class PicturePresetStore(private val preferences: SharedPreferences) {
         // represents explicit user intent and must remain unchanged.
         // The former balanced-only default is neutralized by decoding for every saved selection.
         val oldDefaults = setOf(PictureSettings(brightness = 8, redTone = -8, darkNoise = 1))
-        if (!preferences.getBoolean(PLEZY_DEFAULT_MIGRATED_KEY, false) &&
+        if (preferences.all[SMOOTH_PLAYBACK_MIGRATED_KEY] != true &&
+            !preferences.getBoolean(PLEZY_DEFAULT_MIGRATED_KEY, false) &&
             preferences.all[SELECTED_KEY] == null && current in oldDefaults && legacyBalancedWasOff(stored as? String)) {
             preferences.edit().putString(CURRENT_KEY, encodePictureSettings(defaultAndroidPicture))
                 .putBoolean(PLEZY_DEFAULT_MIGRATED_KEY, true).apply()
@@ -91,6 +108,7 @@ internal class PicturePresetStore(private val preferences: SharedPreferences) {
         const val PRESETS_KEY = "picture_presets_v1"
         const val SELECTED_KEY = "picture_selected_preset_v1"
         const val PLEZY_DEFAULT_MIGRATED_KEY = "picture_plezy_default_migrated_v1"
+        const val SMOOTH_PLAYBACK_MIGRATED_KEY = "picture_smooth_playback_migrated_v1"
         val lock = Any()
     }
 }

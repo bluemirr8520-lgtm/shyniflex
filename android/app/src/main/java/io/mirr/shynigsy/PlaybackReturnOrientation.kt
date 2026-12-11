@@ -1,6 +1,7 @@
 package io.mirr.shynigsy
 
 import android.app.Activity
+import android.app.ActivityManager
 import android.content.pm.ActivityInfo
 import android.hardware.SensorManager
 import android.os.Build
@@ -10,6 +11,7 @@ import android.os.Looper
 import android.os.SystemClock
 import android.view.OrientationEventListener
 import android.view.Surface
+import android.view.ViewTreeObserver
 
 internal data class PlaybackReturnOrientationState(
     val originalRequest: Int,
@@ -26,6 +28,9 @@ internal class PlaybackReturnOrientation(private val activity: Activity) {
     private var listening = false
     private val handler = Handler(Looper.getMainLooper())
     private val poseGate = PlaybackReturnPoseGate()
+    private val releaseGate = PlaybackReturnReleaseGate()
+    private var returnDrawObserver: ViewTreeObserver? = null
+    private var returnDrawPosted = false
     private val reverseDefaultRotation by lazy {
         runCatching {
             val resource = activity.resources.getIdentifier("config_reverseDefaultRotation", "bool", "android")
@@ -44,9 +49,31 @@ internal class PlaybackReturnOrientation(private val activity: Activity) {
         }
     }
     private val releaseAfterStablePose = Runnable {
-        val current = state
-        if (resumed && !destroyed && current != null && !current.playbackPending &&
-            poseGate.isStable(SystemClock.elapsedRealtime())) release()
+        releaseIfReady()
+    }
+    private val releaseAfterTimeout = Runnable {
+        releaseIfReady()
+    }
+    private val afterReturnDraw = Runnable {
+        stopWaitingForReturnDraw()
+        if (resumed && !destroyed && state?.playbackPending == false) {
+            val now = SystemClock.elapsedRealtime()
+            releaseGate.frameDrawn(now)
+            releaseIfReady()
+            if (state != null) handler.postDelayed(releaseAfterTimeout,
+                requireNotNull(releaseGate.timeoutRemainingMs(now)))
+        }
+    }
+    private val returnDrawListener = ViewTreeObserver.OnDrawListener {
+        if (!returnDrawPosted && resumed && activity.window.decorView.hasWindowFocus()) {
+            returnDrawPosted = true
+            // Run after the drawing traversal, so even a sensor already matching the
+            // old pose cannot change the first visible list frame back to the player pose.
+            handler.post(afterReturnDraw)
+        }
+    }
+    private val returnFocusListener = ViewTreeObserver.OnWindowFocusChangeListener { focused ->
+        if (focused) activity.window.decorView.invalidate()
     }
 
     fun restore(savedInstanceState: Bundle?) {
@@ -68,9 +95,9 @@ internal class PlaybackReturnOrientation(private val activity: Activity) {
     fun save(outState: Bundle) {
         outState.remove(STATE_KEY)
         val current = state ?: return
-        // Ordinary background saves outlive onStop's release. Only an actual
-        // configuration handoff should carry a returned browsing lock forward.
-        if (!current.playbackPending && !activity.isChangingConfigurations) return
+        // onSaveInstanceState can precede isChangingConfigurations becoming true.
+        // Keep the original policy with every saved hold; a restored returned hold
+        // is bounded by the same first-draw timeout, including a stale background save.
         outState.putBundle(STATE_KEY, Bundle().apply {
             putInt("version", 1)
             putInt("original", current.originalRequest)
@@ -102,9 +129,24 @@ internal class PlaybackReturnOrientation(private val activity: Activity) {
 
     fun playbackReturned() {
         val current = state ?: return
+        if (!current.playbackPending) return
         state = current.copy(playbackPending = false)
         activity.requestedOrientation = current.fixedRequest
         startListening()
+    }
+
+    /** Only a confirmed return to this task's top Activity may repair a missing result callback. */
+    @Suppress("DEPRECATION")
+    fun reconcilePendingPlayback(): Boolean {
+        if (destroyed || state?.playbackPending != true) return false
+        val returnedToThisActivity = runCatching {
+            activity.getSystemService(ActivityManager::class.java).appTasks
+                .firstOrNull { it.taskInfo.id == activity.taskId }
+                ?.taskInfo?.topActivity == activity.componentName
+        }.getOrDefault(false)
+        if (!returnedToThisActivity) return false
+        playbackReturned()
+        return true
     }
 
     fun onResume() {
@@ -138,6 +180,15 @@ internal class PlaybackReturnOrientation(private val activity: Activity) {
         if (destroyed || !resumed || state?.playbackPending != false || listening) return
         if (!canHoldDirection()) { release(); return }
         poseGate.reset()
+        releaseGate.reset()
+        returnDrawPosted = false
+        activity.window.decorView.let { view ->
+            returnDrawObserver = view.viewTreeObserver.also {
+                it.addOnDrawListener(returnDrawListener)
+                it.addOnWindowFocusChangeListener(returnFocusListener)
+            }
+            view.invalidate()
+        }
         listening = true
         sensor.enable()
     }
@@ -146,7 +197,26 @@ internal class PlaybackReturnOrientation(private val activity: Activity) {
         if (listening) sensor.disable()
         listening = false
         handler.removeCallbacks(releaseAfterStablePose)
+        handler.removeCallbacks(releaseAfterTimeout)
+        handler.removeCallbacks(afterReturnDraw)
+        stopWaitingForReturnDraw()
         poseGate.reset()
+        releaseGate.reset()
+    }
+
+    private fun stopWaitingForReturnDraw() {
+        returnDrawObserver?.takeIf { it.isAlive }?.let {
+            it.removeOnDrawListener(returnDrawListener)
+            it.removeOnWindowFocusChangeListener(returnFocusListener)
+        }
+        returnDrawObserver = null
+        returnDrawPosted = false
+    }
+
+    private fun releaseIfReady() {
+        val now = SystemClock.elapsedRealtime()
+        if (resumed && !destroyed && state?.playbackPending == false &&
+            releaseGate.canRelease(now, poseGate.isStable(now))) release()
     }
 
     private fun release() {

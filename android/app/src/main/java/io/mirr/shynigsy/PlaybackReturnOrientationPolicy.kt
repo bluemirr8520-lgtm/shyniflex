@@ -58,3 +58,21 @@ internal class PlaybackReturnPoseGate(private val stableMs: Long = 450) {
     fun isStable(nowMs: Long): Boolean = matchingSince?.let { nowMs >= it && nowMs - it >= stableMs } == true
     fun reset() { matchingSince = null }
 }
+
+/** Never release before the returned list has drawn, but do not wait indefinitely for a sensor pose. */
+internal class PlaybackReturnReleaseGate(private val maximumHoldMs: Long = 2_000) {
+    private var firstFrameAt: Long? = null
+
+    fun frameDrawn(nowMs: Long) {
+        if (firstFrameAt == null) firstFrameAt = nowMs
+    }
+
+    fun timeoutRemainingMs(nowMs: Long): Long? = firstFrameAt?.let {
+        (maximumHoldMs - (nowMs - it).coerceAtLeast(0)).coerceAtLeast(0)
+    }
+
+    fun canRelease(nowMs: Long, stablePose: Boolean): Boolean =
+        firstFrameAt != null && (stablePose || timeoutRemainingMs(nowMs) == 0L)
+
+    fun reset() { firstFrameAt = null }
+}
