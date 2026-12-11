@@ -127,6 +127,27 @@ class ExoPictureGraphPlanTest {
         }
     }
 
+    @Test fun qualityGraphChangesRestartSafelyWhileColorSlidersStayLive() {
+        val modes = listOf("plezy/quality_upscale", "plezy/quality_detail", "plezy/quality_deband")
+        for (id in modes) {
+            val settings = PictureSettings(libraryShaderId = id, brightness = 6)
+            val installed = exoPictureGraphIdentity(settings, outputSize = 1920 to 1080)
+            assertFalse(exoPictureGraphRequiresRestart(installed,
+                exoPictureGraphIdentity(settings.copy(brightness = 12), outputSize = 1920 to 1080)))
+            for (other in modes.filter { it != id }) {
+                assertTrue(exoPictureGraphRequiresRestart(installed,
+                    exoPictureGraphIdentity(settings.copy(libraryShaderId = other), outputSize = 1920 to 1080)))
+            }
+            assertTrue(exoPictureGraphRequiresRestart(installed,
+                exoPictureGraphIdentity(settings.copy(darkNoise = 1), outputSize = 1920 to 1080)))
+            assertTrue(exoPictureGraphRequiresRestart(installed, exoPictureGraphIdentity(PictureSettings())))
+        }
+        val color = exoPictureGraphIdentity(PictureSettings(brightness = 6))
+        val noise = exoPictureGraphIdentity(PictureSettings(brightness = 6, darkNoise = 1))
+        assertFalse(exoPictureGraphRequiresRestart(color, noise))
+        assertTrue(exoPictureGraphRequiresRestart(exoPictureGraphIdentity(PictureSettings()), color))
+    }
+
     @Test fun qualityFailureBypassRemovesAllPassesWithoutChangingTheSelectedShader() {
         for (id in listOf("plezy/quality_upscale", "plezy/quality_detail", "plezy/quality_deband")) {
             val selected = PictureSettings(brightness = 6, darkNoise = 1, libraryShaderId = id)

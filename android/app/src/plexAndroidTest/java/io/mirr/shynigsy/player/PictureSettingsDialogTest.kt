@@ -409,7 +409,25 @@ class PictureSettingsDialogTest {
             helper.show()
         }
         idle()
-        if (television) awaitInitialRemoteFocus()
+        if (television) awaitInitialRemoteFocus() else awaitTouchWindow()
+    }
+
+    private fun awaitTouchWindow() {
+        val deadline = SystemClock.elapsedRealtime() + 4_000
+        var ready = false
+        while (!ready && SystemClock.elapsedRealtime() < deadline) {
+            scenario.onActivity {
+                val decor = helper.dialog.window!!.decorView
+                ready = helper.dialog.isShowing && decor.hasWindowFocus() &&
+                    decor.width > 0 && decor.height > 0 && !decor.isLayoutRequested
+            }
+            if (!ready) Thread.sleep(25)
+        }
+        assertTrue("The mobile dialog must own focus and have a layout before touch injection", ready)
+        // IdleSync does not wait for WindowManager's opening animation; its moving
+        // surface can otherwise receive a tap at the pre-animation coordinates.
+        Thread.sleep(300)
+        idle()
     }
 
     private fun awaitInitialRemoteFocus() {
@@ -439,7 +457,12 @@ class PictureSettingsDialogTest {
     }
 
     private fun tap(tag: String) {
-        onView(withTagValue(equalTo<Any>(tag))).inRoot(isDialog()).perform(scrollTo(), touchClick())
+        onView(withTagValue(equalTo<Any>(tag))).inRoot(isDialog()).perform(scrollTo())
+        idle()
+        Thread.sleep(100)
+        idle()
+        onView(withTagValue(equalTo<Any>(tag))).inRoot(isDialog()).perform(touchClick())
+        idle()
     }
 
     private fun press(key: Int) {

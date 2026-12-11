@@ -20,15 +20,27 @@ import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.filters.SdkSuppress
 import androidx.test.platform.app.InstrumentationRegistry
+import io.mirr.shynigsy.data.MediaItem
 import io.mirr.shynigsy.data.PlaybackSpec
 import io.mirr.shynigsy.data.SessionStore
 import io.mirr.shynigsy.player.mpv.MpvPlayer
 import `is`.xyz.mpv.MPVLib
 import java.io.File
+import java.io.BufferedInputStream
+import java.io.ByteArrayOutputStream
+import java.io.IOException
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.net.Socket
+import java.net.SocketException
+import java.net.SocketTimeoutException
+import java.util.Collections
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.abs
+import kotlin.concurrent.thread
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -53,7 +65,9 @@ class AndroidQualityPlaybackTest {
             "audio_passthrough", "continuous_playback", "color_consistency_v1")
         val previous = keys.associateWith { preferences.all[it] }
         val encrypted = context.getSharedPreferences("encrypted_sessions", Context.MODE_PRIVATE)
-        val server = "https://android-quality-test.invalid"
+        val fixture = if (context.packageName.contains(".plex.")) QualityFixture(
+            instrumentation.context.assets.open("media3/gesture-av.mp4").use { it.readBytes() }) else null
+        val server = fixture?.origin ?: "https://android-quality-test.invalid"
         val previousSession = encrypted.getString(server, null)
         val previousServer = encrypted.getString("last_server", null)
         val sessions = SessionStore(context)
@@ -70,8 +84,11 @@ class AndroidQualityPlaybackTest {
                 .putBoolean("subtitle_vertical", false).putBoolean("audio_passthrough", false)
                 .putBoolean("continuous_playback", false).remove("color_consistency_v1").commit()
             sessions.save(server, "synthetic-quality-token", "합성 화질 검사")
-            val spec = PlaybackSpec("합성 화질 검사", Uri.fromFile(clip).toString(),
-                itemId = 1, libraryId = 1, partId = 1, viewItemId = 1, resumeMs = 1_000, durationMs = 6_000)
+            val item = MediaItem(1, 1, "합성 화질 검사", "movie", durationMs = 6_000, viewItemId = 1, playbackPartId = 1)
+            val spec = PlaybackSpec(item.title, fixture?.let { "${it.origin}/library/parts/1/fixture.mp4" } ?: Uri.fromFile(clip).toString(),
+                itemId = 1, libraryId = 1, partId = 1, viewItemId = 1, resumeMs = 1_000, durationMs = 6_000,
+                decision = "direct_play", sourceItem = item, sourceContainer = "mp4", sourceVideoCodec = "h264",
+                sessionId = "synthetic-quality-session", subtitlesPending = false)
             val intent = Intent(context, NativePlayerActivity::class.java)
                 .putExtra("server", server).putExtra("spec", spec.toJson())
             ActivityScenario.launchActivityForResult<NativePlayerActivity>(intent).use { scenario ->
@@ -101,13 +118,18 @@ class AndroidQualityPlaybackTest {
                         invoke(activity, "dismissPictureSettings")
                     }
                     val expected = initial.copy(libraryShaderId = id)
-                    await(scenario, "$engine must install $id without replacing the player") { activity ->
+                    await(scenario, "$engine must install $id and retain playback state") { activity ->
                         val active = field<Player?>(activity, "player")
-                        assertSame("Changing a quality mode must keep the existing decoder/player", originalPlayer, active)
-                        assertFalse("Changing quality must retain pause", originalPlayer.playWhenReady)
-                        assertTrue("Changing quality must retain position", abs(originalPlayer.currentPosition - originalPosition) < 500)
+                        if (active == null || active.playbackState != Player.STATE_READY ||
+                            !field<Boolean>(activity, "playbackFirstFrameReported")) return@await false
+                        assertEquals("Changing quality must retain the selected engine", engine == "mpv", active is MpvPlayer)
+                        if (engine == "mpv") assertSame(originalPlayer, active)
+                        else if (!field<Boolean>(activity, "exoValidated")) return@await false
+                        assertFalse("Changing quality must retain pause", active.playWhenReady)
+                        assertTrue("Changing quality must retain position", abs(active.currentPosition - originalPosition) < 500)
+                        assertEquals(1f, active.playbackParameters.speed, .001f)
                         if (field<PictureSettings>(activity, "pictureSettings") != expected) return@await false
-                        if (engine == "mpv") {
+                        val installed = if (engine == "mpv") {
                             val shader = androidQualityMpvShader(requireNotNull(androidQualityMode(id)))
                             MPVLib.getPropertyString("glsl-shaders").orEmpty().split(':').any { path ->
                                 File(path).takeIf { it.isFile }?.readText()?.replace("\r\n", "\n") == shader
@@ -115,6 +137,8 @@ class AndroidQualityPlaybackTest {
                         } else {
                             field<ExoAndroidQualityEffect?>(activity, "exoQualityEffect")?.mode == androidQualityMode(id)
                         }
+                        if (installed) originalPlayer = active
+                        installed
                     }
                     // Force newly decoded frames through the selected program. A cached paused
                     // frame alone cannot prove that MPV parsed and compiled its new GLSL passes.
@@ -166,6 +190,7 @@ class AndroidQualityPlaybackTest {
                 }
             }.commit()
             clip.delete()
+            fixture?.close()
         }
     }
 
@@ -176,7 +201,9 @@ class AndroidQualityPlaybackTest {
             var ready = false
             scenario.onActivity { activity ->
                 val active = field<Player?>(activity, "player")
-                assertNull("$reason; error code=${active?.playerError?.errorCode}", active?.playerError)
+                active?.playerError?.let { error ->
+                    throw AssertionError("$reason; error code=${error.errorCode}", error)
+                }
                 ready = predicate(activity)
             }
             if (ready) return
@@ -221,4 +248,101 @@ class AndroidQualityPlaybackTest {
     @Suppress("UNCHECKED_CAST")
     private fun <T> field(activity: NativePlayerActivity, name: String): T =
         NativePlayerActivity::class.java.getDeclaredField(name).apply { isAccessible = true }.get(activity) as T
+
+    /** Plex requires a server-relative part URL; every request stays on this loopback fixture. */
+    private class QualityFixture(private val video: ByteArray) : AutoCloseable {
+        private val listener = ServerSocket(0, 16, InetAddress.getByName("127.0.0.1")).apply { soTimeout = 200 }
+        private val workers = Executors.newFixedThreadPool(4)
+        private val sockets = Collections.synchronizedSet(mutableSetOf<Socket>())
+        val origin get() = "http://127.0.0.1:${listener.localPort}"
+        private val accept = thread(name = "quality-loopback", isDaemon = true) {
+            while (!listener.isClosed) try {
+                val socket = listener.accept(); sockets += socket
+                workers.execute { respond(socket) }
+            } catch (_: SocketTimeoutException) { }
+            catch (error: SocketException) { if (!listener.isClosed) throw error }
+        }
+
+        private fun respond(socket: Socket) {
+            try {
+                socket.use {
+                    it.soTimeout = 3_000
+                    val input = BufferedInputStream(it.getInputStream())
+                    val request = line(input)?.split(' ') ?: return
+                    if (request.size != 3) return
+                    val headers = mutableMapOf<String, String>()
+                    while (true) {
+                        val row = line(input) ?: return
+                        if (row.isEmpty()) break
+                        val colon = row.indexOf(':')
+                        if (colon <= 0 || headers.size >= 64) return
+                        headers[row.substring(0, colon).lowercase()] = row.substring(colon + 1).trim()
+                    }
+                    val length = headers["content-length"]?.toIntOrNull() ?: 0
+                    if (length !in 0..65_536) return
+                    repeat(length) { if (input.read() < 0) return }
+                    if (Uri.parse(request[1]).path == "/library/parts/1/fixture.mp4") {
+                        stream(it, request[0], headers["range"])
+                    } else {
+                        val body = if (Uri.parse(request[1]).path == "/library/metadata/1") METADATA
+                            else "{\"ok\":true,\"MediaContainer\":{}}"
+                        val bytes = body.toByteArray()
+                        it.getOutputStream().apply {
+                            write("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${bytes.size}\r\nConnection: close\r\n\r\n".toByteArray())
+                            write(bytes); flush()
+                        }
+                    }
+                }
+            } catch (_: IOException) {
+                // Playback restarts and test cleanup can cancel in-flight local requests.
+            } finally { sockets -= socket }
+        }
+
+        private fun stream(socket: Socket, method: String, range: String?) {
+            val match = range?.let { Regex("bytes=(\\d+)-(\\d*)").matchEntire(it) }
+            val start = match?.groupValues?.get(1)?.toIntOrNull() ?: 0
+            val end = match?.groupValues?.get(2)?.toIntOrNull()?.coerceAtMost(video.lastIndex) ?: video.lastIndex
+            if (start !in video.indices || end < start) {
+                socket.getOutputStream().apply {
+                    write("HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */${video.size}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray())
+                    flush()
+                }
+                return
+            }
+            val contentRange = if (match == null) "" else "Content-Range: bytes $start-$end/${video.size}\r\n"
+            socket.getOutputStream().apply {
+                write(("HTTP/1.1 ${if (match == null) "200 OK" else "206 Partial Content"}\r\n" +
+                    "Content-Type: video/mp4\r\nAccept-Ranges: bytes\r\nContent-Length: ${end - start + 1}\r\n" +
+                    contentRange + "Connection: close\r\n\r\n").toByteArray())
+                if (method != "HEAD") write(video, start, end - start + 1)
+                flush()
+            }
+        }
+
+        private fun line(input: BufferedInputStream): String? {
+            val data = ByteArrayOutputStream()
+            while (data.size() < 8_192) {
+                val value = input.read()
+                if (value < 0) return null
+                if (value == 10) return data.toString("UTF-8").trimEnd('\r')
+                data.write(value)
+            }
+            return null
+        }
+
+        override fun close() {
+            listener.close()
+            synchronized(sockets) { sockets.toList().forEach { runCatching { it.close() } } }
+            workers.shutdownNow()
+            accept.join(1_000)
+        }
+
+        companion object {
+            private val METADATA = """{"MediaContainer":{"Metadata":[{"ratingKey":"1","librarySectionID":"1","type":"movie",
+                "title":"Synthetic quality fixture","duration":6000,"Media":[{"container":"mp4","videoCodec":"h264",
+                "width":160,"height":90,"Part":[{"id":1,"key":"/library/parts/1/fixture.mp4","container":"mp4","duration":6000,
+                "Stream":[{"id":2,"streamType":1,"index":0,"codec":"h264","width":160,"height":90},
+                {"id":3,"streamType":2,"index":1,"codec":"aac","channels":2}]}]}]}]}}"""
+        }
+    }
 }
