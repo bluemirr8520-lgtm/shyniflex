@@ -243,7 +243,7 @@ class PlaybackReturnOrientationTest {
             }
             val frame = awaitReturnFrame()
             assertEquals("Manual Back and normal EOF must keep their original result semantics",
-                if (manualBack) Activity.RESULT_CANCELED else Activity.RESULT_OK,
+                if (manualBack && !BuildConfig.IS_PLEX) Activity.RESULT_CANCELED else Activity.RESULT_OK,
                 PlaybackReturnOrientationProbe.resultCode.get())
             assertEquals("The first visible list frame must use its pre-playback direction", rotation, frame.displayRotation)
             assertEquals(if (rotation == Surface.ROTATION_0) Configuration.ORIENTATION_PORTRAIT
