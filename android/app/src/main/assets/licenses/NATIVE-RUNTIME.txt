@@ -71,3 +71,5 @@ You generally want to get **`arm64-v8a`**. Try `armeabi-v7a` for old devices. Or
 If you are unsure then the `universal` APK will work everywhere.
 
 **Note**: Android TV is supported, but only available on F-Droid or by installing the APK manually using e.g. [Downloader](https://play.google.com/store/apps/details?id=com.esaba.downloader).
+
+The ExoPlayer audio renderer uses AndroidX Media3 1.10.1 and FFmpeg 6.0 through libffmpegJNI.so. Its matching sources, JNI changes, source archive, 3 ABI binaries, licenses and rebuild scripts are in app-source.zip under android/ffmpeg-extension/. See BUILDING.md and provenance/SHA256SUMS in that module.

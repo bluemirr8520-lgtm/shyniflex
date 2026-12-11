@@ -66,3 +66,7 @@ FFmpeg는 GPL과 version3 옵션을 켠 구성입니다. 전체 앱의 GPL-3.0-o
 HDR 빌드는 Meson 1.11.0을 사용합니다. APK의 네이티브 명세에는 각 ABI의 빌드 작업, 사용한 패치와 라이브러리 해시가 기록되어 있습니다. 해당 작업의 Linux 빌드 절차를 사용해 각 ABI를 재빌드할 수 있습니다.
 
 배포할 MPV와 FFmpeg 라이브러리에서 디버그 심볼을 제거하는 마지막 단계는 `strip-native.sh`에 들어 있습니다. NDK r30의 llvm-strip을 사용합니다.
+
+## ExoPlayer 오디오 디코더
+
+ExoPlayer의 FFmpeg 오디오 디코더는 AndroidX Media3 1.10.1과 FFmpeg 6.0을 사용합니다. 대응 소스의 app-source.zip에는 세 ABI의 libffmpegJNI.so, FFmpeg 원본 압축 파일, JNI 수정 내용, 빌드 스크립트와 라이선스가 들어 있습니다. [재빌드 방법](../android/ffmpeg-extension/BUILDING.md)
