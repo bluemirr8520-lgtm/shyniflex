@@ -4448,7 +4448,7 @@ class NativePlayerActivity : AppCompatActivity() {
                 // The route check may have bypassed HDR without an installed effect to restart.
                 if (exoPictureEffectsBypassed(contentKey, exoPictureBypassContent)) return
                 val renderSettings = renderPictureSettings()
-                val outputSize = exoQualityTargetSize()
+                val outputSize = exoQualityTargetSize(active)
                 val desiredGraph = exoPictureGraphIdentity(renderSettings, outputSize = outputSize)
                 val desiredPlan = desiredGraph.plan
                 val installedPlan = if (exoPictureOwner === active) exoPicturePlan else ExoPictureGraphPlan.NONE
@@ -4456,9 +4456,8 @@ class NativePlayerActivity : AppCompatActivity() {
                     exoQualityEffect?.mode.takeIf { exoPictureOwner === active },
                     exoQualityEffect?.graphOutputSize.takeIf { exoPictureOwner === active })
                 if (desiredGraph != installedGraph) {
-                    if (installedPlan != ExoPictureGraphPlan.NONE && desiredPlan != ExoPictureGraphPlan.NONE) {
-                        // The existing graph supports live effect-list changes. Keep the decoder,
-                        // buffered stream and selected tracks for spatial toggles and quality modes.
+                    if (!exoPictureGraphRequiresRestart(installedGraph, desiredGraph)) {
+                        // Existing color/noise-only graphs retain their live update behavior.
                         val pipeline = ExoPicturePipeline(renderSettings, desiredPlan, outputSize)
                         try { active.setVideoEffects(pipeline.effects) }
                         catch (_: Exception) { handleExoPictureFailure(active); return }
@@ -4466,7 +4465,9 @@ class NativePlayerActivity : AppCompatActivity() {
                         exoQualityEffect = pipeline.quality
                         exoPicturePlan = pipeline.plan
                     } else {
-                        // Only entering/leaving the effect renderer needs a new decoder.
+                        // Quality pass replacement can stall Media3's paused stream handoff.
+                        // Reuse the established Exo restart that restores position and track state.
+                        exoPictureRedraw?.let(handler::removeCallbacks); exoPictureRedraw = null
                         scheduleExoPictureRestart(active, debounce = true)
                         return
                     }
@@ -4478,11 +4479,12 @@ class NativePlayerActivity : AppCompatActivity() {
                 exoPictureRedraw = null
                 // Live picture effects update on the next frame. Paused playback needs the
                 // replayable-frame cache; debounce slider input rather than flushing every step.
-                if (prepared && active.playbackState == Player.STATE_READY && !active.isPlaying) {
+                if (prepared && active.playbackState == Player.STATE_READY && !active.playWhenReady) {
                     val redraw = Runnable {
                         exoPictureRedraw = null
                         if (player === active && exoPictureOwner === active && !exiting && !isDestroyed &&
-                            active.playbackState == Player.STATE_READY && !active.isPlaying) {
+                            active.playbackState == Player.STATE_READY && !active.playWhenReady &&
+                            exoPictureRestartPending !== active) {
                             active.setVideoEffects(androidx.media3.common.VideoFrameProcessor.REDRAW)
                         }
                     }
@@ -4493,20 +4495,28 @@ class NativePlayerActivity : AppCompatActivity() {
         }
     }
 
-    private fun exoQualityTargetSize(): Pair<Int, Int> {
+    private fun exoQualityTargetSize(active: ExoPlayer? = null): Pair<Int, Int> {
         val surface = playerView.videoSurfaceView as? android.view.SurfaceView
         val frame = surface?.holder?.takeIf { it.surface.isValid }?.surfaceFrame
         val metrics = resources.displayMetrics
-        return exoAndroidQualityOutputTarget(frame?.width() ?: 0, frame?.height() ?: 0,
+        val target = exoAndroidQualityOutputTarget(frame?.width() ?: 0, frame?.height() ?: 0,
             surface?.width ?: playerView.width, surface?.height ?: playerView.height,
             metrics.widthPixels, metrics.heightPixels)
+        val quality = exoQualityEffect?.takeIf {
+            active != null && exoPictureOwner === active && it.mode == AndroidQualityMode.UPSCALE
+        } ?: return target
+        if (quality.updateOutputTargetIfEquivalent(target)) return target
+        // Wait for the first configured frame before reacting to startup layout changes.
+        return if (!quality.hasConfiguredInput && !playbackFirstFrameReported) quality.outputSize else target
     }
 
-    /** A display/viewport change replaces only the effect list, retaining decoder, position and buffer. */
+    /** Only a change in fitted output pixels needs a debounced, state-preserving Exo restart. */
     private fun refreshExoQualityTarget() {
         val active = player as? ExoPlayer ?: return
         val quality = exoQualityEffect?.takeIf { exoPictureOwner === active && it.mode == AndroidQualityMode.UPSCALE } ?: return
-        if (!exiting && !isDestroyed && quality.outputSize != exoQualityTargetSize()) applyPictureToPlayer()
+        if (exiting || isDestroyed) return
+        val target = exoQualityTargetSize(active)
+        if (quality.outputSize != target) applyPictureToPlayer()
     }
 
     private fun handleUnsupportedExoPicture(active: ExoPlayer): Boolean {
@@ -4558,7 +4568,7 @@ class NativePlayerActivity : AppCompatActivity() {
             if (exiting || isDestroyed || refreshing || navigationLoading || conversionLoading ||
                 closeLockedSpoilerPlayback()) return@Runnable
             val desiredGraph = exoPictureGraphIdentity(renderPictureSettings(),
-                exoPictureEffectsBypassed(subtitlePlaybackContentKey(spec), exoPictureBypassContent), exoQualityTargetSize())
+                exoPictureEffectsBypassed(subtitlePlaybackContentKey(spec), exoPictureBypassContent), exoQualityTargetSize(active))
             val installedPlan = if (exoPictureOwner === active) exoPicturePlan else ExoPictureGraphPlan.NONE
             val installedGraph = ExoPictureGraphIdentity(installedPlan,
                 exoQualityEffect?.mode.takeIf { exoPictureOwner === active },
@@ -4641,6 +4651,9 @@ class NativePlayerActivity : AppCompatActivity() {
             player === active && exoPictureOwner === active && !exiting && !isDestroyed
         }.also { exoPictureSurfaceRebinder = it }
         rebinder.requestForCurrentLayout()
+        handler.post {
+            if (player === active && exoPictureOwner === active) refreshExoQualityTarget()
+        }
     }
 
     private fun captureTrackPreferencesForReplacement() {

@@ -38,6 +38,19 @@ class ExoAndroidQualityEffectTest {
         assertEquals(3840 to 2160, exoAndroidQualityOutputTarget(0, 0, 0, 0, 3840, 2160))
     }
 
+    @Test fun layoutSettlingDoesNotRestartWhenFittedOutputPixelsAreUnchanged() {
+        val landscape = ExoAndroidQualityGeometry(640, 360, 1920 to 1080, useHdr = false)
+        assertTrue(exoAndroidQualitySameOutput(AndroidQualityMode.UPSCALE, landscape, 2400 to 1080))
+        assertTrue(exoAndroidQualitySameOutput(AndroidQualityMode.UPSCALE, landscape, 1920 to 1080))
+        assertFalse(exoAndroidQualitySameOutput(AndroidQualityMode.UPSCALE, landscape, 3840 to 2160))
+        val portrait = ExoAndroidQualityGeometry(360, 640, 1080 to 1920, useHdr = false)
+        assertTrue(exoAndroidQualitySameOutput(AndroidQualityMode.UPSCALE, portrait, 1200 to 1920))
+        assertFalse(exoAndroidQualitySameOutput(AndroidQualityMode.UPSCALE, portrait, 2160 to 3840))
+        val original = ExoAndroidQualityGeometry(3840, 2160, 3840 to 2160, useHdr = false)
+        assertTrue(exoAndroidQualitySameOutput(AndroidQualityMode.UPSCALE, original, 1920 to 1080))
+        assertFalse(exoAndroidQualitySameOutput(AndroidQualityMode.UPSCALE, original, 7680 to 4320))
+    }
+
     @Test fun hdrHasNoQualityKernelAndNeverResizesTheFrame() {
         for (mode in AndroidQualityMode.values()) {
             val shader = exoAndroidQualityFragmentShader(mode, useHdr = true)

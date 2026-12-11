@@ -13,19 +13,40 @@ import androidx.media3.effect.GlShaderProgram
 
 /** One of the app-authored Android quality passes. The selected mode is part of graph identity. */
 @UnstableApi
-internal class ExoAndroidQualityEffect(val mode: AndroidQualityMode, val outputSize: Pair<Int, Int> = 0 to 0) : GlEffect {
+internal class ExoAndroidQualityEffect(val mode: AndroidQualityMode, outputSize: Pair<Int, Int> = 0 to 0) : GlEffect {
+    @Volatile var outputSize = outputSize
+        private set
+    @Volatile private var geometry: ExoAndroidQualityGeometry? = null
+    val hasConfiguredInput: Boolean get() = geometry != null
     val graphOutputSize: Pair<Int, Int>? get() = outputSize.takeIf { mode == AndroidQualityMode.UPSCALE }
+
+    /** Layout can change the target box without changing the fitted output pixels. */
+    fun updateOutputTargetIfEquivalent(target: Pair<Int, Int>): Boolean {
+        if (target == outputSize) return true
+        val configured = geometry ?: return false
+        if (!exoAndroidQualitySameOutput(mode, configured, target)) return false
+        outputSize = target
+        return true
+    }
     override fun isNoOp(inputWidth: Int, inputHeight: Int): Boolean =
         exoAndroidQualityCopiesInput(mode, inputWidth, inputHeight, outputSize)
 
     override fun toGlShaderProgram(context: Context, useHdr: Boolean): GlShaderProgram =
-        ExoAndroidQualityProgram(mode, useHdr, outputSize)
+        ExoAndroidQualityProgram(mode, useHdr, outputSize, { this.outputSize }) { geometry = it }
 }
+
+internal data class ExoAndroidQualityGeometry(val inputWidth: Int, val inputHeight: Int,
+    val outputSize: Pair<Int, Int>, val useHdr: Boolean)
+
+internal fun exoAndroidQualitySameOutput(mode: AndroidQualityMode, geometry: ExoAndroidQualityGeometry,
+    target: Pair<Int, Int>): Boolean = geometry.outputSize ==
+    exoAndroidQualityOutputSize(mode, geometry.inputWidth, geometry.inputHeight, geometry.useHdr, target)
 
 /** Media3 configures source-size changes and renders on its GL thread. */
 @UnstableApi
 internal class ExoAndroidQualityProgram(private val mode: AndroidQualityMode, private val useHdr: Boolean,
-    private val outputSize: Pair<Int, Int> = 0 to 0) :
+    outputSize: Pair<Int, Int> = 0 to 0, private val outputSizeProvider: () -> Pair<Int, Int> = { outputSize },
+    private val onConfigured: (ExoAndroidQualityGeometry) -> Unit = {}) :
     BaseGlShaderProgram(useHdr, 1) {
     private fun createProgram(copyOnly: Boolean): GlProgram = try {
         GlProgram(EXO_QUALITY_VERTEX_SHADER, exoAndroidQualityFragmentShader(mode, copyOnly)).apply {
@@ -42,6 +63,7 @@ internal class ExoAndroidQualityProgram(private val mode: AndroidQualityMode, pr
     override fun configure(inputWidth: Int, inputHeight: Int): Size {
         require(inputWidth > 0 && inputHeight > 0)
         texelSize = floatArrayOf(1f / inputWidth, 1f / inputHeight)
+        val outputSize = outputSizeProvider()
         val (width, height) = exoAndroidQualityOutputSize(mode, inputWidth, inputHeight, useHdr, outputSize)
         // Media3 may keep this program while an adaptive stream reaches the display resolution.
         // Never run the 16-tap reconstruction when the output cannot grow.
@@ -57,6 +79,7 @@ internal class ExoAndroidQualityProgram(private val mode: AndroidQualityMode, pr
             program = next
             copying = copyOnly
         }
+        onConfigured(ExoAndroidQualityGeometry(inputWidth, inputHeight, width to height, useHdr))
         return Size(width, height)
     }
 

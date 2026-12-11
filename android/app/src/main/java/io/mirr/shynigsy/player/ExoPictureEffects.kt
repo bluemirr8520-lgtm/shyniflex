@@ -33,6 +33,11 @@ internal fun exoPictureGraphIdentity(settings: PictureSettings, bypassed: Boolea
         outputSize.takeIf { mode == AndroidQualityMode.UPSCALE })
 }
 
+/** Media3 1.10.1 can stall paused input-stream handoff when a quality graph is replaced live. */
+internal fun exoPictureGraphRequiresRestart(installed: ExoPictureGraphIdentity, desired: ExoPictureGraphIdentity): Boolean =
+    installed != desired && (installed.plan == ExoPictureGraphPlan.NONE || desired.plan == ExoPictureGraphPlan.NONE ||
+        installed.qualityMode != null || desired.qualityMode != null)
+
 /** Keep the live color matrix in every active graph so color sliders never rebuild that graph. */
 internal class ExoPicturePipeline(settings: PictureSettings, val plan: ExoPictureGraphPlan,
     outputSize: Pair<Int, Int> = 0 to 0) {
