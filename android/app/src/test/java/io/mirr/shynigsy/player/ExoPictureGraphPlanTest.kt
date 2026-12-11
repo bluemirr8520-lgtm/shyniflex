@@ -13,6 +13,7 @@ class ExoPictureGraphPlanTest {
             assertTrue(pipeline.effects.isEmpty())
             assertNull(pipeline.color)
             assertNull(pipeline.noise)
+            assertNull(pipeline.quality)
         }
     }
 
@@ -72,5 +73,74 @@ class ExoPictureGraphPlanTest {
         assertTrue(pipeline.effects.isEmpty())
         assertEquals(saved, encodePictureSettings(requested))
         assertEquals(ExoPictureGraphPlan.SPATIAL, exoPictureGraphPlan(requested))
+    }
+
+    @Test fun androidQualityShadersInstallExactlyOneQualityPassAndKeepColorSlidersLive() {
+        for ((id, mode) in listOf("plezy/quality_upscale" to AndroidQualityMode.UPSCALE,
+                "plezy/quality_detail" to AndroidQualityMode.DETAIL, "plezy/quality_deband" to AndroidQualityMode.DEBAND)) {
+            val selected = PictureSettings(libraryShaderId = id)
+            val pipeline = ExoPicturePipeline(selected, exoPictureGraphPlan(selected))
+            val quality = requireNotNull(pipeline.quality)
+            val color = requireNotNull(pipeline.color)
+            assertEquals(ExoPictureGraphPlan.QUALITY, pipeline.plan)
+            assertEquals(mode, quality.mode)
+            assertEquals(listOf(quality, color), pipeline.effects)
+            assertNull(pipeline.noise)
+            assertEquals(exoPictureGraphIdentity(selected), pipeline.identity)
+            for (adjusted in listOf(selected.copy(brightness = 10), selected.copy(contrast = -12),
+                    selected.copy(saturation = 15), selected.copy(shaderRealtime = false))) {
+                assertEquals(pipeline.identity, exoPictureGraphIdentity(adjusted))
+                color.update(adjusted)
+                assertSame(quality, pipeline.effects.first())
+                assertArrayEquals(exoPictureColorMatrix(adjusted), color.getMatrix(0, false), 0f)
+            }
+            val noise = selected.copy(darkNoise = 1)
+            val combined = ExoPicturePipeline(noise, exoPictureGraphPlan(noise))
+            assertEquals(ExoPictureGraphPlan.QUALITY_SPATIAL, combined.plan)
+            assertEquals(listOf(combined.noise, combined.quality, combined.color), combined.effects)
+        }
+    }
+
+    @Test fun qualityModeChangesRequireANewEffectButMpvOnlyChoicesDoNot() {
+        val modes = listOf("plezy/quality_upscale", "plezy/quality_detail", "plezy/quality_deband")
+        for (noise in listOf(0, 1)) {
+            val identities = modes.map { exoPictureGraphIdentity(PictureSettings(libraryShaderId = it, darkNoise = noise)) }
+            assertEquals(3, identities.distinct().size)
+            assertEquals(1, identities.map { it.plan }.distinct().size)
+        }
+        val color = PictureSettings(brightness = 10)
+        assertEquals(exoPictureGraphIdentity(color), exoPictureGraphIdentity(color.copy(libraryShaderId = "plezy/nvscaler")))
+        assertEquals(exoPictureGraphIdentity(PictureSettings()),
+            exoPictureGraphIdentity(PictureSettings(libraryShaderId = "plezy/fsrcnnx")))
+    }
+
+    @Test fun onlyUpscaleGraphIdentityChangesWhenTheOutputDisplayChanges() {
+        val smallDisplay = 1920 to 1080
+        val largeDisplay = 3840 to 2160
+        val upscale = PictureSettings(libraryShaderId = "plezy/quality_upscale")
+        assertNotEquals(exoPictureGraphIdentity(upscale, outputSize = smallDisplay),
+            exoPictureGraphIdentity(upscale, outputSize = largeDisplay))
+        for (id in listOf(null, "plezy/quality_detail", "plezy/quality_deband", "plezy/nvscaler")) {
+            val settings = PictureSettings(brightness = 8, libraryShaderId = id)
+            assertEquals(exoPictureGraphIdentity(settings, outputSize = smallDisplay),
+                exoPictureGraphIdentity(settings, outputSize = largeDisplay))
+        }
+    }
+
+    @Test fun qualityFailureBypassRemovesAllPassesWithoutChangingTheSelectedShader() {
+        for (id in listOf("plezy/quality_upscale", "plezy/quality_detail", "plezy/quality_deband")) {
+            val selected = PictureSettings(brightness = 6, darkNoise = 1, libraryShaderId = id)
+            val encoded = encodePictureSettings(selected)
+            val graph = exoPictureGraphIdentity(selected, bypassed = true)
+            val pipeline = ExoPicturePipeline(selected, graph.plan)
+            assertEquals(ExoPictureGraphIdentity(ExoPictureGraphPlan.NONE, null), graph)
+            assertEquals(graph, pipeline.identity)
+            assertTrue(pipeline.effects.isEmpty())
+            assertEquals(encoded, encodePictureSettings(selected))
+            for (reason in ExoPictureUnsupportedReason.values()) {
+                assertTrue(shouldCheckExoPictureRoute(selected, reason, "first", null))
+                assertFalse(shouldCheckExoPictureRoute(selected, reason, "first", "first"))
+            }
+        }
     }
 }

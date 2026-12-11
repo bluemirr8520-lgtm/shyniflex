@@ -116,7 +116,7 @@ class PictureSettingsTest {
     @Test fun catalogIncludesInstalledPlezyPresetsAndRetainsRepeatedPasses() {
         val root = java.io.File("src/main/assets")
         val catalog = BundledShaderCatalog.parse(root.resolve("shaders/plezy/catalog.json").readText())
-        assertEquals(listOf(1, 6, 6, 6), catalog.groups.map { it.entries.size })
+        assertEquals(listOf(3, 1, 6, 6, 6), catalog.groups.map { it.entries.size })
         for (shader in catalog.groups.flatMap { it.entries }) {
             assertEquals(shader, catalog.find(shader.id))
             assertTrue(shader.descriptionKo.any { it in '가'..'힣' })

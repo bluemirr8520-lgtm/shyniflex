@@ -204,6 +204,17 @@ class NativePlayerActivity : AppCompatActivity() {
     private var pictureDialog: PictureSettingsDialog? = null
     private var exoPictureEffect: ExoPictureEffect? = null
     private var exoNoiseEffect: ExoDarkNoiseEffect? = null
+    private var exoQualityEffect: ExoAndroidQualityEffect? = null
+    private var exoQualityOutputSurface: android.view.SurfaceView? = null
+    private val exoQualitySurfaceCallback = object : android.view.SurfaceHolder.Callback {
+        override fun surfaceCreated(holder: android.view.SurfaceHolder) = Unit
+        override fun surfaceDestroyed(holder: android.view.SurfaceHolder) = Unit
+        override fun surfaceChanged(holder: android.view.SurfaceHolder, format: Int, width: Int, height: Int) {
+            handler.post {
+                if (exoQualityOutputSurface?.holder === holder) refreshExoQualityTarget()
+            }
+        }
+    }
     private var exoPictureOwner: ExoPlayer? = null
     private var exoPicturePlan = ExoPictureGraphPlan.NONE
     private var exoPictureSurfaceRebinder: CorrectedExoSurfaceRebinder? = null
@@ -946,6 +957,9 @@ class NativePlayerActivity : AppCompatActivity() {
             creditsNextButton.setOnKeyListener { _, key, event -> handleSegmentDirectionKey(true, key, event) }
         }
         setContentView(root)
+        playerView.addOnLayoutChangeListener { _, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom ->
+            if (right - left != oldRight - oldLeft || bottom - top != oldBottom - oldTop) refreshExoQualityTarget()
+        }
         ViewCompat.requestApplyInsets(root)
     }
 
@@ -1767,10 +1781,11 @@ class NativePlayerActivity : AppCompatActivity() {
                         // A neutral first playback keeps Exo's direct surface. Install a real effect
                         // before prepare only when needed; never activate an empty effects pipeline.
                         if (picturePlan != ExoPictureGraphPlan.NONE) {
-                            val pipeline = ExoPicturePipeline(renderPictureSettings(), picturePlan)
+                            val pipeline = ExoPicturePipeline(renderPictureSettings(), picturePlan, exoQualityTargetSize())
                             setVideoEffects(pipeline.effects)
                             exoPictureEffect = pipeline.color; exoPictureOwner = this
                             exoNoiseEffect = pipeline.noise; exoPicturePlan = pipeline.plan
+                            exoQualityEffect = pipeline.quality
                         }
                     }.let { raw ->
                         if (!spec.isServerConversion) raw else {
@@ -1799,7 +1814,8 @@ class NativePlayerActivity : AppCompatActivity() {
             } catch (_: Exception) {
                 initializingExo?.release()
                 initializingExo = null
-                exoPictureEffect = null; exoNoiseEffect = null; exoPictureOwner = null; exoPicturePlan = ExoPictureGraphPlan.NONE
+                exoPictureEffect = null; exoNoiseEffect = null; exoQualityEffect = null
+                exoPictureOwner = null; exoPicturePlan = ExoPictureGraphPlan.NONE
                 if (mayRetryExoWithoutPictureEffects(attemptingExoEffects, exoEffectContentKey, exoPictureBypassContent)) {
                     exoPictureBypassContent = exoEffectContentKey
                     toast("이 영상은 보정 없이 재생합니다.")
@@ -1817,7 +1833,8 @@ class NativePlayerActivity : AppCompatActivity() {
                     hlsStreamStartPositionMs = spec.streamStartPositionMs.takeIf { spec.isHlsConversion })
         } catch (_: LinkageError) {
             initializingExo?.release()
-            exoPictureEffect = null; exoNoiseEffect = null; exoPictureOwner = null; exoPicturePlan = ExoPictureGraphPlan.NONE
+            exoPictureEffect = null; exoNoiseEffect = null; exoQualityEffect = null
+            exoPictureOwner = null; exoPicturePlan = ExoPictureGraphPlan.NONE
             if (mayRetryExoWithoutPictureEffects(attemptingExoEffects, exoEffectContentKey, exoPictureBypassContent)) {
                 exoPictureBypassContent = exoEffectContentKey
                 toast("이 영상은 보정 없이 재생합니다.")
@@ -1828,7 +1845,8 @@ class NativePlayerActivity : AppCompatActivity() {
             return
         } catch (_: Exception) {
             initializingExo?.release()
-            exoPictureEffect = null; exoNoiseEffect = null; exoPictureOwner = null; exoPicturePlan = ExoPictureGraphPlan.NONE
+            exoPictureEffect = null; exoNoiseEffect = null; exoQualityEffect = null
+            exoPictureOwner = null; exoPicturePlan = ExoPictureGraphPlan.NONE
             onPlayerInitializationFailure()
             return
         }
@@ -4388,9 +4406,9 @@ class NativePlayerActivity : AppCompatActivity() {
     }
 
     private fun pictureSupportNote(): String = if (player is ExoPlayer)
-        "ExoPlayer는 밝기·대비·채도·노이즈 감소를 지원합니다. 선택한 셰이더는 저장되며 MPV에서만 적용됩니다. HDR·Dolby Vision·보호된 영상은 보정 없이 재생합니다."
+        "안드로이드 화질 셰이더 3종은 ExoPlayer와 MPV에서 지원합니다. 기존 셰이더는 설정을 보존하고 MPV에서만 적용합니다. 밝기·대비·채도·노이즈 감소도 지원하며, HDR·Dolby Vision·보호된 영상은 보정 없이 재생합니다."
     else
-        "밝기·대비·채도와 셰이더, 어두운 화면 노이즈를 조절할 수 있습니다. HDR·Dolby Vision·보호된 영상은 보정 없이 재생합니다."
+        "밝기·대비·채도와 셰이더, 어두운 화면 노이즈를 조절할 수 있습니다. 안드로이드 화질 셰이더 3종은 ExoPlayer와 MPV에서, 기존 셰이더는 MPV에서 지원합니다. HDR·Dolby Vision·보호된 영상은 보정 없이 재생합니다."
 
     private fun showPictureSettings() {
         if (exiting || isFinishing || isDestroyed) return
@@ -4420,7 +4438,8 @@ class NativePlayerActivity : AppCompatActivity() {
         when (val active = player) {
             is MpvPlayer -> active.setPictureSettings(renderPictureSettings())
             is ExoPlayer -> {
-                if (pictureSettings.libraryShaderId == null) exoLibraryShaderNotice = null
+                if (pictureSettings.libraryShaderId == null || androidQualityMode(pictureSettings.libraryShaderId) != null)
+                    exoLibraryShaderNotice = null
                 val contentKey = subtitlePlaybackContentKey(spec)
                 if (exoPictureEffectsBypassed(contentKey, exoPictureBypassContent)) return
                 if (shouldCheckExoPictureRoute(renderPictureSettings(), exoPictureUnsupportedReason(active.currentTracks),
@@ -4428,16 +4447,23 @@ class NativePlayerActivity : AppCompatActivity() {
                     handleUnsupportedExoPicture(active)) return
                 // The route check may have bypassed HDR without an installed effect to restart.
                 if (exoPictureEffectsBypassed(contentKey, exoPictureBypassContent)) return
-                val desiredPlan = exoPictureGraphPlan(renderPictureSettings())
+                val renderSettings = renderPictureSettings()
+                val outputSize = exoQualityTargetSize()
+                val desiredGraph = exoPictureGraphIdentity(renderSettings, outputSize = outputSize)
+                val desiredPlan = desiredGraph.plan
                 val installedPlan = if (exoPictureOwner === active) exoPicturePlan else ExoPictureGraphPlan.NONE
-                if (desiredPlan != installedPlan) {
+                val installedGraph = ExoPictureGraphIdentity(installedPlan,
+                    exoQualityEffect?.mode.takeIf { exoPictureOwner === active },
+                    exoQualityEffect?.graphOutputSize.takeIf { exoPictureOwner === active })
+                if (desiredGraph != installedGraph) {
                     if (installedPlan != ExoPictureGraphPlan.NONE && desiredPlan != ExoPictureGraphPlan.NONE) {
                         // The existing graph supports live effect-list changes. Keep the decoder,
-                        // buffered stream, current frame and selected tracks for spatial toggles.
-                        val pipeline = ExoPicturePipeline(renderPictureSettings(), desiredPlan)
+                        // buffered stream and selected tracks for spatial toggles and quality modes.
+                        val pipeline = ExoPicturePipeline(renderSettings, desiredPlan, outputSize)
                         try { active.setVideoEffects(pipeline.effects) }
                         catch (_: Exception) { handleExoPictureFailure(active); return }
                         exoPictureEffect = pipeline.color; exoNoiseEffect = pipeline.noise
+                        exoQualityEffect = pipeline.quality
                         exoPicturePlan = pipeline.plan
                     } else {
                         // Only entering/leaving the effect renderer needs a new decoder.
@@ -4446,7 +4472,7 @@ class NativePlayerActivity : AppCompatActivity() {
                     }
                 }
                 val effect = exoPictureEffect.takeIf { exoPictureOwner === active } ?: return
-                effect.update(renderPictureSettings())
+                effect.update(renderSettings)
                 exoNoiseEffect?.update(pictureSettings.darkNoise, false)
                 exoPictureRedraw?.let(handler::removeCallbacks)
                 exoPictureRedraw = null
@@ -4467,6 +4493,22 @@ class NativePlayerActivity : AppCompatActivity() {
         }
     }
 
+    private fun exoQualityTargetSize(): Pair<Int, Int> {
+        val surface = playerView.videoSurfaceView as? android.view.SurfaceView
+        val frame = surface?.holder?.takeIf { it.surface.isValid }?.surfaceFrame
+        val metrics = resources.displayMetrics
+        return exoAndroidQualityOutputTarget(frame?.width() ?: 0, frame?.height() ?: 0,
+            surface?.width ?: playerView.width, surface?.height ?: playerView.height,
+            metrics.widthPixels, metrics.heightPixels)
+    }
+
+    /** A display/viewport change replaces only the effect list, retaining decoder, position and buffer. */
+    private fun refreshExoQualityTarget() {
+        val active = player as? ExoPlayer ?: return
+        val quality = exoQualityEffect?.takeIf { exoPictureOwner === active && it.mode == AndroidQualityMode.UPSCALE } ?: return
+        if (!exiting && !isDestroyed && quality.outputSize != exoQualityTargetSize()) applyPictureToPlayer()
+    }
+
     private fun handleUnsupportedExoPicture(active: ExoPlayer): Boolean {
         val tracks = active.currentTracks
         val reason = exoPictureUnsupportedReason(tracks)
@@ -4480,7 +4522,8 @@ class NativePlayerActivity : AppCompatActivity() {
             if (exoPictureOwner === active) scheduleExoPictureRestart(active)
             return exoPictureOwner === active
         }
-        if (pictureSettings.libraryShaderId == null || !tracks.isTypeSelected(C.TRACK_TYPE_VIDEO)) return false
+        if (pictureSettings.libraryShaderId == null || androidQualityMode(pictureSettings.libraryShaderId) != null ||
+            !tracks.isTypeSelected(C.TRACK_TYPE_VIDEO)) return false
         if (exoLibraryShaderNotice != pictureSettings.libraryShaderId) {
             exoLibraryShaderNotice = pictureSettings.libraryShaderId
             toast("셰이더 모음은 MPV에서 지원합니다. 설정을 보존하고 ExoPlayer에서는 잠시 사용하지 않습니다.")
@@ -4514,11 +4557,14 @@ class NativePlayerActivity : AppCompatActivity() {
             exoPictureRestartPending = null; exoPictureRestart = null
             if (exiting || isDestroyed || refreshing || navigationLoading || conversionLoading ||
                 closeLockedSpoilerPlayback()) return@Runnable
-            val desiredPlan = exoPictureGraphPlan(renderPictureSettings(),
-                exoPictureEffectsBypassed(subtitlePlaybackContentKey(spec), exoPictureBypassContent))
+            val desiredGraph = exoPictureGraphIdentity(renderPictureSettings(),
+                exoPictureEffectsBypassed(subtitlePlaybackContentKey(spec), exoPictureBypassContent), exoQualityTargetSize())
             val installedPlan = if (exoPictureOwner === active) exoPicturePlan else ExoPictureGraphPlan.NONE
+            val installedGraph = ExoPictureGraphIdentity(installedPlan,
+                exoQualityEffect?.mode.takeIf { exoPictureOwner === active },
+                exoQualityEffect?.graphOutputSize.takeIf { exoPictureOwner === active })
             // A quick toggle back to the installed mode needs no stream/decoder replacement.
-            if (desiredPlan == installedPlan) return@Runnable
+            if (desiredGraph == installedGraph) return@Runnable
             val wasPlaying = if (exoValidated && visible) active.playWhenReady else resumeWhenVisible
             lastPosition = gestures.cancelSeekGesture() ?: exoFallbackPosition(lastPosition,
                 active.currentPosition, exoValidated, playbackFirstFrameReported)
@@ -4579,13 +4625,18 @@ class NativePlayerActivity : AppCompatActivity() {
     private fun applyExoPictureAspectRatio(active: ExoPlayer) {
         if (player !== active || exoPictureOwner !== active) return
         // Media3 1.10.1 deliberately suppresses VideoSize events in its effects path.
-        // These color effects do not crop/rotate, so the selected source format supplies
+        // These effects preserve aspect ratio without crop/rotation, so the source format supplies
         // the display ratio without changing Media3's first-frame/surface workaround.
         val aspect = active.videoFormat?.let(::exoPictureAspectRatio)
             ?: exoPictureAspectRatio(active.currentTracks) ?: return
         playerView.findViewById<AspectRatioFrameLayout>(androidx.media3.ui.R.id.exo_content_frame)
             ?.setAspectRatio(aspect)
         val surface = playerView.videoSurfaceView as? android.view.SurfaceView ?: return
+        if (exoQualityOutputSurface !== surface) {
+            exoQualityOutputSurface?.holder?.removeCallback(exoQualitySurfaceCallback)
+            exoQualityOutputSurface = surface
+            surface.holder.addCallback(exoQualitySurfaceCallback)
+        }
         val rebinder = exoPictureSurfaceRebinder ?: CorrectedExoSurfaceRebinder(surface, active) {
             player === active && exoPictureOwner === active && !exiting && !isDestroyed
         }.also { exoPictureSurfaceRebinder = it }
@@ -5569,8 +5620,10 @@ class NativePlayerActivity : AppCompatActivity() {
         exoPictureRedraw?.let(handler::removeCallbacks); exoPictureRedraw = null
         exoPictureFrameTimeout?.let(handler::removeCallbacks); exoPictureFrameTimeout = null
         exoPictureSurfaceRebinder?.close(); exoPictureSurfaceRebinder = null
+        exoQualityOutputSurface?.holder?.removeCallback(exoQualitySurfaceCallback); exoQualityOutputSurface = null
         exoPictureRestart?.let(handler::removeCallbacks); exoPictureRestart = null
-        exoPictureEffect = null; exoNoiseEffect = null; exoPictureOwner = null; exoPicturePlan = ExoPictureGraphPlan.NONE; exoPictureRestartPending = null
+        exoPictureEffect = null; exoNoiseEffect = null; exoQualityEffect = null
+        exoPictureOwner = null; exoPicturePlan = ExoPictureGraphPlan.NONE; exoPictureRestartPending = null
         chapterCreditsOwner = null
         chapterCreditsEvidence = null
         chapterCreditsRetry?.let(handler::removeCallbacks)

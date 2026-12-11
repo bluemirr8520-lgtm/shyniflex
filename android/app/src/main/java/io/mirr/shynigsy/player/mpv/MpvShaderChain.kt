@@ -4,6 +4,7 @@ import io.mirr.shynigsy.player.RED_TONE_RANGE
 import io.mirr.shynigsy.player.PictureSettings
 import io.mirr.shynigsy.player.BALANCED_SDR_GLSL
 import io.mirr.shynigsy.player.DeviceColorCalibration
+import io.mirr.shynigsy.player.androidQualityMode
 import java.io.File
 import java.io.IOException
 import java.io.InputStream
@@ -35,6 +36,7 @@ internal fun mpvBalancedSdrApplies(requested: Boolean, eligible: Boolean, proper
 /** Plezy skips NVScaler when decoded HDR colour information becomes available. Retain the requested
  * preset in preferences so a subsequent SDR title automatically restores it. */
 internal fun effectivePlezyShader(requested: String?, property: (String) -> String?): String? {
+    if (androidQualityMode(requested) != null) return requested.takeIf { sdrRedTone(1, property) > 0 }
     if (requested != PLEZY_NVSCALER_ID) return requested
     if (property("video-params/colormatrix")?.contains("bt.2020") == true ||
         property("video-params/primaries")?.contains("bt.2020") == true) return null

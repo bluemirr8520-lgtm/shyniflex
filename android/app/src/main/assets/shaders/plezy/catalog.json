@@ -1,6 +1,29 @@
 {
   "groups": [
     {
+      "name": "Android 화질 개선",
+      "entries": [
+        {
+          "id": "quality_upscale",
+          "label": "선명한 확대",
+          "files": ["android_quality/upscale.glsl"],
+          "descriptionKo": "SDR 영상을 화면 크기에 맞춰 비율을 유지하며 확대합니다. 주변 색 범위로 번짐을 제한하며 화면보다 큰 원본은 확대하지 않습니다."
+        },
+        {
+          "id": "quality_detail",
+          "label": "윤곽 선명도",
+          "files": ["android_quality/detail.glsl"],
+          "descriptionKo": "SDR 영상의 밝기 윤곽을 약하게 선명하게 합니다. 강한 경계와 미세한 잡음에는 보정을 줄입니다."
+        },
+        {
+          "id": "quality_deband",
+          "label": "색 띠 완화",
+          "files": ["android_quality/deband.glsl"],
+          "descriptionKo": "SDR 영상의 작은 색 단계만 부드럽게 섞고 고정된 미세 디더를 더합니다. 강한 경계와 단색 영역은 유지합니다."
+        }
+      ]
+    },
+    {
       "name": "NVIDIA Image Scaling",
       "entries": [
         {
