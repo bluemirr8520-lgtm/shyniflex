@@ -209,8 +209,8 @@ class PicturePlaybackRegressionTest {
         settings.edit().putString("playback_engine", "mpv").commit()
         launch(fixture).use { scenario ->
             awaitVisibleAndPause(scenario, useExo = false)
-            // This checks the original ordered files, not the optional realtime substitute.
-            val selected = BRIGHT.copy(libraryShaderId = "plezy/anime4k_fast_modeA", shaderRealtime = false)
+            // Original mode can use the native compute hooks or their GLES fragment adaptation.
+            val selected = BRIGHT.copy(libraryShaderId = "plezy/nvscaler", shaderRealtime = false)
             lateinit var original: MpvPlayer
             scenario.onActivity { activity ->
                 original = field<MpvPlayer>(activity, "player")
@@ -221,7 +221,10 @@ class PicturePlaybackRegressionTest {
                 val paths = MPVLib.getPropertyString("glsl-shaders").orEmpty().split(':')
                 if (paths.size != assets.size || paths.any { it.isBlank() }) return@waitFor false
                 for ((asset, file) in assets.zip(paths)) {
-                    assertArrayEquals(activity.assets.open(asset).use { it.readBytes() }, java.io.File(file).readBytes())
+                    val source = activity.assets.open(asset).bufferedReader().use { it.readText() }
+                    val fragment = io.mirr.shynigsy.player.mpv.plezyNvScalerGles(source)
+                    val expectedFragment = "// Android OpenGL ES adaptation, 2026-11-24. Original notices follow.\n" + fragment
+                    assertTrue(java.io.File(file).readText() in setOf(source, expectedFragment))
                 }
                 true
             }
@@ -235,6 +238,16 @@ class PicturePlaybackRegressionTest {
                 true
             }
             assertRenderedColor(scenario)
+            var position = 0L
+            scenario.onActivity {
+                position = original.currentPosition
+                original.play()
+                original.setPictureSettings(BRIGHT)
+            }
+            waitFor(scenario, "Reselecting an inactive shader must preserve continuous MPV playback") { activity ->
+                field<Player?>(activity, "player") === original && original.isPlaying && original.playerError == null &&
+                    original.currentPosition >= position + 200 && MPVLib.getPropertyString("glsl-shaders").isNullOrEmpty()
+            }
         }
     }
 

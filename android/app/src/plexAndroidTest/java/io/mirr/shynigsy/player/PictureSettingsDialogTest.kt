@@ -287,15 +287,20 @@ class PictureSettingsDialogTest {
     @Test fun browsingTheLibraryAppliesOnlyTheConfirmedSelection() {
         show()
         click("picture-library")
-        val id = "plezy/anime4k_fast_modeA"
-        scenario.onActivity { assertTrue(applied.isEmpty()) }
+        val id = "plezy/nvscaler"
+        scenario.onActivity {
+            assertTrue(applied.isEmpty())
+            val labels = arrayListOf<View>()
+            helper.dialog.window!!.decorView.findViewsWithText(labels, "Anime4K", View.FIND_VIEWS_WITH_TEXT)
+            assertTrue("The removed shader family must be absent from the library menu", labels.isEmpty())
+        }
         click(id)
         scenario.onActivity {
             assertEquals(id, store.readCurrent().libraryShaderId)
             assertTrue(view(id).hasFocus())
             val lines = (view(id) as TextView).text.lines()
-            assertEquals("✓ Anime4K Fast A", lines.first())
-            assertTrue(lines[1].contains("복원"))
+            assertEquals("✓ NVScaler", lines.first())
+            assertTrue(lines[1].contains("확대"))
             assertEquals("셰이더", (view("picture-page-title") as TextView).text.toString())
         }
         click("shader-off")

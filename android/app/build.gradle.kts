@@ -83,6 +83,7 @@ android {
         sourceSets.getByName("test").java.srcDir("src/plexTest/java")
         sourceSets.getByName("androidTest").java.setSrcDirs(listOf("src/plexAndroidTest/java"))
     }
+    sourceSets.getByName("androidTest").java.srcDir("src/sharedAndroidTest/java")
     if (providers.gradleProperty("shyniflexDebugApplicationIdSuffix").orNull == ".spoilerqa") {
         sourceSets.getByName("debug").manifest.srcFile("src/spoilerqa/AndroidManifest.xml")
     }
