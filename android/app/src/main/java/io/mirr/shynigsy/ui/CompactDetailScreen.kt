@@ -40,6 +40,9 @@ import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.input.InputMode
+import androidx.compose.ui.platform.LocalInputModeManager
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
@@ -197,9 +200,12 @@ internal fun CompactDetailContent(
         else resolutionFolders(versions).size > 1
     }
     val firstEpisodeIndex = (if (seasons.isNotEmpty()) 1 else 0) + (if (error != null) 1 else 0)
-    LaunchedEffect(television, busy, hasFocusTarget, restoredChild, detail.selectedSeasonId, overviewFirst) {
-        if (!television || busy) return@LaunchedEffect
+    val windowFocused = LocalWindowInfo.current.isWindowFocused
+    val inputMode = LocalInputModeManager.current
+    LaunchedEffect(television, windowFocused, busy, hasFocusTarget, restoredChild, detail.selectedSeasonId, overviewFirst) {
+        if (!television || !windowFocused || busy) return@LaunchedEffect
         if (!hasFocusTarget || focusRequested) return@LaunchedEffect
+        inputMode.requestInputMode(InputMode.Keyboard)
         if ((focusedDiscovery != null || (!item.playable && children.isEmpty() && seasons.isEmpty())) && discoveryTargets.isNotEmpty()) {
             restoreDiscoveryFocus = true
             focusRequested = true
@@ -210,8 +216,7 @@ internal fun CompactDetailContent(
         if (!item.playable && children.isEmpty() && selectedSeason != null)
             seasonList.scrollToItem(seasons.indexOf(selectedSeason))
         withFrameNanos { }
-        if (hasOverviewAction && restoredIndex <= 0) overviewFocus.requestFocus() else focus.requestFocus()
-        focusRequested = true
+        focusRequested = if (hasOverviewAction && restoredIndex <= 0) overviewFocus.requestFocus() else focus.requestFocus()
     }
 
     Row(modifier.fillMaxSize().testTag("compact-detail").padding(horizontal = 16.dp),
