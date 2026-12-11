@@ -74,4 +74,4 @@ If you are unsure then the `universal` APK will work everywhere.
 
 The ExoPlayer audio renderer uses AndroidX Media3 1.10.1 and FFmpeg 6.0 through libffmpegJNI.so. Its matching sources, JNI changes, source archive, 3 ABI binaries, licenses and rebuild scripts are in app-source.zip under android/ffmpeg-extension/. See BUILDING.md and provenance/SHA256SUMS in that module.
 
-The upstream APK provides the JNI bridge and C++ runtime. The seven FFmpeg libraries per ABI match the existing pinned HDR build. libmpv.so is rebuilt with the Android EGL PQ patch and GLES compute patch. The gles_compute_build manifest entry identifies the patches, build recipe, source commit and per-ABI SHA-256. Build record: https://github.com/bluemirr8520-lgtm/shyniflex/actions/runs/48824772071
+The upstream APK provides the JNI bridge and C++ runtime. The seven FFmpeg libraries per ABI match the existing pinned HDR build. libmpv.so is rebuilt with the Android EGL PQ patch and GLES compute patch. The gles_compute_build manifest entry identifies the patches, build recipe, source commit and per-ABI SHA-256. Build record: https://github.com/bluemirr8520-lgtm/shyniflex/actions/runs/48855010004
