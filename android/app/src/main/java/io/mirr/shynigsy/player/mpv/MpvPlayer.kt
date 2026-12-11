@@ -114,6 +114,7 @@ class MpvPlayer(
     private var surfaceSize = Size.ZERO
     private var configuredVideoLayout: Triple<Boolean, Boolean, Float>? = null
     private var configuredPictureSettings = PictureSettings()
+    private var appliedEqualizer: PictureSettings? = null
     var usesRealtimeShader: Boolean = false
         private set
     var onShaderPerformanceModeChanged: ((Boolean) -> Unit)? = null
@@ -298,6 +299,7 @@ class MpvPlayer(
             MPVLib.addLogObserver(shaderLogObserver)
             MPVLib.init()
             alive = true
+            shaderChain.nativeComputeStorage = MPVLib.getPropertyBoolean("android-gles-compute-storage") == true
             shaderChain.discardPreviousShaderCache(app.filesDir)
             observe("time-pos", MPVLib.MpvFormat.MPV_FORMAT_DOUBLE)
             observe("duration", MPVLib.MpvFormat.MPV_FORMAT_DOUBLE)
@@ -365,6 +367,7 @@ class MpvPlayer(
     }
 
     override fun handleSetMediaItems(mediaItems: List<MediaItem>, startIndex: Int, startPositionMs: Long): ListenableFuture<*> {
+        appliedEqualizer = null
         loadGeneration++
         main.removeCallbacks(eofCheck); eofState.reset()
         resetRebufferWait()
@@ -943,7 +946,9 @@ class MpvPlayer(
 
     /** Native GPU color controls affect video pixels without CPU filters or source reloads. */
     internal fun setPictureSettings(settings: PictureSettings) {
-        configuredPictureSettings = settings.normalized()
+        val normalized = settings.normalized()
+        if (configuredPictureSettings == normalized) return
+        configuredPictureSettings = normalized
         if (alive && loaded) updateHdrOutput()
         applyPictureSettings()
     }
@@ -961,9 +966,13 @@ class MpvPlayer(
         if (!alive || released) return
         val eligible = loaded && surfaceAttached && item?.localConfiguration?.drmConfiguration == null
         val effective = effectiveMpvPictureSettings(configuredPictureSettings, eligible, MPVLib::getPropertyString)
-        MPVLib.setPropertyDouble("brightness", effective.brightness.toDouble())
-        MPVLib.setPropertyDouble("contrast", effective.contrast.toDouble())
-        MPVLib.setPropertyDouble("saturation", effective.saturation.toDouble())
+        if (appliedEqualizer?.brightness != effective.brightness)
+            MPVLib.setPropertyDouble("brightness", effective.brightness.toDouble())
+        if (appliedEqualizer?.contrast != effective.contrast)
+            MPVLib.setPropertyDouble("contrast", effective.contrast.toDouble())
+        if (appliedEqualizer?.saturation != effective.saturation)
+            MPVLib.setPropertyDouble("saturation", effective.saturation.toDouble())
+        appliedEqualizer = effective
         applyLibraryShader()
     }
 

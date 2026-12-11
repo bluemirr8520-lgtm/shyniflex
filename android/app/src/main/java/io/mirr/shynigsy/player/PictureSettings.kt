@@ -13,6 +13,7 @@ internal data class PictureSettings(val brightness: Int = 0, val contrast: Int =
     fun normalized() = copy(brightness = brightness.coerceIn(-50, 50),
         contrast = contrast.coerceIn(-50, 50), saturation = saturation.coerceIn(-100, 100),
         redTone = redTone.coerceIn(RED_TONE_RANGE), darkNoise = darkNoise.coerceIn(0, 2),
+        libraryShaderId = libraryShaderId?.takeIf(::validLibraryShaderId),
         balanced = false, deviceColor = deviceColor.normalized())
     /** Preset look: shader selection/execution and noise are independent; retired correction stays off. */
     fun colorsOnly() = copy(libraryShaderId = null, darkNoise = 0, balanced = false, shaderRealtime = true,
@@ -30,7 +31,8 @@ internal val RED_TONE_RANGE = -30..30
 internal val defaultAndroidPicture = PictureSettings()
 
 private val libraryIdPattern = Regex("plezy/[A-Za-z0-9_]{1,80}")
-internal fun validLibraryShaderId(id: String): Boolean = libraryIdPattern.matches(id)
+internal fun validLibraryShaderId(id: String): Boolean =
+    libraryIdPattern.matches(id) && !id.startsWith("plezy/anime4k_", ignoreCase = true)
 
 internal data class PicturePreset(val id: String, val name: String, val settings: PictureSettings)
 internal const val MAX_PICTURE_PRESETS = 20
@@ -99,7 +101,7 @@ internal fun updatedPicturePresets(previous: List<PicturePreset>, name: String, 
 
 internal fun encodePictureSettings(value: PictureSettings): String =
     value.normalized().toJson().put("schema", 1)
-        .put("libraryShaderId", value.libraryShaderId).put("darkNoise", value.normalized().darkNoise)
+        .put("libraryShaderId", value.normalized().libraryShaderId).put("darkNoise", value.normalized().darkNoise)
         .put("shaderRealtime", value.shaderRealtime).toString()
 
 internal fun decodePictureSettings(value: String?): PictureSettings {

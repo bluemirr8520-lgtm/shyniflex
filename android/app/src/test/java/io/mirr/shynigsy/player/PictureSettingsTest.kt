@@ -100,32 +100,31 @@ class PictureSettingsTest {
         val colors = PictureSettings(5, -4, 8)
         val legacy = JSONObject(encodePictureSettings(colors))
             .put("sharpen", true).put("denoise", true).put("chromaDenoise", true)
-        for (id in listOf("anime4k/anime4k-mode-c-fast", "hongyue/profile-hd", "../../other")) {
+        for (id in listOf("anime4k/anime4k-mode-c-fast", "plezy/anime4k_fast_modeA", "plezy/anime4k_hq_modeCA", 4, "hongyue/profile-hd", "../../other")) {
             assertEquals(colors, decodePictureSettings(legacy.put("libraryShaderId", id).toString()))
         }
     }
 
     @Test fun plezySelectionPersistsSeparatelyFromColorPresets() {
-        val settings = PictureSettings(libraryShaderId = "plezy/anime4k_fast_modeA")
+        val settings = PictureSettings(libraryShaderId = "plezy/artcnn_c4f32_dn")
         assertEquals(settings, decodePictureSettings(encodePictureSettings(settings)))
         assertFalse(settings.hasBuiltInEffects)
         assertFalse(settings.isNeutral)
         assertEquals(PictureSettings(), settings.colorsOnly())
     }
 
-    @Test fun catalogIncludesInstalledPlezyPresetsAndRetainsRepeatedPasses() {
+    @Test fun catalogIncludesOnlyAvailableShadersAndExcludesRetiredAssets() {
         val root = java.io.File("src/main/assets")
         val catalog = BundledShaderCatalog.parse(root.resolve("shaders/plezy/catalog.json").readText())
-        assertEquals(listOf(3, 1, 6, 6, 6), catalog.groups.map { it.entries.size })
+        assertEquals(listOf(3, 1, 6), catalog.groups.map { it.entries.size })
         for (shader in catalog.groups.flatMap { it.entries }) {
             assertEquals(shader, catalog.find(shader.id))
             assertTrue(shader.descriptionKo.any { it in '가'..'힣' })
             for (path in shader.assetPaths) assertTrue(path, root.resolve(path).isFile)
         }
         assertEquals("shaders/plezy/nvscaler/NVScaler.glsl", catalog.find("plezy/nvscaler")!!.assetPaths.single())
-        val doubleRestore = catalog.find("plezy/anime4k_fast_modeAA")!!.assetPaths
-        assertEquals(listOf("Anime4K_Clamp_Highlights.glsl", "Anime4K_Restore_CNN_M.glsl", "Anime4K_Restore_CNN_M.glsl"),
-            doubleRestore.map { it.substringAfterLast('/') })
+        assertNull(catalog.find("plezy/anime4k_fast_modeAA"))
+        assertFalse(root.resolve("shaders/plezy/anime4k").walk().any { it.isFile })
     }
 
     @Test fun builtInsOfferOneNeutralResetAndFourDistinctVideoLooks() {

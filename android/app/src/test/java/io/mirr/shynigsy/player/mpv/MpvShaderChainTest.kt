@@ -36,8 +36,8 @@ class MpvShaderChainTest {
         assertEquals(saved, effective()) // bypass never rewrites the saved settings
     }
     @get:Rule val folder = TemporaryFolder()
-    private val first = "shaders/plezy/anime4k/first.glsl"
-    private val second = "shaders/plezy/anime4k/second.glsl"
+    private val first = "shaders/plezy/fixture/first.glsl"
+    private val second = "shaders/plezy/fixture/second.glsl"
     private val assets = mutableMapOf(first to "first", second to "second")
     private val catalog = mutableMapOf("chain" to listOf(second, first, second), "single" to listOf(first))
     private val posted = LinkedBlockingQueue<() -> Unit>()
@@ -199,7 +199,7 @@ class MpvShaderChainTest {
     }
 
     @Test fun lightweightStartupNeverReadsHeavyAssetsAndRepeatedSelectionsDoNotReapply() {
-        val ids = listOf(PLEZY_NVSCALER_ID, "plezy/artcnn_c4f32_dn", "plezy/anime4k_hq_modeA")
+        val ids = listOf(PLEZY_NVSCALER_ID, "plezy/artcnn_c4f32_dn")
         var opened = 0
         val chain = MpvShaderChain(folder.root, { if (it in ids) listOf(first, second) else emptyList() },
             { opened++; assets.getValue(it).byteInputStream() }, { MpvShaderGpu() },
@@ -214,7 +214,11 @@ class MpvShaderChainTest {
                 assertNull(posted.poll())
             }
             assertEquals(0, opened)
-            chain.select(ids.last(), useRealtime = false); next().invoke()
+            val previous = applied.toList()
+            chain.select(ids.last(), useRealtime = false)
+            assertEquals(previous, applied)
+            next().invoke()
+            assertEquals(previous.size + 1, applied.size)
             assertEquals(2, opened)
             assertEquals(listOf("first", "second"), applied.last().map { it.readText() })
             assertTrue(failed.isEmpty())
@@ -226,16 +230,13 @@ class MpvShaderChainTest {
         val up = native.copy(outputWidth = 3840, outputHeight = 2160)
         assertTrue(native.allPassesInactive("plezy/artcnn_c4f32_dn", mayCropOrZoom = false))
         assertFalse(native.allPassesInactive("plezy/artcnn_c4f32_dn", mayCropOrZoom = true))
-        assertFalse(native.allPassesInactive("plezy/anime4k_fast_modeC", mayCropOrZoom = false))
         assertFalse(up.allPassesInactive("plezy/nvscaler", mayCropOrZoom = false))
-        val upscale = listOf("plezy/nvscaler", "plezy/artcnn_c4f32_ds", "plezy/anime4k_hq_modeC")
+        val upscale = listOf("plezy/nvscaler", "plezy/artcnn_c4f32_ds")
         for (id in upscale) {
-            assertEquals(id.startsWith("plezy/anime4k_"), shouldUseRealtimeShader(id, native, true))
+            assertFalse(shouldUseRealtimeShader(id, native, true))
             assertTrue(shouldUseRealtimeShader(id, up, true))
             assertTrue(shouldUseRealtimeShader(id, native, true, mayCropOrZoom = true))
         }
-        assertTrue(shouldUseRealtimeShader("plezy/anime4k_fast_modeAA", native.copy(height=800), true))
-        assertTrue(shouldUseRealtimeShader("plezy/anime4k_fast_modeAA", ShaderFrameSize(640,480,1280,720), true))
         assertFalse(shouldUseRealtimeShader(null, up, true))
         assertFalse(shouldUseRealtimeShader("unknown", up, true))
         assertFalse(shouldUseRealtimeShader(PLEZY_NVSCALER_ID, ShaderFrameSize(0, 0, 2400, 1080), true))
@@ -262,8 +263,7 @@ class MpvShaderChainTest {
     }
 
     @Test fun everyShaderStartsLightAt480And720AndExplicitOriginalNeverChangesMode() {
-        val shaders = listOf(PLEZY_NVSCALER_ID, "plezy/artcnn_c4f32_dn", "plezy/artcnn_c4f16_ds",
-            "plezy/anime4k_hq_modeA", "plezy/anime4k_hq_modeC")
+        val shaders = listOf(PLEZY_NVSCALER_ID, "plezy/artcnn_c4f32_dn", "plezy/artcnn_c4f16_ds")
         val geometries = listOf(ShaderFrameSize(854, 480, 2400, 1080), ShaderFrameSize(1280, 720, 1920, 1080),
             ShaderFrameSize(854, 480, 1080, 2400), ShaderFrameSize(1920, 1080, 3840, 2160))
         for (id in shaders) for (size in geometries) repeat(3) {
@@ -467,6 +467,34 @@ class MpvShaderChainTest {
             assertTrue(applied.last().isEmpty())
             assertEquals(listOf("single"), failed)
         } finally { chain.close() }
+    }
+
+    @Test fun nativeComputeUsesTheOriginalAssetAndRetriesDriverFailuresWithTheSameAlgorithm() {
+        val paths = listOf("artcnn/ArtCNN_C4F16.glsl", "nvscaler/NVScaler.glsl")
+        val gpu = MpvShaderGpu(3, 1024, 1024, 1024, 8192, 2048, maxSharedMemoryBytes = 32_768)
+        for (path in paths) {
+            val assetPath = "shaders/plezy/$path"
+            val original = File("src/main/assets", assetPath).readBytes()
+            val chain = MpvShaderChain(folder.root, { listOf(assetPath) }, { original.inputStream() },
+                { gpu }, { posted.add(it) }, { applied.add(it) }, { failed.add(it) })
+            try {
+                chain.nativeComputeStorage = true
+                chain.select(path)
+                next().invoke()
+                assertArrayEquals(original, applied.last().single().readBytes())
+                chain.rendererFailed()
+                next().invoke()
+                next().invoke()
+                val compatible = applied.last().single().readText()
+                assertFalse("//!COMPUTE " in compatible)
+                assertFalse("Android realtime luminance detail" in compatible)
+                assertTrue(failed.isEmpty())
+                chain.select(null)
+                chain.select(path)
+                next().invoke()
+                assertEquals(compatible, applied.last().single().readText())
+            } finally { chain.close() }
+        }
     }
 
     @Test fun shaderRequirementsUseTheRealWorkgroupLimitsTextureSizeAndRequiredExtensions() {

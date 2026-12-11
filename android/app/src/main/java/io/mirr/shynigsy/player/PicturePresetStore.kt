@@ -5,6 +5,11 @@ import java.util.UUID
 import org.json.JSONObject
 
 /** Device-local video preferences. No media identity, playback engine or subtitle settings are stored here. */
+private fun JSONObject.hasObsoleteShaderSelection(): Boolean {
+    val id = opt("libraryShaderId")
+    return id is Number || id is String && !validLibraryShaderId(id)
+}
+
 internal class PicturePresetStore(private val preferences: SharedPreferences) {
     /** Apply the chosen smooth-playback mode once, without rewriting any other saved fields. */
     fun migrateSmoothPlaybackOnce() = synchronized(lock) {
@@ -12,7 +17,7 @@ internal class PicturePresetStore(private val preferences: SharedPreferences) {
         val stored = preferences.all[CURRENT_KEY] as? String
         val updated = stored?.let { raw -> runCatching {
             val json = JSONObject(raw)
-            if (json.opt("shaderRealtime") == false) json.put("shaderRealtime", true).toString() else null
+            if (json.opt("shaderRealtime") == false && !json.hasObsoleteShaderSelection()) json.put("shaderRealtime", true).toString() else null
         }.getOrNull() }
         preferences.edit().apply {
             if (updated != null) putString(CURRENT_KEY, updated)
@@ -38,9 +43,19 @@ internal class PicturePresetStore(private val preferences: SharedPreferences) {
         }.apply()
     }
 
-    fun readCurrent(): PictureSettings {
-        val stored = preferences.all[CURRENT_KEY]
-        return if (stored == null) defaultAndroidPicture else decodePictureSettings(stored as? String)
+    fun readCurrent(): PictureSettings = synchronized(lock) {
+        val stored = preferences.all[CURRENT_KEY] ?: return@synchronized defaultAndroidPicture
+        val raw = stored as? String
+        // Earlier catalogs identified presets by name. Numeric IDs were never portable
+        // between catalog versions. Remove only the retired or obsolete selection.
+        val json = raw?.let { runCatching { JSONObject(it) }.getOrNull() }
+        if (json != null && json.hasObsoleteShaderSelection()) {
+            json.remove("libraryShaderId")
+            val migrated = json.toString()
+            preferences.edit().putString(CURRENT_KEY, migrated)
+                .putBoolean(PLEZY_DEFAULT_MIGRATION_KEY, true).putBoolean(SMOOTH_PLAYBACK_MIGRATED_KEY, true).apply()
+            decodePictureSettings(migrated)
+        } else decodePictureSettings(raw)
     }
 
     fun writeCurrent(value: PictureSettings) = synchronized(lock) {
@@ -104,7 +119,7 @@ internal class PicturePresetStore(private val preferences: SharedPreferences) {
         if (stored == null) return false
         return runCatching {
             val json = JSONObject(stored)
-            !json.has("balanced") || json.opt("balanced") == false
+            !json.hasObsoleteShaderSelection() && (!json.has("balanced") || json.opt("balanced") == false)
         }.getOrDefault(false)
     }
 

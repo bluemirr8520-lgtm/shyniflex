@@ -12,7 +12,7 @@ internal data class ShaderFrameSize(val width: Int, val height: Int, val outputW
 
     fun realtimeCandidate(id: String, mayCropOrZoom: Boolean = false): Boolean {
         if (minOf(width, height, outputWidth, outputHeight) <= 0 || allPassesInactive(id, mayCropOrZoom)) return false
-        return id == PLEZY_NVSCALER_ID || id.startsWith("plezy/artcnn_") || id.startsWith("plezy/anime4k_")
+        return id == PLEZY_NVSCALER_ID || id.startsWith("plezy/artcnn_")
     }
 }
 
@@ -30,8 +30,6 @@ internal fun realtimeShaderSource(id: String): String {
         id.endsWith("_dn") -> "0.0"
         id.endsWith("_ds") -> "0.38"
         id == PLEZY_NVSCALER_ID -> "0.32"
-        id.endsWith("_modeAA") || id.endsWith("_modeBB") || id.endsWith("_modeCA") -> "0.44"
-        id.endsWith("_modeA") -> "0.38"
         else -> "0.30"
     }
     val correction = if (denoise)
