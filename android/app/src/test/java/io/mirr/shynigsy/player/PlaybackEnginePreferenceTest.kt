@@ -27,11 +27,15 @@ class PlaybackEnginePreferenceTest {
         val video = ExtractedTrack(C.TRACK_TYPE_VIDEO, MimeTypes.VIDEO_H265, true, true)
         val audio = ExtractedTrack(C.TRACK_TYPE_AUDIO, MimeTypes.AUDIO_E_AC3, true, true)
         val unavailable = ExtractedTrack(C.TRACK_TYPE_TEXT, MimeTypes.APPLICATION_PGS, false, false)
-        assertTrue(fixedExoAvTracksPlayable(listOf(video, audio, unavailable)))
-        assertTrue(fixedExoAvTracksPlayable(listOf(video)))
-        assertFalse(fixedExoAvTracksPlayable(listOf(video.copy(selected = false), audio)))
-        assertFalse(fixedExoAvTracksPlayable(listOf(video.copy(supported = false), audio)))
-        assertFalse(fixedExoAvTracksPlayable(listOf(video, audio.copy(selected = false))))
+        assertNull(fixedExoUnsupportedAvType(listOf(video, audio, unavailable), false))
+        assertNull(fixedExoUnsupportedAvType(listOf(video), false))
+        assertNull(fixedExoUnsupportedAvType(listOf(video.copy(selected = false), audio.copy(selected = false)), false))
+        val unsupportedVideo = video.copy(selected = false, supported = false)
+        val unsupportedAudio = audio.copy(selected = false, supported = false)
+        assertNull(fixedExoUnsupportedAvType(listOf(unsupportedVideo, audio), true))
+        assertEquals(C.TRACK_TYPE_VIDEO, fixedExoUnsupportedAvType(listOf(unsupportedVideo, audio), false))
+        assertEquals(C.TRACK_TYPE_AUDIO, fixedExoUnsupportedAvType(listOf(video, unsupportedAudio), true))
+        assertNull(fixedExoUnsupportedAvType(listOf(video, unsupportedAudio, audio), true))
     }
 
     @Test fun manualExoAcceptsSupportedAdditionalCodecsWithoutDroppingEmbeddedSubtitles() {

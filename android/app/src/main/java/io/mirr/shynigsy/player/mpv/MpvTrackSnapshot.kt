@@ -19,6 +19,7 @@ internal data class MpvNativeTrack(
     val sampleRate: Int?,
     val width: Int?,
     val height: Int?,
+    val containerTrackNumber: Int?,
 )
 
 internal data class MpvExoTrackEvidence(
@@ -144,7 +145,8 @@ internal object MpvTrackSnapshot {
                     row.integer("audio-channels")?.takeIf { it > 0 },
                     row.integer("demux-samplerate")?.takeIf { it > 0 },
                     row.integer("demux-w")?.takeIf { it > 0 },
-                    row.integer("demux-h")?.takeIf { it > 0 })
+                    row.integer("demux-h")?.takeIf { it > 0 },
+                    row.integer("src-id")?.takeIf { it > 0 && !row.optBoolean("external") })
             }
         } catch (_: Exception) { null }
     }

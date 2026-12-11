@@ -125,6 +125,15 @@ class MpvTrackSnapshotTest {
         assertEquals(listOf(4, 5), tracks.filter { it.type == "sub" }.map { it.streamIndex })
     }
 
+    @Test fun audioContainerTrackNumbersAreIndependentOfOrderAndExcludeExternalTracks() {
+        val tracks = MpvTrackSnapshot.parse("""[
+            {"id":1,"type":"audio","src-id":8,"ff-index":2,"lang":"ko"},
+            {"id":2,"type":"audio","src-id":3,"ff-index":4,"lang":"ko"},
+            {"id":3,"type":"audio","src-id":8,"external":true}
+        ]""")!!
+        assertEquals(listOf(8, 3, null), tracks.map { it.containerTrackNumber })
+    }
+
     @Test fun emptySnapshotIsValidButMalformedSnapshotsCannotReplaceKnownTracks() {
         assertEquals(emptyList<MpvNativeTrack>(), MpvTrackSnapshot.parse("[]"))
         assertNull(MpvTrackSnapshot.parse("{"))

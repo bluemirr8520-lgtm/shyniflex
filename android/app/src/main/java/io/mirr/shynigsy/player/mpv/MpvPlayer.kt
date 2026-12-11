@@ -530,6 +530,13 @@ class MpvPlayer(
         item = current.buildUpon().setUri(Uri.parse(load.url)).build()
     }
 
+    /** Matroska TrackNumber is shared by MPV and Media3; their public track IDs are not. */
+    internal fun matroskaAudioTrackNumber(formatId: String?): Int? {
+        val id = formatId?.toIntOrNull() ?: return null
+        if (!alive || !loaded || MPVLib.getPropertyString("file-format") != "mkv") return null
+        return nativeTracks.singleOrNull { it.type == "audio" && it.id == id }?.containerTrackNumber
+    }
+
     /** FFmpeg's original global stream index, never an audio-track ordinal. */
     fun selectedAudioStreamIndex(): Int? = selectedStreamIndex(C.TRACK_TYPE_AUDIO, "audio")
     fun selectedSubtitleStreamIndex(): Int? = selectedStreamIndex(C.TRACK_TYPE_TEXT, "sub")
@@ -595,8 +602,6 @@ class MpvPlayer(
         val rows = MPVLib.getPropertyString("track-list")
         val identity = selectedLiveSubrip(rows, nativeMkv = MPVLib.getPropertyString("file-format") == "mkv")
             ?: return reject("native_text_identity")
-        val tracks = MpvTrackSnapshot.manualExoEvidence(rows, emptyList(), selectedAudioStreamIndex(), null,
-            ignoreText = true, allowUnselectedAlbumArt = true) ?: return reject("native_av_layout")
         val text = MPVLib.getPropertyString("sub-text").orEmpty()
         val cue = if (text.isEmpty()) null else {
             val start = MPVLib.getPropertyDouble("sub-start") ?: return reject("cue_timing")
@@ -605,7 +610,7 @@ class MpvPlayer(
                 MPVLib.getPropertyString("sub-text") != text) return reject("cue_timing")
             ManualSubtitleCue((start * 1000).toLong(), (end * 1000).toLong(), text)
         }
-        return LiveSubripHandoff(identity, tracks.hasAudio, cue)
+        return LiveSubripHandoff(identity, selectedAudioStreamIndex() != null, cue)
     }
 
     internal fun hasFixedTrackHeaders(): Boolean {
