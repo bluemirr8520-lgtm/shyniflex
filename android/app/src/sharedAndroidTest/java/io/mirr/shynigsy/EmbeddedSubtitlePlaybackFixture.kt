@@ -332,8 +332,25 @@ abstract class EmbeddedSubtitlePlaybackFixture {
         if (!instrumentation.targetContext.isTelevision()) {
             instrumentation.setInTouchMode(true)
             scenario.onActivity { it.findViewById<View>(R.id.player_settings).performClick() }
-            onView(androidx.test.espresso.matcher.ViewMatchers.withContentDescription(org.hamcrest.Matchers.startsWith("재생 엔진,")))
-                .inRoot(isDialog()).perform(scrollTo(), click())
+            val row = onView(androidx.test.espresso.matcher.ViewMatchers.withContentDescription(org.hamcrest.Matchers.startsWith("재생 엔진,")))
+                .inRoot(isDialog())
+            row.perform(scrollTo())
+            // The bottom dialog and its scroller can still be moving after Espresso becomes idle.
+            var previous = android.graphics.Rect()
+            var stableSince = SystemClock.elapsedRealtime()
+            val deadline = stableSince + 3_000
+            while (SystemClock.elapsedRealtime() < deadline) {
+                val bounds = android.graphics.Rect()
+                row.check { view, missing ->
+                    if (missing != null) throw missing
+                    view.getGlobalVisibleRect(bounds)
+                }
+                if (bounds.isEmpty || bounds != previous) stableSince = SystemClock.elapsedRealtime()
+                if (SystemClock.elapsedRealtime() - stableSince >= 250) break
+                previous = bounds
+                SystemClock.sleep(40)
+            }
+            row.perform(click())
             onView(withText(if (toExo) "ExoPlayer" else "MPV")).inRoot(isDialog()).perform(click())
             return
         }
