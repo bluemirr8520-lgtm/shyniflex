@@ -11,21 +11,38 @@ import androidx.media3.effect.RgbMatrix
 import java.util.Locale
 
 /** The installed graph is independent of slider values and of MPV-only shader preferences. */
-internal enum class ExoPictureGraphPlan { NONE, COLOR, SPATIAL }
+internal enum class ExoPictureGraphPlan { NONE, COLOR, SPATIAL, QUALITY, QUALITY_SPATIAL }
 
 internal fun exoPictureGraphPlan(settings: PictureSettings, bypassed: Boolean = false): ExoPictureGraphPlan = when {
     bypassed -> ExoPictureGraphPlan.NONE
+    androidQualityMode(settings.libraryShaderId) != null ->
+        if (settings.hasSpatialEffects) ExoPictureGraphPlan.QUALITY_SPATIAL else ExoPictureGraphPlan.QUALITY
     settings.hasSpatialEffects -> ExoPictureGraphPlan.SPATIAL
     settings.hasBuiltInEffects -> ExoPictureGraphPlan.COLOR
     else -> ExoPictureGraphPlan.NONE
 }
 
-/** Keep the live color matrix in the spatial graph so color sliders never rebuild that graph. */
-internal class ExoPicturePipeline(settings: PictureSettings, val plan: ExoPictureGraphPlan) {
+/** Shader changes replace a pass; color sliders and MPV-only choices do not change its identity. */
+internal data class ExoPictureGraphIdentity(val plan: ExoPictureGraphPlan, val qualityMode: AndroidQualityMode?,
+    val outputSize: Pair<Int, Int>? = null)
+
+internal fun exoPictureGraphIdentity(settings: PictureSettings, bypassed: Boolean = false,
+    outputSize: Pair<Int, Int> = 0 to 0): ExoPictureGraphIdentity {
+    val mode = if (bypassed) null else androidQualityMode(settings.libraryShaderId)
+    return ExoPictureGraphIdentity(exoPictureGraphPlan(settings, bypassed), mode,
+        outputSize.takeIf { mode == AndroidQualityMode.UPSCALE })
+}
+
+/** Keep the live color matrix in every active graph so color sliders never rebuild that graph. */
+internal class ExoPicturePipeline(settings: PictureSettings, val plan: ExoPictureGraphPlan,
+    outputSize: Pair<Int, Int> = 0 to 0) {
     val color: ExoPictureEffect? = if (plan != ExoPictureGraphPlan.NONE) ExoPictureEffect(settings) else null
-    val noise: ExoDarkNoiseEffect? = if (plan == ExoPictureGraphPlan.SPATIAL)
+    val noise: ExoDarkNoiseEffect? = if (plan == ExoPictureGraphPlan.SPATIAL || plan == ExoPictureGraphPlan.QUALITY_SPATIAL)
         ExoDarkNoiseEffect(settings.darkNoise) else null
-    val effects: List<Effect> = listOfNotNull(noise, color)
+    val quality: ExoAndroidQualityEffect? = if (plan == ExoPictureGraphPlan.QUALITY || plan == ExoPictureGraphPlan.QUALITY_SPATIAL)
+        ExoAndroidQualityEffect(requireNotNull(androidQualityMode(settings.libraryShaderId)), outputSize) else null
+    val identity = ExoPictureGraphIdentity(plan, quality?.mode, quality?.graphOutputSize)
+    val effects: List<Effect> = listOfNotNull(noise, quality, color)
 }
 
 /**

@@ -884,8 +884,12 @@ class MpvPlayer(
             surfaceSize.width.takeIf { it > 0 } ?: MPVLib.getPropertyInt("osd-dimensions/w") ?: 0,
             surfaceSize.height.takeIf { it > 0 } ?: MPVLib.getPropertyInt("osd-dimensions/h") ?: 0)
         val zoomed = configuredVideoLayout?.let { it.second || it.third > 1f } == true
+        // Raw decoded dimensions are not the rotated NATIVE geometry used by the shader.
+        // Let its OUTPUT predicate decide when rotation makes this early check ambiguous.
+        val rotatedQuality = id == "plezy/quality_upscale" &&
+            (MPVLib.getPropertyInt("video-params/rotate") ?: 0) % 360 != 0
         val effective = id?.takeIf { minOf(size.width, size.height, size.outputWidth, size.outputHeight) > 0 &&
-            !size.allPassesInactive(it, zoomed) }
+            !size.allPassesInactive(it, zoomed || rotatedQuality) }
         val realtime = shouldUseRealtimeShader(effective, size, configuredPictureSettings.shaderRealtime, zoomed)
         if (usesRealtimeShader != realtime) {
             usesRealtimeShader = realtime

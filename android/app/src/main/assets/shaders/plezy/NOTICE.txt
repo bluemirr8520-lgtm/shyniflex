@@ -1,5 +1,13 @@
 Plezy 2.25.0-custom.27 video shaders
 
+PLEXMINI Android quality additions
+The android_quality/*.glsl files and quality_* catalog IDs are app-authored
+additions generated from AndroidQualityShaders.kt, not extracted Plezy assets.
+They implement bounded Catmull-Rom reconstruction, conservative luma detail,
+and low-threshold edge-preserving band smoothing with fixed ordered dithering.
+The plezy/ ID prefix is retained only for existing catalog/settings compatibility.
+The original-file provenance and hashes below apply only to the 13 imported files.
+
 These 13 original GLSL files were extracted from the installed Android package
 com.edde746.plezy, version 2.25.0-custom.27 (160). The bytes match the corresponding
 files in the custom.27 integration source. Each file includes its original license.

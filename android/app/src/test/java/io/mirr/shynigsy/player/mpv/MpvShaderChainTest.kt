@@ -241,6 +241,26 @@ class MpvShaderChainTest {
         assertFalse(shouldUseRealtimeShader(PLEZY_NVSCALER_ID, ShaderFrameSize(0, 0, 2400, 1080), true))
     }
 
+    @Test fun androidQualityKeepsItsOwnKernelAndWaitsForDecodedSdr() {
+        val props = mutableMapOf<String, String>()
+        val native = ShaderFrameSize(1920, 1080, 1920, 1080)
+        assertTrue(native.allPassesInactive("plezy/quality_upscale", false))
+        for (id in listOf("plezy/quality_upscale", "plezy/quality_detail", "plezy/quality_deband")) {
+            assertFalse(shouldUseRealtimeShader(id, native.copy(outputWidth=3840, outputHeight=2160), true))
+            props.clear()
+            assertNull(effectivePlezyShader(id, props::get))
+            props["video-params/gamma"] = "bt.1886"
+            assertEquals(id, effectivePlezyShader(id, props::get))
+            for (hdr in listOf("pq", "hlg", "unknown")) {
+                props["video-params/gamma"] = hdr
+                assertNull(effectivePlezyShader(id, props::get))
+            }
+            props["video-params/gamma"] = "bt.1886"
+            props["video-params/primaries"] = "bt.2020"
+            assertNull(effectivePlezyShader(id, props::get))
+        }
+    }
+
     @Test fun everyShaderStartsLightAt480And720AndExplicitOriginalNeverChangesMode() {
         val shaders = listOf(PLEZY_NVSCALER_ID, "plezy/artcnn_c4f32_dn", "plezy/artcnn_c4f16_ds",
             "plezy/anime4k_hq_modeA", "plezy/anime4k_hq_modeC")

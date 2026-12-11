@@ -2,10 +2,13 @@ package io.mirr.shynigsy.player.mpv
 
 /** The render target may be letterboxed. Use the video scale, not the window's total pixel count. */
 internal data class ShaderFrameSize(val width: Int, val height: Int, val outputWidth: Int, val outputHeight: Int) {
-    /** Every pass of these two families is conditional on upscaling. Skip even reading their CNNs. */
-    fun allPassesInactive(id: String?, mayCropOrZoom: Boolean): Boolean =
-        !mayCropOrZoom && outputWidth in 1..width && outputHeight in 1..height &&
+    /** Every pass of these families is conditional on upscaling. Avoid loading inactive shaders. */
+    fun allPassesInactive(id: String?, mayCropOrZoom: Boolean): Boolean {
+        if (mayCropOrZoom || minOf(width, height, outputWidth, outputHeight) <= 0) return false
+        if (id == "plezy/quality_upscale") return outputWidth <= width || outputHeight <= height
+        return outputWidth <= width && outputHeight <= height &&
             (id == PLEZY_NVSCALER_ID || id?.startsWith("plezy/artcnn_") == true)
+    }
 
     fun realtimeCandidate(id: String, mayCropOrZoom: Boolean = false): Boolean {
         if (minOf(width, height, outputWidth, outputHeight) <= 0 || allPassesInactive(id, mayCropOrZoom)) return false
