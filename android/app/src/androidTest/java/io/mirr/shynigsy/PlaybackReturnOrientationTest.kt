@@ -224,6 +224,9 @@ class PlaybackReturnOrientationTest {
                             .apply { isAccessible = true }.getBoolean(activity)
                         actualVideoObserved = active?.playbackState == Player.STATE_READY && firstFrame &&
                             active.videoSize.width > 0 && activity.resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+                        // Keep the short clip ready until Back is dispatched; natural EOF
+                        // cases continue playing and still exercise the actual completion path.
+                        if (manualBack && actualVideoObserved) active?.pause()
                     }
                 }
                 actualVideoObserved
@@ -247,7 +250,11 @@ class PlaybackReturnOrientationTest {
                 else Configuration.ORIENTATION_LANDSCAPE, frame.configuration)
             waitUntil("The list host must remain resumed after playback", 5_000) { scenario.state == Lifecycle.State.RESUMED }
             awaitOriginalPolicy(scenario, ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED)
-            awaitDisplayRotation(scenario, if (rotation == Surface.ROTATION_0) Surface.ROTATION_90 else Surface.ROTATION_0)
+            // The platform may restore its pre-player user rotation during the Activity
+            // handoff. Verify a new rotation request after our temporary policy has ended.
+            val laterRotation = if (rotation == Surface.ROTATION_0) Surface.ROTATION_90 else Surface.ROTATION_0
+            assertTrue(instrumentation.uiAutomation.setRotation(laterRotation))
+            awaitDisplayRotation(scenario, laterRotation)
         } finally {
             monitor.removeLifecycleCallback(callback)
             instrumentation.runOnMainSync { playerActivity.get()?.let { if (!it.isFinishing && !it.isDestroyed) it.finish() } }
