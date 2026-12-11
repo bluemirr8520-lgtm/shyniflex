@@ -12,6 +12,7 @@ import android.view.WindowManager
 import android.widget.EditText
 import android.widget.TextView
 import androidx.activity.ComponentActivity
+import androidx.appcompat.widget.SwitchCompat
 import androidx.test.core.app.ActivityScenario
 import androidx.test.espresso.Espresso.onView
 import androidx.test.espresso.action.ViewActions.click as touchClick
@@ -46,20 +47,34 @@ class PictureSettingsDialogTest {
         store.writeCurrent(current)
         store.selectAppliedPreset(saved.id, current)
         show()
-        scenario.onActivity { helper.setRealtimeShader(true) }
+        val originalControl = onMainView("picture-shader-realtime") as SwitchCompat
+        val originalWindow = helper.dialog.window
+        scenario.onActivity {
+            helper.setRealtimeShader(true)
+            assertTrue(originalControl.isChecked)
+            assertEquals("실시간 최적화", originalControl.text.toString())
+            assertEquals("켬", originalControl.textOn.toString())
+            assertEquals("끔", originalControl.textOff.toString())
+            assertTrue(originalControl.showText)
+            assertTrue(originalControl.requestFocus())
+        }
         click("picture-shader-realtime")
         scenario.onActivity {
             assertEquals(original.copy(shaderRealtime = false), current)
             assertEquals(saved, store.currentPreset())
-            assertEquals("실시간 최적화 · 끔 (원본 셰이더)", (view("picture-shader-realtime") as TextView).text.toString())
-            assertTrue(view("picture-shader-realtime").hasFocus())
+            assertFalse(originalControl.isChecked)
+            assertSame(originalControl, view("picture-shader-realtime"))
+            assertSame(originalWindow, helper.dialog.window)
+            assertTrue(originalControl.hasFocus())
             helper.dismiss()
             current = PicturePresetStore(preferences).readCurrent()
         }
         show()
+        scenario.onActivity { assertFalse((view("picture-shader-realtime") as SwitchCompat).isChecked) }
         click("picture-shader-realtime")
         scenario.onActivity {
             assertEquals(original, current)
+            assertTrue((view("picture-shader-realtime") as SwitchCompat).isChecked)
             assertEquals(saved, store.currentPreset())
             helper.setRealtimeShader(true)
             assertTrue(view("picture-realtime-shader").isShown)
@@ -103,6 +118,80 @@ class PictureSettingsDialogTest {
             assertEquals(saved.settings, current)
             assertEquals("현재 프리셋 · ${saved.name}", (view("picture-selected-preset") as TextView).text.toString())
             assertEquals(saved, PicturePresetStore(preferences).currentPreset())
+        }
+    }
+
+    @Test fun remoteOptimizationSwitchHandlesCenterAndDirectionalKeysWithoutReplacingTheRow() {
+        current = PictureSettings(8, 2, -3, libraryShaderId = "plezy/nvscaler", darkNoise = 1)
+        val original = current
+        store.writeCurrent(current)
+        show()
+        repeat(4) { press(KeyEvent.KEYCODE_DPAD_DOWN) }
+        val control = onMainView("picture-shader-realtime") as SwitchCompat
+        val originalWindow = helper.dialog.window
+        scenario.onActivity {
+            assertTrue(control.hasFocus())
+            assertTrue(control.isChecked)
+            assertTrue(applied.isEmpty())
+        }
+        press(KeyEvent.KEYCODE_DPAD_LEFT)
+        press(KeyEvent.KEYCODE_DPAD_LEFT)
+        scenario.onActivity {
+            assertFalse(control.isChecked)
+            assertEquals(listOf(original.copy(shaderRealtime = false)), applied)
+        }
+        press(KeyEvent.KEYCODE_DPAD_RIGHT)
+        press(KeyEvent.KEYCODE_DPAD_RIGHT)
+        scenario.onActivity {
+            assertTrue(control.isChecked)
+            assertEquals(listOf(original.copy(shaderRealtime = false), original), applied)
+        }
+        press(KeyEvent.KEYCODE_DPAD_CENTER)
+        scenario.onActivity {
+            assertFalse(control.isChecked)
+            assertEquals(original.copy(shaderRealtime = false), store.readCurrent())
+            assertEquals(3, applied.size)
+            assertSame(originalWindow, helper.dialog.window)
+            assertSame(control, view("picture-shader-realtime"))
+            assertTrue(control.hasFocus())
+        }
+        press(KeyEvent.KEYCODE_DPAD_DOWN)
+        scenario.onActivity { assertTrue(view("picture-dark-noise").hasFocus()) }
+        press(KeyEvent.KEYCODE_DPAD_UP)
+        scenario.onActivity {
+            assertTrue(control.hasFocus())
+            assertEquals(3, applied.size)
+            helper.dismiss()
+            current = PicturePresetStore(preferences).readCurrent()
+        }
+        show()
+        scenario.onActivity { assertFalse((view("picture-shader-realtime") as SwitchCompat).isChecked) }
+    }
+
+    @Test fun touchscreenOptimizationSwitchTogglesTheWholeRowAndPersistsAcrossReopen() {
+        current = PictureSettings(5, 2, 8, libraryShaderId = "plezy/artcnn_c4f16_dn", darkNoise = 2)
+        val original = current
+        store.writeCurrent(current)
+        show(television = false)
+        val control = onMainView("picture-shader-realtime") as SwitchCompat
+        val originalWindow = helper.dialog.window
+        tap("picture-shader-realtime")
+        scenario.onActivity {
+            assertFalse(control.isChecked)
+            assertSame(control, view("picture-shader-realtime"))
+            assertSame(originalWindow, helper.dialog.window)
+            assertEquals(listOf(original.copy(shaderRealtime = false)), applied)
+            assertEquals(original.copy(shaderRealtime = false), store.readCurrent())
+            helper.dismiss()
+            current = PicturePresetStore(preferences).readCurrent()
+        }
+        show(television = false)
+        scenario.onActivity { assertFalse((view("picture-shader-realtime") as SwitchCompat).isChecked) }
+        tap("picture-shader-realtime")
+        scenario.onActivity {
+            assertTrue((view("picture-shader-realtime") as SwitchCompat).isChecked)
+            assertEquals(original, store.readCurrent())
+            assertEquals(listOf(original.copy(shaderRealtime = false), original), applied)
         }
     }
 

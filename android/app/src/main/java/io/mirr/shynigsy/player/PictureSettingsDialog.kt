@@ -1,6 +1,7 @@
 package io.mirr.shynigsy.player
 
 import android.content.Context
+import android.content.res.ColorStateList
 import android.graphics.Color
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
@@ -25,6 +26,7 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import androidx.appcompat.app.AlertDialog
+import androidx.appcompat.widget.SwitchCompat
 import androidx.compose.ui.graphics.toArgb
 import io.mirr.shynigsy.ui.CinemaAppearancePreferences
 import io.mirr.shynigsy.ui.cinemaColorScheme
@@ -149,10 +151,7 @@ internal class PictureSettingsDialog(
         adjustment("채도", "picture-saturation", -100..100, { it.saturation }) { next, amount -> next.copy(saturation = amount) }
         val selected = value.libraryShaderId?.let { shaderCatalog.find(it) }
         action(selected?.let { shaderLabel(it, "셰이더 · ${it.label}") } ?: "셰이더 · 끔", "picture-library") { showShaderLibrary() }
-        action("실시간 최적화 · ${if (value.shaderRealtime) "켬" else "끔 (원본 셰이더)"}", "picture-shader-realtime") {
-            apply(value.copy(shaderRealtime = !value.shaderRealtime), store.currentPreset(value)?.id)
-            showControls("picture-shader-realtime")
-        }
+        realtimeSwitch()
         content.addView(text("NVScaler·ArtCNN·Anime4K에 적용되는 옵션입니다. 켜면 가벼운 보정으로 대체합니다. Android 화질 개선은 이 옵션과 관계없이 선택한 효과를 적용합니다.",
             12f, secondary = true), matchWrap())
         action("어두운 화면 노이즈 · ${listOf("끔", "약하게", "강하게")[value.darkNoise]}", "picture-dark-noise") { showDarkNoise() }
@@ -397,6 +396,37 @@ internal class PictureSettingsDialog(
             setPadding(dp(8), dp(4), dp(8), dp(4))
         }
         content.addView(view, LinearLayout.LayoutParams(-1, ViewGroup.LayoutParams.WRAP_CONTENT))
+        focusRows.add(view)
+    }
+
+    private fun realtimeSwitch() {
+        val view = SwitchCompat(context).apply {
+            id = View.generateViewId(); tag = "picture-shader-realtime"
+            text = "실시간 최적화"; textOn = "켬"; textOff = "끔"; showText = true
+            textSize = 13f; setTextColor(colors.onSurface.toArgb())
+            gravity = Gravity.CENTER_VERTICAL or Gravity.START
+            minHeight = dp(44); minimumHeight = dp(44)
+            setPadding(dp(8), dp(4), dp(8), dp(4))
+            switchPadding = dp(12); thumbTextPadding = dp(6)
+            trackTintList = ColorStateList(arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()),
+                intArrayOf(colors.primary.toArgb(), colors.onSurfaceVariant.copy(alpha = .45f).toArgb()))
+            isFocusable = true
+            isChecked = value.shaderRealtime
+            highlight(this)
+            setOnCheckedChangeListener { _, enabled ->
+                if (!dismissed && enabled != value.shaderRealtime)
+                    apply(value.copy(shaderRealtime = enabled), store.currentPreset(value)?.id)
+            }
+            setOnKeyListener { _, code, event ->
+                if (!television || code !in listOf(KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_DPAD_RIGHT)) false
+                else {
+                    if (!dismissed && event.action == KeyEvent.ACTION_DOWN && !event.isCanceled)
+                        isChecked = code == KeyEvent.KEYCODE_DPAD_RIGHT
+                    true
+                }
+            }
+        }
+        content.addView(view, matchWrap())
         focusRows.add(view)
     }
 
