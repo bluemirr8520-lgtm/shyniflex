@@ -222,7 +222,7 @@ internal fun CompactDetailContent(
                 }
                 Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Box(Modifier.width(if (item.type == "episode") 104.dp else 88.dp)
+                        Box(Modifier.width(if (item.type == "episode") 140.dp else 116.dp)
                             .aspectRatio(if (item.type == "episode") 16f / 9f else 2f / 3f)
                             .testTag("compact-detail-art")) {
                             artwork(item, Modifier.fillMaxSize())
@@ -246,7 +246,7 @@ internal fun CompactDetailContent(
                     Column {
                         if ((!item.isSpoiler || spoilerUnlocked) &&
                             (detail.castMembers.isNotEmpty() || discoveryTargets.isNotEmpty() || frame?.relatedLoading == true || frame?.relatedError != null)) {
-                            TvAction("출연진 · 관련 작품", Modifier.testTag("compact-detail-discovery-jump"), enabled = !busy) {
+                            DetailDiscoveryAction(Modifier.testTag("compact-detail-discovery-jump"), enabled = !busy) {
                                 focusedDiscovery = null
                                 jumpScope.launch {
                                     discoveryBringIntoView.bringIntoView()

@@ -100,14 +100,14 @@ internal fun MobileDetailContent(
     }
     MaterialTheme(colorScheme = DetailColors) {
         BoxWithConstraints(modifier.fillMaxSize().background(DetailBackground)) {
-            val heroHeight = minOf(maxWidth, maxHeight * .64f, 520.dp)
+            val heroHeight = minOf(maxWidth * 1.08f, maxHeight * .70f, 560.dp)
             val pageInsets = WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal)
             val bottom = WindowInsets.safeDrawing.asPaddingValues().calculateBottomPadding()
             LazyColumn(Modifier.fillMaxSize().testTag("compact-detail"), state = list,
                 contentPadding = PaddingValues(bottom = bottom + 20.dp)) {
                 item(key = "header") {
                     Column {
-                        MobileDetailHero(item, heroHeight, selectedSeason, seasons, metadata, busy, onSelectSeason, backdrop)
+                        MobileDetailHero(item, heroHeight, selectedSeason, seasons, metadata, busy, onSelectSeason, backdrop, artwork)
                         Column(Modifier.fillMaxWidth().windowInsetsPadding(pageInsets).padding(horizontal = 16.dp)) {
                             val playLabel = when {
                                 target?.watched == true -> "다시 재생"
@@ -150,7 +150,7 @@ internal fun MobileDetailContent(
                                             onClick = { closeAnd { coroutineScope.launch {
                                                 list.scrollToItem((list.layoutInfo.totalItemsCount - 2).coerceAtLeast(0))
                                             } } })
-                                        if (hasDiscovery) DropdownMenuItem(text = { Text("출연진 · 관련 작품") },
+                                        if (hasDiscovery) DropdownMenuItem(text = { DetailDiscoveryLabel() },
                                             modifier = Modifier.testTag("compact-detail-discovery-jump"),
                                             onClick = { closeAnd { coroutineScope.launch {
                                                 list.scrollToItem((list.layoutInfo.totalItemsCount - 1).coerceAtLeast(0))
@@ -218,13 +218,21 @@ private fun mobileDetailMetadata(item: MediaItem, season: MediaItem?, quality: S
 @Composable
 private fun MobileDetailHero(item: MediaItem, height: Dp, selectedSeason: MediaItem?, seasons: List<MediaItem>,
     metadata: String, busy: Boolean, onSelectSeason: (MediaItem) -> Unit,
-    backdrop: @Composable (MediaItem, Modifier) -> Unit) {
+    backdrop: @Composable (MediaItem, Modifier) -> Unit, artwork: @Composable (MediaItem, Modifier) -> Unit) {
     var showSeasons by rememberSaveable(compactMediaIdentity(item)) { mutableStateOf(false) }
     Box(Modifier.fillMaxWidth().heightIn(min = height), contentAlignment = Alignment.BottomCenter) {
         Box(Modifier.matchParentSize().testTag("compact-detail-art")) { backdrop(item, Modifier.fillMaxSize()) }
         Box(Modifier.matchParentSize().background(Brush.verticalGradient(
             0f to Color.Black.copy(alpha = .20f), .34f to Color.Black.copy(alpha = .10f),
             .58f to DetailBackground.copy(alpha = .52f), .79f to DetailBackground.copy(alpha = .88f), 1f to DetailBackground)))
+        if (item.poster != null && !item.isSpoiler) {
+            val ratio = if (item.type == "episode") 16f / 9f else 2f / 3f
+            Box(Modifier.align(Alignment.TopCenter).statusBarsPadding().padding(top = 8.dp)
+                .height(minOf(height * .40f, if (item.type == "episode") 116.dp else 168.dp))
+                .aspectRatio(ratio).testTag("detail-foreground-poster")) {
+                artwork(item, Modifier.fillMaxSize())
+            }
+        }
         Column(Modifier.fillMaxWidth().windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal))
             .padding(start = 18.dp, end = 18.dp, top = height * .57f, bottom = 3.dp),
             horizontalAlignment = Alignment.CenterHorizontally) {
