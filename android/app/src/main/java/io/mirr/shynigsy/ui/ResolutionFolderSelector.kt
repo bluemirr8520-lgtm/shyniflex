@@ -2,6 +2,7 @@ package io.mirr.shynigsy.ui
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
@@ -39,6 +40,8 @@ import androidx.compose.ui.unit.sp
 import io.mirr.shynigsy.isTelevision
 import io.mirr.shynigsy.data.MediaVersion
 import io.mirr.shynigsy.data.resolutionFolders
+import io.mirr.shynigsy.data.mediaResolutionLabel
+import java.util.Locale
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -46,8 +49,13 @@ internal fun ResolutionFolderSelector(
     versions: List<MediaVersion>,
     selected: Int?,
     enabled: Boolean,
+    individualFiles: Boolean = false,
     onSelect: (Int?) -> Unit,
 ) {
+    if (individualFiles) {
+        IndividualFileSelector(versions, selected, enabled, onSelect)
+        return
+    }
     val folders = remember(versions) { resolutionFolders(versions) }
     if (folders.size < 2) return
     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -58,6 +66,40 @@ internal fun ResolutionFolderSelector(
                 val current = folder.versions.any { it.partId == selected }
                 ResolutionFolderButton(folder.label, folder.key, current, enabled) {
                     onSelect(if (current) selected else folder.versions.first().partId)
+                }
+            }
+        }
+    }
+}
+
+/** Plex Part rows are physical files, including discs with identical encoding metadata. */
+@Composable
+private fun IndividualFileSelector(versions: List<MediaVersion>, selected: Int?, enabled: Boolean,
+    onSelect: (Int?) -> Unit) {
+    val files = remember(versions) { versions.filter { it.partId > 0 }.distinctBy { it.partId } }
+    if (files.size < 2) return
+    Column(Modifier.fillMaxWidth().testTag("individual-file-selector"), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Text("재생 파일", style = MaterialTheme.typography.labelLarge,
+            color = MaterialTheme.colorScheme.onSurfaceVariant)
+        files.forEachIndexed { index, version ->
+            val current = version.partId == selected
+            val metadata = listOfNotNull(mediaResolutionLabel(version.resolution) ?: version.resolution,
+                version.videoCodec?.uppercase(Locale.ROOT), version.audioCodec?.uppercase(Locale.ROOT))
+                .filter { it.isNotBlank() }.joinToString(" · ")
+            CompactMenuAction(onClick = { onSelect(version.partId) }, enabled = enabled, selected = current,
+                modifier = Modifier.fillMaxWidth().testTag("individual-file-${version.partId}")
+                    .semantics { this.selected = current },
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp)) {
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    // Keep the full basename visible: the distinguishing CD1/CD2 suffix
+                    // must not disappear behind an ellipsis on a narrow phone screen.
+                    Text(version.label.ifBlank { "파일 ${index + 1}" }, fontSize = 13.sp, lineHeight = 18.sp)
+                    Text(listOf("파일 ${index + 1}", metadata).filter { it.isNotBlank() }.joinToString(" · "),
+                        fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                if (current) {
+                    Spacer(Modifier.width(6.dp))
+                    Icon(Icons.Rounded.Check, "선택됨", Modifier.size(16.dp))
                 }
             }
         }

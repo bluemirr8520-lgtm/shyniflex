@@ -149,6 +149,7 @@ internal fun CompactDetailContent(
     ratingScope: String? = null,
     childrenLoading: Boolean = busy,
     backdropArtwork: @Composable (MediaItem, Modifier) -> Unit = artwork,
+    individualFiles: Boolean = false,
 ) {
     val item = detail.item
     if (item.isSpoiler && !spoilerUnlocked) return
@@ -165,6 +166,7 @@ internal fun CompactDetailContent(
                 it.relatedItems.isNotEmpty() || it.relatedLoading || it.relatedError != null
             } == true,
             childrenLoading = childrenLoading,
+            individualFiles = individualFiles,
         ) {
             DetailDiscoverySections(item, detail.castMembers, frame, libraries, spoilerUnlocked, busy,
                 onSelectActor, onOpenItem, onWatchOptions, onRetryRelated, artwork, portrait,
@@ -190,7 +192,10 @@ internal fun CompactDetailContent(
     var focusRequested by remember(identity, detail.selectedSeasonId, childKeys, overviewFirst) { mutableStateOf(false) }
     var expanded by rememberSaveable(identity) { mutableStateOf(false) }
     val hasFocusTarget = item.playable || children.isNotEmpty() || seasons.isNotEmpty() || discoveryTargets.isNotEmpty()
-    val hasResolutionChoice = remember(versions) { resolutionFolders(versions).size > 1 }
+    val hasResolutionChoice = remember(versions, individualFiles) {
+        if (individualFiles) versions.filter { it.partId > 0 }.distinctBy { it.partId }.size > 1
+        else resolutionFolders(versions).size > 1
+    }
     val firstEpisodeIndex = (if (seasons.isNotEmpty()) 1 else 0) + (if (error != null) 1 else 0)
     LaunchedEffect(television, busy, hasFocusTarget, restoredChild, detail.selectedSeasonId, overviewFirst) {
         if (!television || busy) return@LaunchedEffect
@@ -326,7 +331,8 @@ internal fun CompactDetailContent(
                     }
                 }
                 if (hasResolutionChoice) item(key = "resolution") {
-                    ResolutionFolderSelector(versions, selectedPartId, !busy, onSelectVersion)
+                    ResolutionFolderSelector(versions, selectedPartId, !busy,
+                        individualFiles = individualFiles, onSelect = onSelectVersion)
                 }
             } else {
                 items(children, key = ::compactMediaIdentity) { child ->

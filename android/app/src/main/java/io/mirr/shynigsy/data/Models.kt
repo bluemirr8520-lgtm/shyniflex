@@ -209,6 +209,11 @@ data class PlaybackSpec(
     val multipartTracksUnverified: Boolean = false,
     /** A manual quality choice, including original/null, survives player navigation. */
     val qualitySelectionExplicit: Boolean = false,
+    /** PMS Parts share one metadata timeline, while each selected file plays on its local clock. */
+    val plexTimelineOffsetMs: Long? = 0L,
+    val plexTimelineDurationMs: Long = 0L,
+    val plexPartIndex: Int = 0,
+    val plexPartCount: Int = 1,
 ) {
     /** Show the work name in playback controls while keeping the episode's own metadata intact. */
     val controllerTitle: String
@@ -248,6 +253,9 @@ data class PlaybackSpec(
         put("multipartDurationsMs", JSONArray(multipartDurationsMs))
         put("multipartTracksUnverified", multipartTracksUnverified)
         put("qualitySelectionExplicit", qualitySelectionExplicit)
+        put("plexTimelineOffsetMs", plexTimelineOffsetMs ?: JSONObject.NULL)
+        put("plexTimelineDurationMs", plexTimelineDurationMs)
+        put("plexPartIndex", plexPartIndex); put("plexPartCount", plexPartCount)
     }.toString()
 
     companion object {
@@ -297,6 +305,11 @@ data class PlaybackSpec(
                 multipartExternalSubtitles = json.optBoolean("multipartExternalSubtitles"),
                 multipartTracksUnverified = json.optBoolean("multipartTracksUnverified"),
                 qualitySelectionExplicit = json.opt("qualitySelectionExplicit") == true,
+                plexTimelineOffsetMs = if (json.has("plexTimelineOffsetMs") && json.isNull("plexTimelineOffsetMs")) null
+                    else json.optLong("plexTimelineOffsetMs").takeIf { it >= 0 },
+                plexTimelineDurationMs = json.optLong("plexTimelineDurationMs").coerceAtLeast(0),
+                plexPartIndex = json.optInt("plexPartIndex").coerceAtLeast(0),
+                plexPartCount = json.optInt("plexPartCount", 1).coerceAtLeast(1),
             )
         }
     }

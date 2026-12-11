@@ -365,7 +365,8 @@ internal class PlexBrowseModel(application: Application) : AndroidViewModel(appl
                             val info = active.itemInfo(item)
                             val current = page as? PlexPage.Detail
                             if (client === active && current?.item?.id == item.id) {
-                                page = current.copy(versions = info.versions, selectedPartId = info.versions.firstOrNull()?.partId,
+                                page = current.copy(versions = info.versions,
+                                    selectedPartId = preservedPlexPartSelection(info.versions, current.selectedPartId, info.item.playbackPartId),
                                     cast = info.cast, files = info.files)
                             }
                             info.item
@@ -501,8 +502,8 @@ internal class PlexBrowseModel(application: Application) : AndroidViewModel(appl
                 currentCoroutineContext().ensureActive()
                 if (currentDetail() == null) return@runRequest
                 val details = current.copy(item = info.item, versions = info.versions, cast = info.cast, files = info.files,
-                    selectedPartId = current.selectedPartId?.takeIf { id -> info.versions.any { it.partId == id } }
-                        ?: info.versions.firstOrNull()?.partId, childrenLoading = info.item.type in setOf("show", "season"))
+                    selectedPartId = preservedPlexPartSelection(info.versions, current.selectedPartId, info.item.playbackPartId),
+                    childrenLoading = info.item.type in setOf("show", "season"))
                 page = details
                 updateCachedItems(listOf(info.item))
                 busy = false

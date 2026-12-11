@@ -5,7 +5,7 @@ import io.mirr.shynigsy.player.PlaybackCompletionSignals
 /** The 95% badge threshold must never be mistaken for the end-of-file collection action. */
 internal fun completedCollectionItem(spec: PlaybackSpec, state: String): MediaItem? =
     spec.sourceItem?.takeIf {
-        state == "completed" && it.playable && it.id > 0 && it.libraryId > 0 && spec.partId > 0 &&
+        state == "completed" && canCompletePlexItem(spec) && it.playable && it.id > 0 && it.libraryId > 0 && spec.partId > 0 &&
             it.viewItemId?.let { view -> view > 0 } == true &&
             it.id == spec.itemId && it.libraryId == spec.libraryId && it.viewItemId == spec.viewItemId
     }

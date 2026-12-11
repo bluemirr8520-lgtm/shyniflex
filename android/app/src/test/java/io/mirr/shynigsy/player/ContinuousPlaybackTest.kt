@@ -38,6 +38,16 @@ class ContinuousPlaybackTest {
         gate.reset(); assertFalse(gate.isActive()); assertTrue(gate.begin())
     }
 
+    @Test fun firstFileEofNeverSkipsRemainingPartsToTheNextEpisode() {
+        val neighbors = PlaybackNeighbors(nextEpisode = next)
+        val first = spec.copy(durationMs = 60_000, plexTimelineOffsetMs = 0,
+            plexTimelineDurationMs = 100_000, plexPartIndex = 0, plexPartCount = 2)
+        val last = first.copy(durationMs = 40_000, plexTimelineOffsetMs = 60_000, plexPartIndex = 1)
+        assertNull(continuousPlaybackTarget(true, first, neighbors))
+        assertNull(continuousPlaybackTarget(true, last.copy(plexTimelineOffsetMs = null), neighbors))
+        assertEquals(next, continuousPlaybackTarget(true, last, neighbors))
+    }
+
     @Test fun frameSeenDuringProbeFinishesOnlyAfterEngineSettles() {
         assertFalse(canFinishPlaybackHandoff(true, true, true))
         assertTrue(canFinishPlaybackHandoff(true, true, false))

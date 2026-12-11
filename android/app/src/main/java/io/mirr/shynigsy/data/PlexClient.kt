@@ -396,12 +396,13 @@ class PlexClient(server: String, token: String, deviceId: String) {
             val resolved = playbackVersions(row.rows("Media"))
             val updated = mediaItem(row, item.libraryId, resolved)?.withListedEpisodeContext(item)
                 ?: throw IOException("작품 정보를 읽지 못했습니다.")
-            val versions = resolved.values.map { media ->
-                val part = media.rows("Part").first()
+            val versions = resolved.values.mapIndexed { index, file ->
+                val media = file.media
+                val part = file.part
                 val resolution = media.stringOrNull("videoResolution")?.let {
                     when { it.equals("4k", true) -> "2160p"; it.all(Char::isDigit) -> "${it}p"; else -> it }
                 } ?: media.intOrNull("height")?.let { "${it}p" }
-                MediaVersion(part.getInt("id"), resolution ?: "원본", resolution, media.stringOrNull("videoCodec"),
+                MediaVersion(part.getInt("id"), safeFileName(part.opt("file")) ?: "파일 ${index + 1}", resolution, media.stringOrNull("videoCodec"),
                     media.stringOrNull("audioCodec"), part.optLong("size").takeIf { it > 0 },
                     media.optLong("bitrate").takeIf { it > 0 }?.times(1000), updated.id)
             }
@@ -409,126 +410,49 @@ class PlexClient(server: String, token: String, deviceId: String) {
         }
     }
 
-    private fun isPlayableVersion(version: JSONObject): Boolean {
-        val parts = version.rows("Part")
-        return parts.isNotEmpty() && parts.all { part ->
-            part.intOrNull("id") != null && resource(part.stringOrNull("key")) != null &&
-                (!part.has("exists") || part.flag("exists")) && (!part.has("accessible") || part.flag("accessible"))
-        } && parts.map { it.intOrNull("id") }.distinct().size == parts.size
-    }
+    private fun isPlayablePart(part: JSONObject): Boolean =
+        (part.intOrNull("id") ?: 0) > 0 && resource(part.stringOrNull("key")) != null &&
+            (!part.has("exists") || part.flag("exists")) && (!part.has("accessible") || part.flag("accessible"))
 
-    private data class SplitName(val folder: String, val stem: String, val tag: String, val extension: String, val number: Int)
+    private data class PlaybackPart(
+        val media: JSONObject, val part: JSONObject, val mediaIndex: Int, val partIndex: Int,
+        val partCount: Int, val timelineOffsetMs: Long?, val timelineDurationMs: Long,
+    )
+    private data class VersionSet(val values: List<PlaybackPart>)
 
-    /** Server paths are used only for this in-memory comparison, never as URLs or logs. */
-    private fun splitName(part: JSONObject): SplitName? {
-        val raw = part.stringOrNull("file")?.takeIf { it.length <= 4096 && it.none { c -> c.code < 32 } } ?: return null
-        if (raw.contains("://")) return null
-        val path = raw.replace('\\', '/')
-        if (!path.startsWith('/') && !Regex("^[A-Za-z]:/").containsMatchIn(path)) return null
-        if (path.split('/').any { it == "." || it == ".." }) return null
-        val slash = path.lastIndexOf('/')
-        if (slash < 0 || slash == path.lastIndex) return null
-        var folder = if (slash == 0) "/" else path.substring(0, slash)
-        if (Regex("^[A-Za-z]:/").containsMatchIn(path)) folder = folder.substring(0, 1).lowercase() + folder.substring(1)
-        val name = path.substring(slash + 1)
-        val match = Regex("(?i)^(?:(.+?)[ ._\\-]*)?(cd|disc|disk|dvd|part|pt)[ ._\\-]*0*([0-9]{1,4})\\.([a-z0-9]{1,8})$").matchEntire(name) ?: return null
-        val stem = match.groupValues[1].trimEnd(' ', '.', '_', '-')
-        return SplitName(folder, stem, match.groupValues[2].lowercase(java.util.Locale.ROOT),
-            match.groupValues[4].lowercase(java.util.Locale.ROOT), match.groupValues[3].toInt())
-    }
-
-    private data class SplitCandidate(val index: Int, val media: JSONObject, val part: JSONObject, val name: SplitName)
-    private data class VersionSet(val values: List<JSONObject>, val unsafePartIds: Set<Int>)
-
-    /** Do not infer stacking from a matching title, resolution or list order. */
+    /** Each physical file is independent. Names never imply joining, ordering or track compatibility. */
     private fun playbackVersions(versions: List<JSONObject>): VersionSet {
-        val candidates = versions.flatMapIndexed { index, media ->
+        val duplicates = versions.flatMap { it.rows("Part") }.mapNotNull { it.intOrNull("id") }
+            .groupingBy { it }.eachCount().filterValues { it > 1 }.keys
+        val files = versions.flatMapIndexed { mediaIndex, media ->
             val parts = media.rows("Part")
-            if (parts.size != 1) return@flatMapIndexed emptyList()
-            parts.mapNotNull { part ->
-                splitName(part)?.let { name -> SplitCandidate(index, media, part, name) }
+            var offset: Long? = 0L
+            val offsets = parts.map { part ->
+                val start = offset
+                val duration = part.optLong("duration")
+                offset = start?.takeIf { duration > 0 && it <= Long.MAX_VALUE - duration }?.plus(duration)
+                start
+            }
+            val total = offset ?: 0L
+            parts.mapIndexedNotNull { partIndex, part ->
+                if (!isPlayablePart(part) || part.intOrNull("id") in duplicates) null
+                else PlaybackPart(media, part, mediaIndex, partIndex, parts.size,
+                    offsets[partIndex], total)
             }
         }
-        val allIds = versions.flatMap { it.rows("Part") }.mapNotNull { it.intOrNull("id") }
-        val duplicates = allIds.groupingBy { it }.eachCount().filterValues { it != 1 }.keys
-        val replacements = mutableMapOf<Int, JSONObject>()
-        val absorbed = mutableSetOf<Int>()
-        val unsafe = mutableSetOf<Int>()
-        val groups = candidates.groupBy { listOf(it.name.folder, it.name.stem, it.name.tag) }
-        for (items in groups.values) {
-            // Already-stacked Parts in a single Media keep their existing behavior.
-            if (items.size < 2 || items.map { it.index }.distinct().size == 1) continue
-            fun reject() { unsafe += items.mapNotNull { it.part.intOrNull("id") } }
-            if (items.size !in 2..8 || items.any { it.media.rows("Part").size != 1 }) { reject(); continue }
-            val sorted = items.sortedBy { it.name.number }
-            if (sorted.map { it.name.number } != (1..sorted.size).toList()) { reject(); continue }
-            if (sorted.map { it.name.extension }.distinct().size != 1) { reject(); continue }
-            if (sorted.any { (it.part.intOrNull("id") ?: 0) <= 0 || it.part.intOrNull("id")?.let { id -> id in duplicates } == true ||
-                    !isPlayableVersion(it.media) || it.part.optLong("duration") <= 0 }) { reject(); continue }
-            val durations = sorted.map { it.part.optLong("duration") }
-            if (durations.sumOf { it.toDouble() } >= Long.MAX_VALUE.toDouble() / 1000) { reject(); continue }
-            val containers = sorted.map { (it.part.stringOrNull("container") ?: it.media.stringOrNull("container"))
-                ?.lowercase(java.util.Locale.ROOT) }
-            if (containers.any { it == null } || containers.distinct().size != 1) { reject(); continue }
-            val streams = sorted.map { candidate -> candidate.part.rows("Stream").filter {
-                it.optInt("streamType") in 1..3 && !(it.optInt("streamType") == 3 && it.stringOrNull("key") != null)
-            } }
-            if (streams.any { list -> list.count { it.optInt("streamType") == 1 } != 1 || list.any { it.stringOrNull("codec") == null } }) { reject(); continue }
-            val declaredAudio = sorted.map { it.media.stringOrNull("audioCodec")?.lowercase(java.util.Locale.ROOT) }
-            if (declaredAudio.filterNotNull().distinct().size > 1 ||
-                streams.indices.any { i -> declaredAudio[i] != null && streams[i].none { it.optInt("streamType") == 2 } }) {
-                reject(); continue
-            }
-            fun flagValue(stream: JSONObject, key: String): String? = when (val value = stream.opt(key)) {
-                is Boolean -> value.toString()
-                is Number -> if (value.toInt() == 1) "true" else if (value.toInt() == 0) "false" else "invalid"
-                is String -> when (value.lowercase(java.util.Locale.ROOT)) {
-                    "1", "true" -> "true"
-                    "0", "false" -> "false"
-                    else -> "invalid"
-                }
-                null, JSONObject.NULL -> null
-                else -> "invalid"
-            }
-            fun fingerprint(stream: JSONObject): List<String?> = listOf(
-                stream.optInt("streamType").toString(), stream.stringOrNull("codec")?.lowercase(java.util.Locale.ROOT),
-                stream.stringOrNull("languageCode")?.lowercase(java.util.Locale.ROOT),
-                stream.stringOrNull("language")?.lowercase(java.util.Locale.ROOT), stream.intOrNull("channels")?.toString(),
-                stream.stringOrNull("title"), flagValue(stream, "forced"), flagValue(stream, "hearingImpaired"),
-            )
-            val firstTracks = streams.first().map(::fingerprint)
-            if (streams.any { list -> list.any { stream ->
-                    flagValue(stream, "forced") == "invalid" || flagValue(stream, "hearingImpaired") == "invalid"
-                } || list.map(::fingerprint) != firstTracks }) { reject(); continue }
-            val merged = JSONObject(sorted.first().media.toString()).put("Part", JSONArray(sorted.map { it.part }))
-            val firstPosition = items.minOf { it.index }
-            replacements[firstPosition] = merged
-            absorbed += items.map { it.index }.filter { it != firstPosition }
-        }
-        val playable = versions.mapIndexedNotNull { index, media ->
-            if (index in absorbed) null else (replacements[index] ?: media).takeIf(::isPlayableVersion)
-        }
-        return VersionSet(playable, unsafe)
+        return VersionSet(files)
     }
 
-    /** EDL matches tracks heuristically. Reject known differences, and disclose missing evidence. */
-    private fun multipartTracksUnverified(parts: List<JSONObject>): Boolean {
-        if (parts.size < 2) return false
-        val tracks = parts.map { part -> part.rows("Stream").filter {
-            it.optInt("streamType") in 1..3 && !(it.optInt("streamType") == 3 && it.stringOrNull("key") != null)
-        } }
-        val known = tracks.filter { it.isNotEmpty() }
-        val first = known.firstOrNull()
-        if (first != null) for (other in known.drop(1)) {
-            if (first.size != other.size || first.zip(other).any { (a, b) ->
-                val ac = a.stringOrNull("codec"); val bc = b.stringOrNull("codec")
-                val al = a.stringOrNull("languageCode"); val bl = b.stringOrNull("languageCode")
-                a.optInt("streamType") != b.optInt("streamType") ||
-                    (ac != null && bc != null && !ac.equals(bc, true)) ||
-                    (al != null && bl != null && !al.equals(bl, true))
-            }) throw IOException("분할 영상 파일의 음성 또는 자막 구성이 서로 달라 재생할 수 없습니다.")
-        }
-        return tracks.any { list -> list.isEmpty() || list.any { it.stringOrNull("codec") == null } }
+    /** Resume chooses a Part only within the first available Media, never between alternate versions. */
+    private fun defaultPart(resolved: VersionSet, globalResumeMs: Long): PlaybackPart? {
+        val first = resolved.values.firstOrNull() ?: return null
+        if (first.partCount == 1 || globalResumeMs <= 0) return first
+        return resolved.values.firstOrNull { file ->
+            val start = file.timelineOffsetMs
+            val duration = file.part.optLong("duration")
+            file.mediaIndex == first.mediaIndex && start != null && duration > 0 &&
+                globalResumeMs >= start && globalResumeMs - start < duration
+        } ?: first
     }
 
     internal fun mediaItem(row: JSONObject, libraryId: Int): MediaItem? =
@@ -549,9 +473,9 @@ class PlexClient(server: String, token: String, deviceId: String) {
             else -> null
         }
         val media = row.rows("Media")
-        val playableVersion = (resolved ?: playbackVersions(media)).values.firstOrNull()
-        val partId = playableVersion?.rows("Part")?.first()?.intOrNull("id")
-        val displayVersion = playableVersion ?: media.firstOrNull { !it.has("Part") }
+        val playablePart = defaultPart(resolved ?: playbackVersions(media), offset)
+        val partId = playablePart?.part?.intOrNull("id")
+        val displayVersion = playablePart?.media ?: media.firstOrNull { !it.has("Part") }
         val markers = row.rows("Marker").mapNotNull {
             val start = it.optLong("startTimeOffset", -1)
             val end = it.optLong("endTimeOffset", -1)
@@ -590,11 +514,13 @@ class PlexClient(server: String, token: String, deviceId: String) {
         )
     }
 
-    suspend fun playback(item: MediaItem, selectedPartId: Int? = null): PlaybackSpec {
+    suspend fun playback(item: MediaItem, selectedPartId: Int? = null, fromStart: Boolean = false): PlaybackSpec {
         val row = metadata(item.id, playbackPreparation = true)
         return withContext(Dispatchers.Default) {
             val resolved = playbackVersions(row.rows("Media"))
-            originalPlayback(row, item, selectVersion(resolved, selectedPartId), resolved)
+            val original = originalPlayback(row, item, selectVersion(resolved, selectedPartId,
+                if (fromStart) 0L else row.optLong("viewOffset")), resolved)
+            if (fromStart) original.copy(resumeMs = 0) else original
         }
     }
 
@@ -605,7 +531,8 @@ class PlexClient(server: String, token: String, deviceId: String) {
         requireCurrent()
         val (original, resolved) = withContext(Dispatchers.Default) {
             val resolved = playbackVersions(row.rows("Media"))
-            originalPlayback(row, item, selectVersion(resolved, selectedPartId), resolved) to resolved
+            originalPlayback(row, item, selectVersion(resolved, selectedPartId,
+                if (fromStart) 0L else row.optLong("viewOffset")), resolved) to resolved
         }
         requireCurrent()
         val prepared = original.copy(resumeMs = if (fromStart) 0L else original.resumeMs)
@@ -616,30 +543,30 @@ class PlexClient(server: String, token: String, deviceId: String) {
         }
     }
 
-    private fun selectVersion(resolved: VersionSet, selectedPartId: Int?): JSONObject {
-        val selected = resolved.values.firstOrNull { version ->
-            selectedPartId == null || version.rows("Part").any { it.intOrNull("id") == selectedPartId }
-        } ?: throw IOException(when {
+    private fun selectVersion(resolved: VersionSet, selectedPartId: Int?, globalResumeMs: Long = 0L): PlaybackPart =
+        (if (selectedPartId == null) defaultPart(resolved, globalResumeMs)
+        else resolved.values.firstOrNull { it.part.intOrNull("id") == selectedPartId }) ?: throw IOException(when {
             selectedPartId != null -> "선택한 원본 파일을 찾을 수 없습니다."
             else -> "Plex 서버에 직접 재생할 수 있는 원본 파일이 없습니다."
         })
-        if (selected.rows("Part").any { part -> part.intOrNull("id")?.let { it in resolved.unsafePartIds } == true })
-            throw IOException("분할 영상 파일의 순서 또는 재생 구성을 확인할 수 없습니다.")
-        return selected
-    }
 
-    private fun originalPlayback(row: JSONObject, item: MediaItem, media: JSONObject, resolved: VersionSet,
+    private fun originalPlayback(row: JSONObject, item: MediaItem, file: PlaybackPart, resolved: VersionSet,
         audioIndex: Int? = null): PlaybackSpec {
         val selected = mediaItem(row, item.libraryId, resolved)?.withListedEpisodeContext(item)?.takeIf { it.playable }
             ?: throw IOException("이 작품은 재생할 수 없습니다.")
-        val parts = media.rows("Part")
-        val part = parts.first()
-        val tracksUnverified = multipartTracksUnverified(parts)
-        val totalPartDuration = if (parts.size > 1) {
-            parts.map { it.optLong("duration") }.takeIf { durations ->
-                durations.all { it > 0 } && durations.sumOf { it.toDouble() } < Long.MAX_VALUE.toDouble() / 1000
-            }?.sum() ?: throw IOException("분할 영상의 전체 재생 시간을 확인할 수 없습니다.")
-        } else 0L
+        val media = file.media
+        val part = file.part
+        val duration = part.optLong("duration").takeIf { it > 0 }
+            ?: if (file.partCount == 1) media.optLong("duration").takeIf { it > 0 } ?: selected.durationMs else 0L
+        val offset = file.timelineOffsetMs
+        val localResume = if (offset != null && selected.resumeMs >= offset &&
+            (duration <= 0 || selected.resumeMs - offset < duration)) selected.resumeMs - offset else 0L
+        val localMarkers = if (offset == null || (file.partCount > 1 && duration <= 0)) emptyList() else selected.markers.mapNotNull { marker ->
+            if (marker.endMs <= offset) return@mapNotNull null
+            val start = (marker.startMs - offset).coerceAtLeast(0)
+            val end = (marker.endMs - offset).let { if (duration > 0) it.coerceAtMost(duration) else it }
+            if (end > start) marker.copy(startMs = start, endMs = end) else null
+        }
         val partId = part.getInt("id")
         val streams = part.rows("Stream")
         val audio = streams.filter { it.optInt("streamType") == 2 }
@@ -666,19 +593,17 @@ class PlexClient(server: String, token: String, deviceId: String) {
             title = selected.title, itemId = selected.id, libraryId = selected.libraryId, partId = partId,
             url = requireNotNull(resource(part.getString("key"))).toString(),
             sourceItem = selected.copy(playbackPartId = partId, navigationPartId = partId),
-            durationMs = totalPartDuration.takeIf { it > 0 } ?: selected.durationMs.takeIf { it > 0 } ?: part.optLong("duration"),
-            resumeMs = selected.resumeMs, subtitles = if (parts.size > 1) emptyList() else external, markers = selected.markers,
+            durationMs = duration, resumeMs = localResume, subtitles = external, markers = localMarkers,
             sessionId = UUID.randomUUID().toString(), viewItemId = selected.viewItemId, decision = "direct_play",
             selectedAudioCodec = activeAudio?.stringOrNull("codec") ?: media.stringOrNull("audioCodec"),
             selectedAudioStreamIndex = activeAudio?.indexOrNull("index"),
             selectedAudioStreamOrdinal = activeAudio?.let(audio::indexOf),
             selectedAudioLanguage = activeAudio?.stringOrNull("languageCode"),
             sourceVideoCodec = media.stringOrNull("videoCodec"), sourceContainer = part.stringOrNull("container") ?: media.stringOrNull("container"),
-            multipartUrls = if (parts.size > 1) parts.map { requireNotNull(resource(it.getString("key"))).toString() } else emptyList(),
-            multipartDurationsMs = if (parts.size > 1) parts.map { it.optLong("duration") } else emptyList(),
-            multipartExternalSubtitles = parts.size > 1 && parts.any { p -> p.rows("Stream").any { it.optInt("streamType") == 3 && it.stringOrNull("key") != null } },
-            multipartTracksUnverified = tracksUnverified,
-            selectedSubtitleId = selectedSubtitle?.takeIf { id -> parts.size == 1 && external.any { it.id == id } },
+            selectedSubtitleId = selectedSubtitle?.takeIf { id -> external.any { it.id == id } },
+            plexTimelineOffsetMs = offset,
+            plexTimelineDurationMs = if (file.partCount > 1) file.timelineDurationMs else duration,
+            plexPartIndex = file.partIndex, plexPartCount = file.partCount,
         )
     }
 
@@ -697,27 +622,17 @@ class PlexClient(server: String, token: String, deviceId: String) {
             ?: throw ApiException("재생 중인 Plex 항목을 확인할 수 없습니다.")
         val profile = height?.let { plexResolution(it) }
         val versions = row.rows("Media")
-        val (media, original) = withContext(Dispatchers.Default) {
+        val (file, original) = withContext(Dispatchers.Default) {
             val freshVersions = resolved ?: playbackVersions(versions)
-            val media = selectVersion(freshVersions, spec.partId)
-            media to originalPlayback(row, source, media, freshVersions, audioIndex)
+            val file = selectVersion(freshVersions, spec.partId)
+            file to originalPlayback(row, source, file, freshVersions, audioIndex)
         }
         val position = positionMs.coerceIn(0, original.durationMs.takeIf { it > 0 } ?: Long.MAX_VALUE)
         val current = original.copy(resumeMs = position, sessionId = spec.sessionId ?: original.sessionId,
             qualitySelectionExplicit = spec.qualitySelectionExplicit)
         if (profile == null) return current
 
-        // The server's partIndex=-1 only combines Parts of one Media. Separate Media
-        // entries can be joined locally but cannot safely use this transcode API.
-        if (versions.none { it === media })
-            throw ApiException("분리된 버전의 CD 영상은 원본으로만 재생할 수 있습니다.")
-
-        // EDL's virtual track indices are not guaranteed to be Plex stream indices.
-        // Never silently switch the user's chosen track when requesting a conversion.
-        if (media.rows("Part").size > 1 && !spec.isServerConversion && (audioIndex != null || subtitleIndex != null))
-            throw ApiException("분할 영상의 선택한 음성·자막을 변환에 안전하게 적용할 수 없습니다. 원본으로 재생해 주세요.")
-
-        val streams = media.rows("Part").first().rows("Stream")
+        val streams = file.part.rows("Stream")
         val audio = streams.filter { it.optInt("streamType") == 2 }
         val selectedAudio = current.selectedAudioStreamOrdinal?.let(audio::getOrNull)
         val embedded = streams.filter { it.optInt("streamType") == 3 && it.stringOrNull("key") == null }
@@ -725,10 +640,10 @@ class PlexClient(server: String, token: String, deviceId: String) {
         val priorSubtitleId = if (spec.isServerConversion) resource(spec.url)?.queryParameter("subtitleStreamID")?.toIntOrNull() else null
         val selectedSub = if (priorSubtitleId != null) embedded.firstOrNull { it.intOrNull("id") == priorSubtitleId }
             else subtitleIndex?.let { index -> embedded.firstOrNull { it.indexOrNull("index") == index } }
-                ?: embedded.firstOrNull { it.flag("selected") && media.rows("Part").size == 1 }
+                ?: embedded.firstOrNull { it.flag("selected") }
         val transcodeSession = UUID.randomUUID().toString()
         val params = linkedMapOf(
-            "path" to "/library/metadata/${spec.itemId}", "mediaIndex" to versions.indexOf(media).toString(), "partIndex" to (if (media.rows("Part").size > 1) "-1" else "0"),
+            "path" to "/library/metadata/${spec.itemId}", "mediaIndex" to file.mediaIndex.toString(), "partIndex" to file.partIndex.toString(),
             "protocol" to "http", "directPlay" to "0", "directStream" to "0", "directStreamAudio" to "0",
             "videoResolution" to profile.first, "maxVideoBitrate" to profile.second.toString(), "videoBitrate" to profile.second.toString(),
             "offset" to plexOffsetSeconds(position), "fastSeek" to "1",
@@ -839,8 +754,17 @@ class PlexClient(server: String, token: String, deviceId: String) {
 
     suspend fun timeline(spec: PlaybackSpec, positionMs: Long, durationMs: Long, state: String) {
         require(state in timelineStates)
+        val (position, duration) = if (spec.plexPartCount > 1) {
+            val offset = spec.plexTimelineOffsetMs
+            val total = spec.plexTimelineDurationMs
+            val localDuration = spec.durationMs
+            if (offset == null || offset < 0 || total <= 0 || offset > total || localDuration <= 0 ||
+                localDuration > total - offset || spec.plexPartIndex !in 0 until spec.plexPartCount)
+                throw ApiException("선택한 파일의 Plex 전체 재생 위치를 확인할 수 없어 진행 상황을 저장하지 못했습니다.")
+            (offset + positionMs.coerceIn(0, localDuration)) to total
+        } else positionMs.coerceAtLeast(0) to durationMs.coerceAtLeast(0)
         val query = mutableMapOf("ratingKey" to spec.itemId.toString(), "key" to "/library/metadata/${spec.itemId}",
-            "state" to state, "time" to positionMs.coerceAtLeast(0).toString(), "duration" to durationMs.coerceAtLeast(0).toString(),
+            "state" to state, "time" to position.toString(), "duration" to duration.toString(),
             "identifier" to "com.plexapp.plugins.library")
         spec.sessionId?.let { query["X-Plex-Session-Identifier"] = it }
         request("/:/timeline", query, expectContainer = false, playbackControl = true)

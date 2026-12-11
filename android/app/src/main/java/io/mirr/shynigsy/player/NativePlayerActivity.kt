@@ -60,6 +60,8 @@ import io.mirr.shynigsy.isTelevision
 import io.mirr.shynigsy.data.PlaybackSpec
 import io.mirr.shynigsy.data.applyPlaybackNetworkQuality
 import io.mirr.shynigsy.data.currentPlaybackNetwork
+import io.mirr.shynigsy.data.canCompletePlexItem
+import io.mirr.shynigsy.data.plexPlaybackCompletionKey
 import io.mirr.shynigsy.data.PlaybackCodecInfo
 import io.mirr.shynigsy.data.PlaybackNeighbors
 import io.mirr.shynigsy.data.PlaybackMarker
@@ -439,7 +441,7 @@ class NativePlayerActivity : AppCompatActivity() {
                 updateSegmentSkipButton(segmentPosition)
                 settleWatchTime(visible && active.isPlaying)
                 if (!gestures.isSeekGestureActive && active.playbackState == Player.STATE_READY &&
-                    completionGate().eligible) {
+                    completionGate().eligible && (!BuildConfig.IS_PLEX || canCompletePlexItem(spec))) {
                     val key = watchedKey(spec)
                     val now = SystemClock.elapsedRealtime()
                     if (key !in watchedConfirmed && key !in watchedQueued && now - (watchedAttemptAt[key] ?: Long.MIN_VALUE / 2) >= 5_000) {
@@ -468,9 +470,8 @@ class NativePlayerActivity : AppCompatActivity() {
         if (savedInstanceState?.getBoolean("endingAfterCompletion") == true ||
             savedInstanceState?.getBoolean("endingToHome") == true) {
             endingAfterCompletion = true; exiting = true; completed = true
-            val source = savedInstanceState.getString("spec")?.let { runCatching { PlaybackSpec.fromJson(it) }.getOrNull() }
-                ?.sourceItem?.takeIf { it.type == "episode" }
-            returnToCaller(source?.toJson())
+            val finishedSpec = savedInstanceState.getString("spec")?.let { runCatching { PlaybackSpec.fromJson(it) }.getOrNull() }
+            returnToCaller(finishedSpec)
             return
         }
         val server = intent.getStringExtra("server").orEmpty()
@@ -596,7 +597,8 @@ class NativePlayerActivity : AppCompatActivity() {
                                 try {
                                     commitPlaybackProgress {
                                         ensureProgressAuthentication(update)
-                                        client.markPlaybackWatched(update.spec.copy(durationMs = update.duration))
+                                        client.markPlaybackWatched(if (BuildConfig.IS_PLEX) update.spec
+                                            else update.spec.copy(durationMs = update.duration))
                                     }
                                     if (playbackAuthentication.isCurrent(update.authenticationEpoch) && isProgressChoiceCurrent(update)) {
                                         // The watch write can succeed even when the position write failed.
@@ -3345,7 +3347,7 @@ class NativePlayerActivity : AppCompatActivity() {
         neighborsJob = scope.launch {
             var replaced = false
             try {
-                var next = client.playback(target).copy(resumeMs = 0, navigationQuery = previous.spec.navigationQuery)
+                var next = client.playbackFromStart(target).copy(navigationQuery = previous.spec.navigationQuery)
                 next = applyPlaybackNetworkQuality(next, currentPlaybackNetwork(this@NativePlayerActivity), previous.spec) { source, height, position ->
                     client.convertPlayback(source, height, position)
                 }
@@ -4545,7 +4547,8 @@ class NativePlayerActivity : AppCompatActivity() {
         submitProgress(ProgressUpdate(spec, lastPosition, lastDuration, state, watchedMs))
     }
 
-    private fun watchedKey(value: PlaybackSpec) = "${value.libraryId}:${value.itemId}:${value.viewItemId}"
+    private fun watchedKey(value: PlaybackSpec) = if (BuildConfig.IS_PLEX) plexPlaybackCompletionKey(value)
+        else "${value.libraryId}:${value.itemId}:${value.viewItemId}"
 
     private fun completionGate(): PlaybackCompletionGate = completionGates.getOrPut(watchedKey(spec)) {
         PlaybackCompletionGate(lastPosition, watchedKey(spec) in watchedReached)
@@ -4557,7 +4560,8 @@ class NativePlayerActivity : AppCompatActivity() {
             return false
         }
         val key = watchedKey(update.spec)
-        val reached = completionGates[key]?.eligible == true || key in watchedReached
+        val reached = (completionGates[key]?.eligible == true || key in watchedReached) &&
+            (!BuildConfig.IS_PLEX || canCompletePlexItem(update.spec))
         if (reached) watchedReached.add(key)
         val firstThreshold = reached && key !in watchedConfirmed && watchedQueued.add(key)
         val snapshot = update.copy(thresholdAttempt = firstThreshold, completionEligible = reached,
@@ -4621,6 +4625,7 @@ class NativePlayerActivity : AppCompatActivity() {
         }
         if (continuousPlaybackGate.isActive()) return
         val shouldContinue = getSharedPreferences("gsy_settings", MODE_PRIVATE).getBoolean("continuous_playback", false) &&
+            (!BuildConfig.IS_PLEX || canCompletePlexItem(spec)) &&
             spec.sourceItem?.type == "episode" && visible && activityStarted && player != null && !closeLockedSpoilerPlayback()
         if (shouldContinue && continuousPlaybackGate.begin()) {
             startContinuousPlayback()
@@ -4648,8 +4653,7 @@ class NativePlayerActivity : AppCompatActivity() {
         // The independent writer drains this critical snapshot after Activity exit.
         // A finished frame must never wait on the server before returning to the caller.
         if (!alreadyQueued) submitProgress(ProgressUpdate(spec, lastPosition, lastDuration, "completed", watchedMs))
-        returnToCaller(spec.sourceItem?.takeIf { it.type == "episode" && it.id == spec.itemId &&
-            it.libraryId == spec.libraryId && it.viewItemId == spec.viewItemId }?.toJson())
+        returnToCaller(spec)
     }
 
     /** Complete the old item exactly once, then prepare only an independently verified next episode. */
@@ -4696,8 +4700,8 @@ class NativePlayerActivity : AppCompatActivity() {
                     !playbackAuthentication.isCurrent(epoch) || !samePlaybackPresenceSource(previous.spec, spec) ||
                     closeLockedSpoilerPlayback()) return@launch
                 val next = withTimeout(20_000) {
-                    var preparedNext = client.playback(target)
-                        .copy(resumeMs = 0, navigationQuery = previous.spec.navigationQuery)
+                    var preparedNext = client.playbackFromStart(target)
+                        .copy(navigationQuery = previous.spec.navigationQuery)
                     preparedNext = applyPlaybackNetworkQuality(preparedNext, currentPlaybackNetwork(this@NativePlayerActivity), previous.spec) { source, height, position ->
                         client.convertPlayback(source, height, position)
                     }
@@ -4731,8 +4735,15 @@ class NativePlayerActivity : AppCompatActivity() {
         }
     }
 
-    private fun returnToCaller(completedEpisode: String? = null) {
-        setResult(RESULT_OK, Intent().apply { if (completedEpisode != null) putExtra("completedEpisode", completedEpisode) })
+    private fun returnToCaller(finishedSpec: PlaybackSpec?) {
+        val source = finishedSpec?.sourceItem?.takeIf { it.playable && it.id == finishedSpec.itemId &&
+            it.libraryId == finishedSpec.libraryId && it.viewItemId == finishedSpec.viewItemId }
+        setResult(RESULT_OK, Intent().apply {
+            if (finishedSpec != null && source?.type == "episode" && (!BuildConfig.IS_PLEX || canCompletePlexItem(finishedSpec)))
+                putExtra("completedEpisode", source.toJson())
+            // A non-final Part has ended normally, but its episode/movie is not yet complete.
+            if (BuildConfig.IS_PLEX && source != null) putExtra("playedItem", source.toJson())
+        })
         finish()
     }
 

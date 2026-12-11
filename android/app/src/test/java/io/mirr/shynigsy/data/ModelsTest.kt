@@ -5,6 +5,24 @@ import org.junit.Assert.assertNull
 import org.junit.Test
 
 class ModelsTest {
+    @Test fun selectedPlexPartKeepsLocalClockAndServerTimelineAcrossActivityRecreation() {
+        val item = MediaItem(10, 3, "분할 영화", "movie", durationMs = 120_000, resumeMs = 75_000)
+        val spec = PlaybackSpec("분할 영화", "https://server/library/parts/12/file.mkv",
+            itemId = 10, libraryId = 3, partId = 12, durationMs = 60_000, resumeMs = 15_000,
+            sourceItem = item, plexTimelineOffsetMs = 60_000, plexTimelineDurationMs = 120_000,
+            plexPartIndex = 1, plexPartCount = 2)
+        assertEquals(spec, PlaybackSpec.fromJson(spec.toJson()))
+        assertNull(PlaybackSpec.fromJson(spec.copy(plexTimelineOffsetMs = null).toJson()).plexTimelineOffsetMs)
+    }
+
+    @Test fun legacyPlaybackIntentKeepsSingleFileTimelineDefaults() {
+        val spec = PlaybackSpec.fromJson("""{"title":"작품","url":"https://server/file","itemId":10,"libraryId":3,"partId":8}""")
+        assertEquals(0L, spec.plexTimelineOffsetMs)
+        assertEquals(0L, spec.plexTimelineDurationMs)
+        assertEquals(0, spec.plexPartIndex)
+        assertEquals(1, spec.plexPartCount)
+    }
+
     @Test fun intentRoundtripPreservesScopedPlaybackIdentityAndSubtitles() {
         val source = MediaItem(10, 3, "회차 제목", "episode", viewItemId = 501, showId = 2,
             showTitle = "  작품 제목  ")

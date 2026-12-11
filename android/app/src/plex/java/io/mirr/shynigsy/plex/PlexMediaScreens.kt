@@ -189,6 +189,7 @@ internal fun PlexDetails(detail: PlexPage.Detail, model: PlexBrowseModel, play: 
         ready = !model.busy && !detail.childrenLoading)
     CompactDetailContent(MediaDetails(detail.item, detail.children, detail.seasons, detail.selectedSeasonId, detail.cast),
         versions = detail.versions, selectedPartId = detail.selectedPartId, busy = model.busy, error = model.error,
+        individualFiles = true,
         childrenLoading = model.busy || detail.childrenLoading,
         spoilerUnlocked = false, onPlay = play, onOpenItem = model::openItem, onSelectSeason = model::selectSeason,
         onSelectVersion = model::selectVersion, onWatchOptions = onWatch, onWatchedChange = model::setWatched,

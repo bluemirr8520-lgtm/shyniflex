@@ -36,6 +36,15 @@ class WatchedCollectionCompletionTest {
         }
     }
 
+    @Test fun fileEofCannotMoveTheWholeMovieToACollectionBeforeTheLastKnownPart() {
+        val first = spec.copy(durationMs = 60_000, plexTimelineOffsetMs = 0,
+            plexTimelineDurationMs = 100_000, plexPartIndex = 0, plexPartCount = 2)
+        val last = first.copy(partId = 30, durationMs = 40_000, plexTimelineOffsetMs = 60_000, plexPartIndex = 1)
+        assertNull(completedCollectionItem(first, "completed"))
+        assertNull(completedCollectionItem(last.copy(plexTimelineOffsetMs = null), "completed"))
+        assertSame(movie, completedCollectionItem(last, "completed"))
+    }
+
     @Test fun eofRejectsMissingUnknownAndInvalidSourceIdentity() {
         val invalid = listOf(spec.copy(sourceItem = null),
             spec.copy(viewItemId = null, sourceItem = movie.copy(viewItemId = null)),

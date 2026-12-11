@@ -5,6 +5,8 @@ import androidx.activity.compose.LocalActivity
 import androidx.activity.compose.LocalOnBackPressedDispatcherOwner
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -62,6 +64,7 @@ internal fun MobileDetailContent(
     onWatchOptions: (MediaItem) -> Unit, artwork: @Composable (MediaItem, Modifier) -> Unit,
     backdrop: @Composable (MediaItem, Modifier) -> Unit, modifier: Modifier,
     fileInformation: (@Composable () -> Unit)?, hasDiscovery: Boolean, childrenLoading: Boolean = busy,
+    individualFiles: Boolean = false,
     discovery: @Composable () -> Unit,
 ) {
     val identity = compactMediaIdentity(item)
@@ -76,6 +79,9 @@ internal fun MobileDetailContent(
         ?: children.firstOrNull { it.playable && !it.watched } ?: children.firstOrNull { it.playable }
     val selectedSeason = seasons.firstOrNull { it.id == selectedSeasonId } ?: seasons.firstOrNull()
     val resolutions = remember(versions) { resolutionFolders(versions) }
+    val files = remember(versions) { versions.filter { it.partId > 0 }.distinctBy { it.partId } }
+    val hasFileChoice = individualFiles && files.size > 1
+    val selectedFile = files.firstOrNull { it.partId == selectedPartId } ?: files.firstOrNull()
     val quality = (resolutions.firstOrNull { folder -> folder.versions.any { it.partId == selectedPartId } }
         ?: resolutions.singleOrNull())?.takeUnless { it.key == "unknown" }?.label
         ?: target?.resolutionLabel ?: item.resolutionLabel
@@ -125,6 +131,16 @@ internal fun MobileDetailContent(
                                 Spacer(Modifier.width(6.dp))
                                 Text(playLabel, fontWeight = FontWeight.SemiBold, fontSize = 14.sp, lineHeight = 19.sp)
                             }
+                            if (hasFileChoice) OutlinedButton(onClick = { resolutionDialog = true }, enabled = !busy,
+                                modifier = Modifier.fillMaxWidth().padding(top = 8.dp).testTag("compact-detail-file-choice"),
+                                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp)) {
+                                Column(Modifier.weight(1f), horizontalAlignment = Alignment.Start) {
+                                    Text("파일 선택", fontSize = 12.sp)
+                                    Text(selectedFile?.label.orEmpty(), fontSize = 13.sp, maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis)
+                                }
+                                Icon(Icons.Rounded.ExpandMore, null, Modifier.size(20.dp))
+                            }
                             Row(Modifier.fillMaxWidth().padding(top = 16.dp),
                                 horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
                                 verticalAlignment = Alignment.Top) {
@@ -141,7 +157,7 @@ internal fun MobileDetailContent(
                                             text = { Text("처음부터 보기") }, enabled = !busy,
                                             modifier = Modifier.testTag("compact-detail-restart"),
                                             onClick = { closeAnd { onPlay(target, true) } })
-                                        if (resolutions.size > 1) DropdownMenuItem(text = { Text("해상도 선택") },
+                                        if (!individualFiles && resolutions.size > 1) DropdownMenuItem(text = { Text("해상도 선택") },
                                             modifier = Modifier.testTag("compact-detail-resolution"),
                                             onClick = { closeAnd { resolutionDialog = true } })
                                         if (children.isNotEmpty()) DropdownMenuItem(text = { Text("회차 보기") },
@@ -196,10 +212,12 @@ internal fun MobileDetailContent(
         }
         if (rate && ratingScope != null) DetailRatingDialog(item, ratingScope) { rate = false }
         if (resolutionDialog) AlertDialog(onDismissRequest = { resolutionDialog = false },
-            title = { Text("재생 해상도") }, text = {
-                ResolutionFolderSelector(versions, selectedPartId, !busy) {
-                    resolutionDialog = false
-                    onSelectVersion(it)
+            title = { Text(if (individualFiles) "파일 선택" else "재생 해상도") }, text = {
+                Column(Modifier.heightIn(max = 480.dp).verticalScroll(rememberScrollState())) {
+                    ResolutionFolderSelector(versions, selectedPartId, !busy, individualFiles = individualFiles) {
+                        resolutionDialog = false
+                        onSelectVersion(it)
+                    }
                 }
             }, confirmButton = { TextButton(onClick = { resolutionDialog = false }) { Text("닫기") } })
     }

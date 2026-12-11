@@ -10,6 +10,7 @@ internal abstract class PlayerServer(val server: String, val token: String) {
     abstract fun playbackHeaders(spec: PlaybackSpec): Map<String, String>
     open fun onPlaybackSourceChanged(spec: PlaybackSpec?) = Unit
     abstract suspend fun playback(item: MediaItem): PlaybackSpec
+    open suspend fun playbackFromStart(item: MediaItem): PlaybackSpec = playback(item).copy(resumeMs = 0)
     abstract suspend fun playbackNeighbors(spec: PlaybackSpec): PlaybackNeighbors
     open suspend fun continuousPlaybackNeighbors(spec: PlaybackSpec): PlaybackNeighbors = playbackNeighbors(spec)
     abstract suspend fun renewPlayback(spec: PlaybackSpec, positionMs: Long, audioStreamIndex: Int?): PlaybackSpec
@@ -69,6 +70,7 @@ internal class PlexPlayerServer(server: String, token: String, deviceId: String)
         if (previous != null && previous != activeTranscodeId) plex.stopTranscode(previous)
     }
     override suspend fun playback(item: MediaItem) = plex.playback(item)
+    override suspend fun playbackFromStart(item: MediaItem) = plex.playback(item, fromStart = true)
     override suspend fun playbackNeighbors(spec: PlaybackSpec) = plex.neighbors(spec)
     override suspend fun continuousPlaybackNeighbors(spec: PlaybackSpec) = plex.neighbors(spec, includePrevious = false)
     override suspend fun convertPlayback(spec: PlaybackSpec, height: Int?, positionMs: Long,
@@ -85,6 +87,7 @@ internal class PlexPlayerServer(server: String, token: String, deviceId: String)
         plex.timeline(spec, positionMs, durationMs, timelineState)
     }
     override suspend fun markPlaybackWatched(spec: PlaybackSpec) {
+        if (!canCompletePlexItem(spec)) return
         val key = spec.itemId to spec.sessionId
         // The player's progress queue has one writer. EOF, pause and stop can all pass the threshold.
         if (key in scrobbled) return
