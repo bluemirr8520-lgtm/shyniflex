@@ -247,6 +247,10 @@ class NativePlayerActivity : AppCompatActivity() {
     private var enginePreferenceContentKey: String? = null
     private var enginePreferenceForContent = PlaybackEnginePreference.MPV
     private var exoValidated = false
+    private var exoAudioNoticeDialog: AlertDialog? = null
+    private var engineChoiceDialog: AlertDialog? = null
+    private var pendingAudioNotice: ExoPlayer? = null
+    private var engineAudioTrackNumber: Pair<String, Int>? = null
     private val exoNetworkRecoveryPolicy = ExoNetworkRecoveryPolicy()
     private var exoNetworkRecoveryContentKey: String? = null
     private var pendingExoNetworkRecovery: Runnable? = null
@@ -1147,6 +1151,11 @@ class NativePlayerActivity : AppCompatActivity() {
                 handler.post { if (visible && !exiting) updateSegmentSkipButton() }
             }
         }
+        if (television && event.keyCode == KeyEvent.KEYCODE_MENU && ::errorPanel.isInitialized &&
+            (!prepared || !playbackFirstFrameReported || player == null || errorPanel.isShown)) {
+            if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) showPlaybackEnginePreference()
+            return true
+        }
         if (television && ::playerView.isInitialized && ::errorPanel.isInitialized && errorPanel.isShown)
             return super.dispatchKeyEvent(event)
         if (television && ::gestures.isInitialized && !gestures.locked && handleTvKey(event)) return true
@@ -1932,6 +1941,7 @@ class NativePlayerActivity : AppCompatActivity() {
             .setSelectUndeterminedTextLanguage(true).build()
         created.setPlaybackSpeed(speed)
         var initialAudioApplied = false
+        var audioUnavailableReported = false
         created.addListener(object : Player.Listener {
             override fun onCues(cueGroup: androidx.media3.common.text.CueGroup) {
                 if (player !== created) return
@@ -1948,12 +1958,7 @@ class NativePlayerActivity : AppCompatActivity() {
                 if (created is ExoPlayer && shouldCheckExoPictureRoute(renderPictureSettings(), exoPictureUnsupportedReason(tracks),
                         subtitlePlaybackContentKey(spec), exoPictureBypassContent) &&
                     handleUnsupportedExoPicture(created)) return
-                if (created is ExoPlayer && liveSubripIdentity != null && !tracks.isEmpty &&
-                    !bindLiveSubrip(created, tracks)) return
-                if (created is ExoPlayer && exoValidated && !tracks.isEmpty && !exoPlaybackTracksSafe(tracks)) {
-                    fallbackFromExo(created)
-                    return
-                }
+                if (created is ExoPlayer && liveSubripIdentity != null && !tracks.isEmpty) bindLiveSubrip(created, tracks)
                 applyAutomaticSubtitleDefault(created)
                 resolvePendingEmbeddedSubtitle()
                 restorePendingTextPreference()
@@ -1966,17 +1971,27 @@ class NativePlayerActivity : AppCompatActivity() {
                 }
                 if (audioTracks.isEmpty()) return
                 initialAudioApplied = true
-                val restored = pendingAudioPreference?.let { preference ->
+                val trackNumber = engineAudioTrackNumber?.takeIf { !spec.isServerConversion && it.first == subtitlePlaybackContentKey(spec) }?.second
+                val exact = trackNumber?.let { wanted ->
+                    audioTracks.singleOrNull { (group, index) ->
+                        val id = group.getTrackFormat(index).id
+                        (if (created is MpvPlayer) created.matroskaAudioTrackNumber(id) else id?.toIntOrNull()) == wanted
+                    }
+                }
+                val restored = exact ?: pendingAudioPreference?.let { preference ->
                     matchingPlaybackTrack(preference, audioTracks.map { (group, index) ->
                         group.getTrackFormat(index).let { PlaybackTrackPreference(it.language, it.label) }
                     })?.let(audioTracks::get)
                 }
                 pendingAudioPreference = null
                 val selected = restored ?: spec.selectedAudioStreamOrdinal?.let { audioTracks.getOrNull(it) }
-                if (selected != null && selected.first.isTrackSupported(selected.second)) {
+                if (selected != null && selected.first.isTrackSupported(selected.second, true)) {
+                    if (exact != null || trackNumber == null) engineAudioTrackNumber = null
                     created.trackSelectionParameters = created.trackSelectionParameters.buildUpon()
                         .clearOverridesOfType(C.TRACK_TYPE_AUDIO)
                         .addOverride(TrackSelectionOverride(selected.first.mediaTrackGroup, listOf(selected.second))).build()
+                } else if (selected != null && created is ExoPlayer && audioTracks.any { (g, i) -> g.isTrackSupported(i, true) }) {
+                    toast("선택한 오디오를 지원하지 않아 재생 가능한 오디오를 사용합니다. 설정에서 오디오 트랙을 선택할 수 있습니다.")
                 }
             }
             override fun onPlaybackStateChanged(state: Int) {
@@ -1988,11 +2003,23 @@ class NativePlayerActivity : AppCompatActivity() {
                 }
                 if (state != Player.STATE_READY) exoNetworkRecoveryPolicy.interrupted()
                 if (state == Player.STATE_READY) {
-                    if (created is ExoPlayer && !exoValidated) {
-                        if (liveSubripIdentity != null && !bindLiveSubrip(created, created.currentTracks)) return
-                        if (!exoPlaybackTracksSafe(created.currentTracks)) { fallbackFromExo(created); return }
-                        exoValidated = true
-                        created.playWhenReady = resumeWhenVisible && visible
+                    if (created is ExoPlayer) {
+                        if (liveSubripIdentity != null) bindLiveSubrip(created, created.currentTracks)
+                        when (unsupportedExoAvType(created.currentTracks)) {
+                            C.TRACK_TYPE_VIDEO -> {
+                                created.pause()
+                                showError("ExoPlayer에서 이 영상의 비디오 트랙을 지원하지 않습니다. 재생 엔진 선택에서 MPV를 선택해 주세요.")
+                                return
+                            }
+                            C.TRACK_TYPE_AUDIO -> if (!audioUnavailableReported && visible) {
+                                audioUnavailableReported = true
+                                showExoAudioUnavailable(created)
+                            }
+                        }
+                        if (!exoValidated) {
+                            exoValidated = true
+                            created.playWhenReady = resumeWhenVisible && visible
+                        }
                     }
                     acceptPreparedPlayer(created)
                 } else if (state == Player.STATE_ENDED && !exiting && !refreshing) {
@@ -2302,13 +2329,35 @@ class NativePlayerActivity : AppCompatActivity() {
         showError("선택한 ExoPlayer에서 이 영상을 재생하지 못했습니다.\n재생 엔진은 변경하지 않았습니다. 설정에서 MPV를 직접 선택하거나 다시 시도해 주세요.")
     }
 
-    private fun exoPlaybackTracksSafe(tracks: androidx.media3.common.Tracks): Boolean =
-        fixedExoAvTracksPlayable(tracks.groups.flatMap { group ->
+    private fun unsupportedExoAvType(tracks: androidx.media3.common.Tracks): Int? =
+        fixedExoUnsupportedAvType(tracks.groups.flatMap { group ->
             (0 until group.length).map { index ->
                 ExtractedTrack(group.type, group.getTrackFormat(index).sampleMimeType,
-                    group.isTrackSupported(index), group.isTrackSelected(index))
+                    group.isTrackSupported(index, true), group.isTrackSelected(index))
             }
-        })
+        }, playbackFirstFrameReported)
+
+    private fun showExoAudioUnavailable(active: ExoPlayer) {
+        if (engineChoiceDialog?.isShowing == true) {
+            pendingAudioNotice = active
+            return
+        }
+        val formats = active.currentTracks.groups.filter { it.type == C.TRACK_TYPE_AUDIO }.flatMap { group ->
+            (0 until group.length).mapNotNull { group.getTrackFormat(it).sampleMimeType }
+        }.distinct().filter { it.matches(Regex("audio/[a-zA-Z0-9.+_-]{1,48}")) }
+        val codecs = formats.joinToString(", ") { it.removePrefix("audio/") }.ifEmpty { "형식 미상" }
+        if (spec.sourceItem?.isSpoiler == false) Log.i("ShyniflexPlayback", "stage=exo_audio_unavailable formats=${formats.joinToString(",")}")
+        val dialog = AlertDialog.Builder(this).setTitle("ExoPlayer 오디오 미지원")
+            .setMessage("현재 출력 장치에서 이 영상의 오디오 트랙($codecs)을 재생할 수 없습니다.")
+            .setPositiveButton("MPV로 재생") { _, _ ->
+                if (player === active) applyPlaybackEnginePreference(PlaybackEnginePreference.MPV)
+            }
+            .setNegativeButton("무음으로 계속", null)
+        if (!audioPassthroughEnabled()) dialog.setNeutralButton("패스스루 켜기") { _, _ ->
+            if (player === active) applyAudioPassthrough(true)
+        }
+        exoAudioNoticeDialog = dialog.show()
+    }
 
     private fun reportExoSubtitleUnavailable(message: String = "선택한 자막을 ExoPlayer에서 확인하지 못했습니다. 자막 메뉴에서 다시 선택해 주세요.") {
         val active = player as? ExoPlayer ?: return
@@ -2358,15 +2407,16 @@ class NativePlayerActivity : AppCompatActivity() {
         listener.onTracksChanged(mpv.currentTracks)
     }
 
-    private fun bindLiveSubrip(exo: ExoPlayer, tracks: androidx.media3.common.Tracks): Boolean {
-        val identity = liveSubripIdentity ?: return true
+    private fun bindLiveSubrip(exo: ExoPlayer, tracks: androidx.media3.common.Tracks) {
+        val identity = liveSubripIdentity ?: return
         val target = liveSubripGroup(tracks, identity)
+        if (target == null && exo.playbackState != Player.STATE_READY) return
         if (target == null || !target.first.isTrackSupported(target.second)) {
             if (spec.sourceItem?.isSpoiler == false) Log.i("ShyniflexPlayback", "stage=manual_subtitle reason=exo_track_unavailable")
             liveSubripIdentity = null
             carriedSubripCue = null
             reportExoSubtitleUnavailable()
-            return true
+            return
         }
         val (group, index) = target
         if (!group.isTrackSelected(index)) {
@@ -2381,23 +2431,12 @@ class NativePlayerActivity : AppCompatActivity() {
                     if (current == null || !current.first.isTrackSupported(current.second) ||
                         !current.first.isTrackSelected(current.second)) {
                         liveSubripIdentity = null
+                        carriedSubripCue = null
                         reportExoSubtitleUnavailable()
-                        if (exo.playbackState == Player.STATE_READY && exoPlaybackTracksSafe(exo.currentTracks)) {
-                            exoValidated = true
-                            exo.playWhenReady = resumeWhenVisible && visible
-                            acceptPreparedPlayer(exo)
-                        }
                     }
                 }, 8_000)
             }
-            return false
         }
-        if (!exoValidated && exo.playbackState == Player.STATE_READY && exoPlaybackTracksSafe(tracks)) {
-            exoValidated = true
-            exo.playWhenReady = resumeWhenVisible && visible
-            acceptPreparedPlayer(exo)
-        }
-        return true
     }
 
     private fun acceptPreparedPlayer(created: Player) {
@@ -2933,7 +2972,14 @@ class NativePlayerActivity : AppCompatActivity() {
         return "${playbackEnginePreference().label} · 현재 $active"
     }
 
+    private fun engineChoiceBlocked(): Boolean =
+        !visible || isFinishing || isDestroyed || exiting || endingAfterCompletion || !::spec.isInitialized ||
+            !::client.isInitialized || !::gestures.isInitialized || gestures.locked || refreshing ||
+            navigationLoading || conversionLoading || spoilerPreparing || spoilerRotationJob?.isActive == true ||
+            continuousLoadingOverlay?.isShown == true || closeLockedSpoilerPlayback()
+
     private fun showPlaybackEnginePreference() {
+        if (engineChoiceBlocked() || engineChoiceDialog?.isShowing == true) return
         val choices = PlaybackEnginePreference.entries
         val selected = choices.indexOf(playbackEnginePreference())
         val labels = choices.map { it.label }
@@ -2943,17 +2989,27 @@ class NativePlayerActivity : AppCompatActivity() {
                 choice.dismiss()
                 applyPlaybackEnginePreference(next)
             }.setNegativeButton("취소", null).show()
+        engineChoiceDialog = dialog
+        dialog.setOnDismissListener {
+            if (engineChoiceDialog === dialog) {
+                engineChoiceDialog = null
+                val waiting = pendingAudioNotice
+                pendingAudioNotice = null
+                if (waiting != null && player === waiting && !engineChoiceBlocked()) showExoAudioUnavailable(waiting)
+            }
+        }
         dialog.window?.decorView?.tag = "playback-engine-choice"
         if (television) dialog.window?.setLayout(dp(360), WindowManager.LayoutParams.WRAP_CONTENT)
     }
 
     private fun applyPlaybackEnginePreference(next: PlaybackEnginePreference) {
-        if (exiting || isDestroyed || refreshing || navigationLoading) return
+        if (engineChoiceBlocked()) return
         getSharedPreferences("gsy_settings", MODE_PRIVATE).edit().putString("playback_engine", next.key).apply()
         enginePreferenceForContent = next
         forceMpvSession = null
         val active = player
-        val sameEngine = playbackEngineSettled(mpvProbePending, active is ExoPlayer && !exoValidated) &&
+        val retry = !prepared || !playbackFirstFrameReported || errorPanel.visibility == View.VISIBLE || active?.playerError != null
+        val sameEngine = !retry && playbackEngineSettled(mpvProbePending, active is ExoPlayer && !exoValidated) &&
             ((next == PlaybackEnginePreference.MPV && active is MpvPlayer) ||
                 (next == PlaybackEnginePreference.EXO && active is ExoPlayer))
         if (sameEngine) {
@@ -2984,7 +3040,18 @@ class NativePlayerActivity : AppCompatActivity() {
                 if (spec.sourceItem?.isSpoiler == false) Log.i("ShyniflexPlayback", "stage=manual_subtitle reason=$reason")
             }
         else null
-        restartPlaybackAtCurrentPosition(liveSubrip)
+        if (!spec.isServerConversion && playerTransportSpec?.let { !it.isServerConversion && it.url == spec.url && samePlaybackPresenceSource(it, spec) } == true &&
+            (next == PlaybackEnginePreference.EXO && active is MpvPlayer || next == PlaybackEnginePreference.MPV && active is ExoPlayer)) {
+            val sourceKey = subtitlePlaybackContentKey(spec)
+            // A renderer can select a default when it cannot decode the user's original track.
+            // Keep that choice for the return trip until the user picks a different audio track.
+            if (engineAudioTrackNumber?.first != sourceKey) {
+                val id = selectedTrackFormat(active, C.TRACK_TYPE_AUDIO)?.id
+                val number = if (active is MpvPlayer) active.matroskaAudioTrackNumber(id) else id?.toIntOrNull()
+                engineAudioTrackNumber = number?.takeIf { it > 0 }?.let { sourceKey to it }
+            }
+        }
+        restartPlaybackAtCurrentPosition(liveSubrip, playIntent = if (retry) resumeWhenVisible else null)
     }
 
     private fun selectedTrackLabel(type: Int): String {
@@ -3244,6 +3311,7 @@ class NativePlayerActivity : AppCompatActivity() {
                         playerView.subtitleView?.setCues(emptyList())
                         playerView.subtitleView?.visibility = View.VISIBLE
                     }
+                    if (type == C.TRACK_TYPE_AUDIO) engineAudioTrackNumber = null
                     active.trackSelectionParameters = active.trackSelectionParameters.buildUpon().setTrackTypeDisabled(type, false)
                         .clearOverridesOfType(type).addOverride(TrackSelectionOverride(group.mediaTrackGroup, listOf(index))).build()
                     if (type == C.TRACK_TYPE_TEXT) renderEmbeddedCues(active.currentCues)
@@ -3535,11 +3603,20 @@ class NativePlayerActivity : AppCompatActivity() {
 
     private fun speedLabel(value: Float = speed) = String.format(Locale.US, "%.2f", value).trimEnd('0').trimEnd('.') + "×"
 
-    private fun selectedTrackPreference(type: Int): PlaybackTrackPreference? = player?.currentTracks?.groups
-        ?.firstNotNullOfOrNull { group ->
-            if (group.type != type) null else (0 until group.length).firstOrNull { group.isTrackSelected(it) }
-                ?.let(group::getTrackFormat)?.let { PlaybackTrackPreference(it.language, it.label) }
+    private fun selectedTrackFormat(active: Player?, type: Int): androidx.media3.common.Format? {
+        if (active == null || type in active.trackSelectionParameters.disabledTrackTypes) return null
+        val groups = active.currentTracks.groups.filter { it.type == type }
+        // An explicit remote choice may precede the renderer's next onTracksChanged.
+        val overrides = active.trackSelectionParameters.overrides
+        return groups.firstNotNullOfOrNull { group ->
+            overrides[group.mediaTrackGroup]?.trackIndices?.singleOrNull()?.let(group::getTrackFormat)
+        } ?: groups.firstNotNullOfOrNull { group ->
+            (0 until group.length).firstOrNull(group::isTrackSelected)?.let(group::getTrackFormat)
         }
+    }
+
+    private fun selectedTrackPreference(type: Int): PlaybackTrackPreference? =
+        selectedTrackFormat(player, type)?.let { PlaybackTrackPreference(it.language, it.label) }
 
     private fun specWithCurrentSourceAudioCodec(): PlaybackSpec {
         // A converted response exposes its AAC output, not the original selected track.
@@ -4681,7 +4758,7 @@ class NativePlayerActivity : AppCompatActivity() {
             else refreshTicketAndRestart(wasPlaying, lastPosition)
             return
         }
-        preparePlayback(wasPlaying, liveSubrip.takeIf { seekTarget == null })
+        preparePlayback(wasPlaying, if (seekTarget == null) liveSubrip else liveSubrip?.copy(cue = null))
     }
 
     private val resizeModes = listOf(AspectRatioFrameLayout.RESIZE_MODE_FIT,
@@ -5615,6 +5692,11 @@ class NativePlayerActivity : AppCompatActivity() {
     }
 
     private fun releasePlayer() {
+        pendingAudioNotice = null
+        engineChoiceDialog?.dismiss()
+        engineChoiceDialog = null
+        exoAudioNoticeDialog?.dismiss()
+        exoAudioNoticeDialog = null
         stopColorSampler()
         cancelCloudSourceLifecycle()
         cancelPendingExoNetworkRecovery()
