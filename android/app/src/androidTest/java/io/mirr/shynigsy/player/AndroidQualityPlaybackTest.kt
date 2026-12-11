@@ -69,7 +69,7 @@ class AndroidQualityPlaybackTest {
         val sessions = SessionStore(context)
         val clip = File.createTempFile("smooth-migration-", ".mp4", context.cacheDir)
         val initial = PictureSettings(brightness = 6, contrast = 4, saturation = -5,
-            libraryShaderId = "plezy/anime4k_fast_modeA", shaderRealtime = false)
+            libraryShaderId = "plezy/nvscaler", shaderRealtime = false)
         try {
             instrumentation.context.assets.open("media3/gesture-av.mp4").use { source ->
                 clip.outputStream().use { target -> source.copyTo(target) }

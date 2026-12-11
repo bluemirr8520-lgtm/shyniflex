@@ -7,14 +7,22 @@ import android.net.Uri
 import android.os.SystemClock
 import android.security.NetworkSecurityPolicy
 import android.util.Log
+import android.view.KeyEvent
+import android.view.View
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityNodeInfo
 import androidx.media3.common.C
 import androidx.media3.common.Player
+import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.PlayerView
 import androidx.lifecycle.Lifecycle
 import androidx.test.core.app.ActivityScenario
+import androidx.test.espresso.Espresso.onView
+import androidx.test.espresso.action.ViewActions.click
+import androidx.test.espresso.action.ViewActions.scrollTo
+import androidx.test.espresso.matcher.RootMatchers.isDialog
+import androidx.test.espresso.matcher.ViewMatchers.withText
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import io.mirr.shynigsy.data.MediaItem
@@ -66,6 +74,26 @@ class ExoEmbeddedSubtitlePlaybackTest {
         verify("subrip", "Embedded SubRip cue", resumeMs = 600, switchFromMpv = true)
     @Test fun manualSwitchKeepsSecondNativeSubripWhenServerListsNoSubtitles() =
         verify("subrip", "Second same-language caption", resumeMs = 600, switchFromMpv = true, unlisted = true)
+    @Test fun tvRemoteKeepsNonDefaultAudioAndEmbeddedSubripAcrossBothEngines() {
+        assumeTrue(instrumentation.targetContext.isTelevision())
+        verify("subrip", "Embedded SubRip cue", resumeMs = 1_000, switchFromMpv = true,
+            preloaded = true, tvAudioMime = "audio/mp4a-latm")
+    }
+    @Test fun tvRemoteDecodesSelectedTrueHdAndKeepsSubripAcrossBothEngines() {
+        assumeTrue(instrumentation.targetContext.isTelevision())
+        verify("subrip", "Embedded SubRip cue", resumeMs = 1_000, switchFromMpv = true,
+            preloaded = true, tvAudioMime = "audio/true-hd")
+    }
+    @Test fun phoneTouchKeepsNonDefaultAudioAndEmbeddedSubripAcrossBothEngines() {
+        assumeTrue(!instrumentation.targetContext.isTelevision())
+        verify("subrip", "Embedded SubRip cue", resumeMs = 1_000, switchFromMpv = true,
+            preloaded = true, tvAudioMime = "audio/mp4a-latm")
+    }
+    @Test fun phoneTouchDecodesSelectedTrueHdAndKeepsSubripAcrossBothEngines() {
+        assumeTrue(!instrumentation.targetContext.isTelevision())
+        verify("subrip", "Embedded SubRip cue", resumeMs = 1_000, switchFromMpv = true,
+            preloaded = true, tvAudioMime = "audio/true-hd")
+    }
     @Test fun unsupportedWebmWebvttReportsCaptionFailureAndKeepsExo() = verify("webvtt", "Embedded WebVTT cue")
     @Test fun mismatchedServerSubtitleMetadataKeepsExoAndReportsTheCaption() = verify("subrip", "Embedded SubRip cue", reportedFormat = "webvtt")
     @Test fun manualInitialUnlistedSubripResumesAndSeeksInExoWithoutServerVtt() =
@@ -76,16 +104,21 @@ class ExoEmbeddedSubtitlePlaybackTest {
     private fun verify(format: String, cue: String, reportedFormat: String = format, resumeMs: Long = 0,
         seekOnly: Boolean = false, seekWhilePlaying: Boolean = false, seekNearEnd: Boolean = false,
         switchFromMpv: Boolean = false, unlisted: Boolean = false, unsafeInventory: String? = null,
-        preloaded: Boolean = false, bitmapCues: Boolean = false) {
+        preloaded: Boolean = false, bitmapCues: Boolean = false, tvAudioMime: String? = null) {
         val context = instrumentation.targetContext
         assumeTrue("Only the isolated synthetic QA package may use these fixtures", context.packageName.endsWith(".spoilerqa"))
         assertFalse("Unlock the device before rendering", (context.getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager).isKeyguardLocked)
         assertTrue(NetworkSecurityPolicy.getInstance().isCleartextTrafficPermitted("127.0.0.1"))
         val multipleNativeTracks = unlisted || unsafeInventory == "multiple"
-        val asset = if (multipleNativeTracks) "exo-native-multiple-subrip.mkv" else "exo-embedded-$format.mkv"
+        val asset = when {
+            tvAudioMime == "audio/true-hd" -> "exo-dual-audio-truehd-subrip.mkv"
+            tvAudioMime != null -> "exo-dual-audio-subrip.mkv"
+            multipleNativeTracks -> "exo-native-multiple-subrip.mkv"
+            else -> "exo-embedded-$format.mkv"
+        }
         val bytes = instrumentation.context.assets.open("media3/$asset").use { it.readBytes() }
         val settings = context.getSharedPreferences("gsy_settings", Context.MODE_PRIVATE)
-        val keys = listOf("playback_engine", "playback_speed", "resize_mode", "resize_scale", "subtitle_vertical", "picture_settings_v1")
+        val keys = listOf("playback_engine", "playback_speed", "resize_mode", "resize_scale", "subtitle_vertical", "picture_settings_v1", "audio_passthrough")
         val old = keys.associateWith { settings.all[it] }
         val encrypted = context.getSharedPreferences("encrypted_sessions", Context.MODE_PRIVATE)
         val oldLast = encrypted.getString("last_server", null)
@@ -94,6 +127,7 @@ class ExoEmbeddedSubtitlePlaybackTest {
             try {
                 settings.edit().putString("playback_engine", if (switchFromMpv) "mpv" else "exo").putFloat("playback_speed", 1f)
                     .putInt("resize_mode", 0).putFloat("resize_scale", 1f).putBoolean("subtitle_vertical", true)
+                    .apply { if (tvAudioMime != null) putBoolean("audio_passthrough", false) }
                     .remove("picture_settings_v1").commit()
                 store.save(fixture.origin, "synthetic-exo-token", "fixture")
                 val durationMs = if (multipleNativeTracks) 100_000L else 20_000L
@@ -114,6 +148,11 @@ class ExoEmbeddedSubtitlePlaybackTest {
                     .putExtra("server", fixture.origin).putExtra("spec", spec.toJson())
                 ActivityScenario.launch<NativePlayerActivity>(intent).use { scenario ->
                     scenario.onActivity { it.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) }
+                    if (tvAudioMime != null) {
+                        verifyTvEngineRoundTrip(scenario, cue, tvAudioMime)
+                        fixture.assertHealthy()
+                        return@use
+                    }
                     if (switchFromMpv) {
                         if (unlisted) {
                             await(scenario, "MPV must expose both original subtitle tracks") { activity ->
@@ -276,6 +315,95 @@ class ExoEmbeddedSubtitlePlaybackTest {
                 }.commit()
             }
         }
+    }
+
+    private fun verifyTvEngineRoundTrip(scenario: ActivityScenario<NativePlayerActivity>, cue: String, audioMime: String) {
+        var position = 0L
+        fun japaneseAudio(player: Player) = player.currentTracks.groups.filter { it.type == C.TRACK_TYPE_AUDIO }
+            .firstNotNullOfOrNull { group -> (0 until group.length)
+                .firstOrNull { group.getTrackFormat(it).language in setOf("ja", "jpn") }?.let { group to it } }
+        await(scenario, "MPV opens the synthetic movie with the original SubRip and two audio tracks") { activity ->
+            val active = field<Player?>(activity, "player") as? MpvPlayer ?: return@await false
+            if (active.playbackState != Player.STATE_READY || active.currentPosition < 750 ||
+                field<PlexSubtitleOverlayView>(activity, "subtitleOverlay").subtitleText != cue) return@await false
+            val (group, index) = japaneseAudio(active) ?: return@await false
+            active.pause()
+            position = active.currentPosition
+            active.trackSelectionParameters = active.trackSelectionParameters.buildUpon()
+                .setOverrideForType(TrackSelectionOverride(group.mediaTrackGroup, index)).build()
+            true
+        }
+        fun assertPausedHandoff(exo: Boolean) {
+            val name = if (exo) "ExoPlayer" else "MPV"
+            await(scenario, "$name keeps the chosen audio, caption and paused position without a playback error") { activity ->
+                val active = field<Player?>(activity, "player") ?: return@await false
+                if (if (exo) active !is ExoPlayer else active !is MpvPlayer) return@await false
+                val (group, index) = japaneseAudio(active) ?: return@await false
+                active.playbackState == Player.STATE_READY && active.playerError == null && !active.playWhenReady &&
+                    field<Boolean>(activity, "playbackFirstFrameReported") && !field<View>(activity, "errorPanel").isShown &&
+                    (!exo || field<Boolean>(activity, "exoValidated")) && group.isTrackSelected(index) &&
+                    kotlin.math.abs(active.currentPosition - position) < 650 &&
+                    field<PlexSubtitleOverlayView>(activity, "subtitleOverlay").subtitleText == cue
+            }
+        }
+        assertPausedHandoff(false)
+        selectEngineInSettings(scenario, toExo = true)
+        assertPausedHandoff(true)
+        var initialBuffers = 0
+        scenario.onActivity { activity ->
+            val active = field<ExoPlayer>(activity, "player")
+            initialBuffers = active.audioDecoderCounters?.renderedOutputBufferCount ?: 0
+            active.volume = 0f
+            active.play()
+        }
+        await(scenario, "Exo decodes the selected $audioMime audio to output buffers during playback") { activity ->
+            val active = field<Player?>(activity, "player") as? ExoPlayer ?: return@await false
+            val counters = active.audioDecoderCounters ?: return@await false
+            counters.ensureUpdated()
+            if (active.audioFormat?.sampleMimeType != audioMime || counters.renderedOutputBufferCount <= initialBuffers ||
+                active.currentPosition < position + 300) return@await false
+            active.pause()
+            position = active.currentPosition
+            true
+        }
+        selectEngineInSettings(scenario, toExo = false)
+        assertPausedHandoff(false)
+    }
+
+    private fun selectEngineInSettings(scenario: ActivityScenario<NativePlayerActivity>, toExo: Boolean) {
+        if (!instrumentation.targetContext.isTelevision()) {
+            instrumentation.setInTouchMode(true)
+            scenario.onActivity { it.findViewById<View>(R.id.player_settings).performClick() }
+            onView(withText("재생 엔진")).inRoot(isDialog()).perform(scrollTo(), click())
+            onView(withText(if (toExo) "ExoPlayer" else "MPV")).inRoot(isDialog()).perform(click())
+            return
+        }
+        fun waitForFocus(label: String) {
+            val deadline = SystemClock.elapsedRealtime() + 4_000
+            var last = ""
+            while (SystemClock.elapsedRealtime() < deadline) {
+                val root = instrumentation.uiAutomation.rootInActiveWindow
+                val focused = root?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+                last = focused?.contentDescription?.toString() ?: focused?.text?.toString().orEmpty()
+                focused?.recycle()
+                root?.recycle()
+                if (last.startsWith(label)) return
+                SystemClock.sleep(40)
+            }
+            fail("Remote focus did not reach $label (last focus: $last)")
+        }
+        instrumentation.setInTouchMode(false)
+        scenario.onActivity { it.findViewById<View>(R.id.player_settings).performClick() }
+        waitForFocus("영상 보정")
+        listOf("색감 균일화", "어학 학습", "배속", "재생 엔진").forEach { row ->
+            instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_DOWN)
+            waitForFocus(row)
+        }
+        instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_CENTER)
+        // Android's single-choice dialog places list selection on its checked row.
+        instrumentation.waitForIdleSync()
+        instrumentation.sendKeyDownUpSync(if (toExo) KeyEvent.KEYCODE_DPAD_DOWN else KeyEvent.KEYCODE_DPAD_UP)
+        instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_CENTER)
     }
 
     private fun verifyNativeSubripSkips(scenario: ActivityScenario<NativePlayerActivity>) {
