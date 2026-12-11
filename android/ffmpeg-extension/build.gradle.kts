@@ -18,6 +18,7 @@ android {
 
 dependencies {
     constraints {
+        implementation("androidx.annotation:annotation-experimental:1.4.1")
         implementation("org.jetbrains.kotlin:kotlin-stdlib:2.3.10")
     }
     api("androidx.media3:media3-exoplayer:1.10.1")
