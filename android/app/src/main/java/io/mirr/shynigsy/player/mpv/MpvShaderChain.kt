@@ -380,7 +380,8 @@ internal class MpvShaderChain(
         if (allowCompute && (artCnn || nvScaler) && "//!COMPUTE " in raw &&
             (!nvScaler || gpu.maxSharedMemoryBytes >= 21_776) &&
             runCatching { gpu.checkRequirements(raw) }.isSuccess) {
-            return PreparedShader(store(original), nativeCompute = true)
+            val bytes = plezyComputeGles(path, raw) { asset -> openAsset(asset).use { it.readBytes() } }
+            return PreparedShader(store(bytes), nativeCompute = true)
         }
         val source = when {
             artCnn -> plezyArtcnnGles(path, raw)

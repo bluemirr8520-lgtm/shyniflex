@@ -24,7 +24,7 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import io.mirr.shynigsy.player.mpv.MpvPlayer
 import io.mirr.shynigsy.player.mpv.ShaderFrameSize
-import io.mirr.shynigsy.player.mpv.mpvShaderGpu
+import io.mirr.shynigsy.player.mpv.plezyComputeGles
 import io.mirr.shynigsy.player.mpv.plezyArtcnnGles
 import io.mirr.shynigsy.player.mpv.plezyNvScalerGles
 import io.mirr.shynigsy.player.mpv.realtimeShaderSource
@@ -119,6 +119,8 @@ class MpvShaderPerformanceBenchmarkTest {
         var expectedHashes = emptyList<String>()
         var actualHashes = emptyList<String>()
         var verifiedAssetPaths = emptyList<String>()
+        val assets = case.shader?.let { BundledShaderCatalog.from(context).find(it)?.assetPaths }.orEmpty()
+        val variants = expectedChains(context, case, assets)
         var actualRealtime = false
         var dimensions = JSONObject()
         var pixelResult = JSONObject()
@@ -192,31 +194,27 @@ class MpvShaderPerformanceBenchmarkTest {
                                 .put("osdHeight", number("osd-dimensions/h") ?: JSONObject.NULL)
                                 .put("containerFps", number("container-fps") ?: JSONObject.NULL)
                                 .put("displayFps", number("display-fps") ?: JSONObject.NULL)
-                            if (shaderReady < 0 && player.playbackState == Player.STATE_READY) {
+                            if (player.playbackState == Player.STATE_READY) {
+                                val paths = MPVLib.getPropertyString("glsl-shaders").orEmpty().split(':').filter { it.isNotBlank() }.map(::File)
+                                val hashes = paths.map { it.nameWithoutExtension }
                                 val inactive = case.shader == null || size.allPassesInactive(case.shader, false)
-                                val expectedRealtime = case.realtime && !inactive
-                                val assets = if (inactive) emptyList() else BundledShaderCatalog.from(context).find(case.shader)?.assetPaths.orEmpty()
-                                val expected = when {
-                                    inactive -> emptyList()
-                                    expectedRealtime -> listOf(realtimeShaderSource(requireNotNull(case.shader)).toByteArray())
-                                    else -> assets.map { expectedSource(context, it) }
+                                val path = when {
+                                    hashes.isEmpty() && case.shader == null -> "neutral"
+                                    hashes.isEmpty() && inactive -> "inactive_no_upscale"
+                                    inactive || actualRealtime != case.realtime -> "pending"
+                                    else -> variants[hashes] ?: "pending"
                                 }
-                                val paths = MPVLib.getPropertyString("glsl-shaders").orEmpty().split(':').filter { path -> path.isNotBlank() }
-                                expectedHashes = expected.map(::sha256)
-                                actualHashes = paths.map { path -> File(path).nameWithoutExtension }
-                                if (actualRealtime == expectedRealtime && actualHashes == expectedHashes && paths.all { path -> File(path).isFile }) {
-                                    // Hash-addressed names are checked against bytes once, not on every sample.
-                                    if (paths.map { path -> sha256(File(path).readBytes()) } != expectedHashes) issues += "shader_file_hash_mismatch"
-                                    shaderReady = elapsed
-                                    verifiedAssetPaths = assets
-                                    activePath = when {
-                                        case.shader == null -> "neutral"
-                                        inactive -> "inactive_no_upscale"
-                                        actualRealtime -> "realtime"
-                                        assets.any { it.contains("/nvscaler/") || it.contains("/artcnn/") } ->
-                                            if (assets.map { asset -> context.assets.open(asset).use { sha256(it.readBytes()) } } == actualHashes)
-                                                "original_compute" else "original_fragment"
-                                        else -> "original"
+                                // A driver may reject a compiled pass after mpv accepts the list.
+                                // Keep reporting the final verified chain if it falls back mid-run.
+                                if (path != activePath || hashes != actualHashes) {
+                                    actualHashes = hashes
+                                    activePath = path
+                                    if (path != "pending") {
+                                        if (paths.any { !it.isFile } || paths.map { sha256(it.readBytes()) } != hashes)
+                                            issues += "shader_file_hash_mismatch"
+                                        if (shaderReady < 0) shaderReady = elapsed
+                                        expectedHashes = hashes
+                                        verifiedAssetPaths = if (inactive) emptyList() else assets
                                     }
                                 }
                             }
@@ -250,14 +248,20 @@ class MpvShaderPerformanceBenchmarkTest {
             .put("samples", JSONArray(samples.map { it.json() })).put("issues", JSONArray(issues.toList()))
     }
 
-    private fun expectedSource(context: Context, path: String): ByteArray {
-        val original = context.assets.open(path).use { it.readBytes() }
+    private fun expectedChains(context: Context, case: Case, assets: List<String>): Map<List<String>, String> {
+        val shader = case.shader ?: return emptyMap()
+        if (case.realtime) return mapOf(listOf(sha256(realtimeShaderSource(shader).toByteArray())) to "realtime")
+        if (assets.isEmpty()) return emptyMap()
+        fun load(path: String) = context.assets.open(path).use { it.readBytes() }
+        val fragment = assets.map { path -> sha256(expectedFragment(path, load(path))) }
+        val usesCompute = assets.any { it.startsWith("shaders/plezy/artcnn/") || it == "shaders/plezy/nvscaler/NVScaler.glsl" }
+        if (!usesCompute) return mapOf(fragment to "original")
+        val compute = assets.map { path -> sha256(plezyComputeGles(path, load(path).toString(Charsets.UTF_8), ::load)) }
+        return mapOf(fragment to "original_fragment", compute to "original_compute")
+    }
+
+    private fun expectedFragment(path: String, original: ByteArray): ByteArray {
         val raw = original.toString(Charsets.UTF_8)
-        val scaler = path == "shaders/plezy/nvscaler/NVScaler.glsl"
-        if (MPVLib.getPropertyBoolean("android-gles-compute-storage") == true &&
-            (scaler || path.startsWith("shaders/plezy/artcnn/")) && "//!COMPUTE " in raw &&
-            (!scaler || mpvShaderGpu.maxSharedMemoryBytes >= 21_776) &&
-            runCatching { mpvShaderGpu.checkRequirements(raw) }.isSuccess) return original
         val adapted = when {
             path.startsWith("shaders/plezy/artcnn/") -> plezyArtcnnGles(path, raw)
             path == "shaders/plezy/nvscaler/NVScaler.glsl" -> plezyNvScalerGles(raw)

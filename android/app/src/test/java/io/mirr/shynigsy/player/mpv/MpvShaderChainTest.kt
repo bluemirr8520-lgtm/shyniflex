@@ -469,19 +469,21 @@ class MpvShaderChainTest {
         } finally { chain.close() }
     }
 
-    @Test fun nativeComputeUsesTheOriginalAssetAndRetriesDriverFailuresWithTheSameAlgorithm() {
+    @Test fun nativeComputeUsesTheOriginalKernelAndRetriesDriverFailuresWithTheSameAlgorithm() {
         val paths = listOf("artcnn/ArtCNN_C4F16.glsl", "nvscaler/NVScaler.glsl")
         val gpu = MpvShaderGpu(3, 1024, 1024, 1024, 8192, 2048, maxSharedMemoryBytes = 32_768)
         for (path in paths) {
             val assetPath = "shaders/plezy/$path"
             val original = File("src/main/assets", assetPath).readBytes()
-            val chain = MpvShaderChain(folder.root, { listOf(assetPath) }, { original.inputStream() },
+            val chain = MpvShaderChain(folder.root, { listOf(assetPath) }, { name -> File("src/main/assets", name).inputStream() },
                 { gpu }, { posted.add(it) }, { applied.add(it) }, { failed.add(it) })
             try {
                 chain.nativeComputeStorage = true
                 chain.select(path)
                 next().invoke()
-                assertArrayEquals(original, applied.last().single().readBytes())
+                val expected = plezyComputeGles(assetPath, original.toString(Charsets.UTF_8)) { name -> File("src/main/assets", name).readBytes() }
+                assertArrayEquals(expected, applied.last().single().readBytes())
+                assertTrue("//!COMPUTE " in applied.last().single().readText())
                 chain.rendererFailed()
                 next().invoke()
                 next().invoke()

@@ -374,7 +374,8 @@ class ExoEmbeddedSubtitlePlaybackTest {
         if (!instrumentation.targetContext.isTelevision()) {
             instrumentation.setInTouchMode(true)
             scenario.onActivity { it.findViewById<View>(R.id.player_settings).performClick() }
-            onView(withText("재생 엔진")).inRoot(isDialog()).perform(scrollTo(), click())
+            onView(androidx.test.espresso.matcher.ViewMatchers.withContentDescription(org.hamcrest.Matchers.startsWith("재생 엔진,")))
+                .inRoot(isDialog()).perform(scrollTo(), click())
             onView(withText(if (toExo) "ExoPlayer" else "MPV")).inRoot(isDialog()).perform(click())
             return
         }
