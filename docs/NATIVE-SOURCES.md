@@ -61,3 +61,7 @@ python restore-native-sources.py --destination /path/to/new-native-tree
 | 기타 주요 의존성 | Mbed TLS 3.6.7, libxml2 2.15.4, fontconfig 2.18.3, FriBidi 1.0.16, HarfBuzz 14.4.0, libunibreak 8.0, Lua 5.2.4, curl 8.21.0 |
 
 FFmpeg는 GPL과 version3 옵션을 켠 구성입니다. 전체 앱의 GPL-3.0-or-later와 각 구성 요소의 원본 라이선스·저작권 고지를 함께 보존합니다. CA 번들은 Mozilla 데이터의 MPL-2.0 고지를, NDK의 `libc++_shared.so`는 해당 런타임의 고지를 유지합니다. 자세한 출처는 [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md)와 소스 묶음의 라이선스 파일을 참고하세요.
+
+## ExoPlayer 오디오 디코더
+
+ExoPlayer의 FFmpeg 오디오 디코더는 AndroidX Media3 1.10.1과 FFmpeg 6.0을 사용합니다. 대응 소스의 app-source.zip에는 세 ABI의 libffmpegJNI.so, FFmpeg 원본 압축 파일, JNI 수정 내용, 빌드 스크립트와 라이선스가 들어 있습니다. [재빌드 방법](../android/ffmpeg-extension/BUILDING.md)

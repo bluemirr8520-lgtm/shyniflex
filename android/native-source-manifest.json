@@ -2,6 +2,27 @@
   "schema_version": 1,
   "status": "All 14 primary and 7 recursive native source archives collected and SHA-256 verified.",
   "application_release": "1.0.43",
+  "exoplayer_audio_extension": {
+    "module": "android/ffmpeg-extension",
+    "media3_version": "1.10.1",
+    "media3_commit": "5fb306449733dd71595700c1227ad6087578c559",
+    "ffmpeg_source": "android/ffmpeg-extension/third_party/ffmpeg-6.0.tar.xz",
+    "ffmpeg_source_sha256": "57be87c22d9b49c112b6d24bc67d42508660e6b718b3db89c44e47e289137082",
+    "rebuild": "android/ffmpeg-extension/BUILDING.md",
+    "upstream_and_local_changes": [
+      "provenance/MEDIA3-SOURCE-MANIFEST.json",
+      "provenance/JNI-LOCAL-PATCH.json"
+    ],
+    "licenses": [
+      "LICENSE.androidx",
+      "LICENSE.ffmpeg"
+    ],
+    "library_sha256": {
+      "arm64-v8a": "3691320869c45e62b5755a54d1ee605e8b7bd7548eee8f0342ca345556d823db",
+      "armeabi-v7a": "c341d05b4b664ccefa198f19e752ad653d3788a9d408dcc9531590ffe3f491c0",
+      "x86_64": "541802a6809928124a68867a2e5e8b9a7fbd3b22027872aff06b959419fb5c0a"
+    }
+  },
   "runtime_release": "2026-09-17",
   "evidence": [
     "android/runtime-source/release.json: body Full set of build dependencies",
