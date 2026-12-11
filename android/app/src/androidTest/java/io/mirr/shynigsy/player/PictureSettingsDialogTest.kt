@@ -541,7 +541,15 @@ class PictureSettingsDialogTest {
     }
 
     private fun click(tag: String) {
-        scenario.onActivity { assertTrue(view(tag).performClick()) }
+        scenario.onActivity {
+            val target = view(tag)
+            if (target is SwitchCompat) {
+                val before = target.isChecked
+                // CompoundButton toggles even when no OnClickListener handles the click.
+                target.performClick()
+                assertEquals(!before, target.isChecked)
+            } else assertTrue(target.performClick())
+        }
         idle()
     }
 

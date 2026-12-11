@@ -47,8 +47,11 @@ class PlexIndividualFileSelectorTest {
     @Test fun phoneOffersBothSameResolutionFilesAndPlaysTheChosenOne() {
         render(420, 900)
         screen.onNodeWithTag("compact-detail-file-choice").performScrollTo().performClick()
-        screen.onNodeWithText(files[0].label).assertExists()
-        screen.onNodeWithText(files[1].label).assertExists()
+        // The opener also shows the current filename; verify each dialog row's own label.
+        screen.onNode(hasText(files[0].label) and hasAnyAncestor(hasTestTag("individual-file-11")),
+            useUnmergedTree = true).assertIsDisplayed()
+        screen.onNode(hasText(files[1].label) and hasAnyAncestor(hasTestTag("individual-file-12")),
+            useUnmergedTree = true).assertIsDisplayed()
         screen.onNodeWithTag("individual-file-11").assertIsSelected()
         screen.onNodeWithTag("individual-file-12").performScrollTo().performClick()
         screen.onNodeWithTag("compact-detail-file-choice").assertTextContains(files[1].label)
