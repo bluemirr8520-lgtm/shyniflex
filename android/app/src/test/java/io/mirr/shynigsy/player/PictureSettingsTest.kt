@@ -106,7 +106,7 @@ class PictureSettingsTest {
     }
 
     @Test fun plezySelectionPersistsSeparatelyFromColorPresets() {
-        val settings = PictureSettings(libraryShaderId = "plezy/artcnn_c4f32_dn")
+        val settings = PictureSettings(libraryShaderId = "plezy/quality_upscale")
         assertEquals(settings, decodePictureSettings(encodePictureSettings(settings)))
         assertFalse(settings.hasBuiltInEffects)
         assertFalse(settings.isNeutral)
@@ -116,7 +116,9 @@ class PictureSettingsTest {
     @Test fun catalogIncludesOnlyAvailableShadersAndExcludesRetiredAssets() {
         val root = java.io.File("src/main/assets")
         val catalog = BundledShaderCatalog.parse(root.resolve("shaders/plezy/catalog.json").readText())
-        assertEquals(listOf(3, 1, 6), catalog.groups.map { it.entries.size })
+        assertEquals(listOf(3, 1), catalog.groups.map { it.entries.size })
+        assertEquals(listOf("plezy/quality_upscale", "plezy/quality_detail", "plezy/quality_deband", "plezy/nvscaler"),
+            catalog.groups.flatMap { group -> group.entries.map { it.id } })
         for (shader in catalog.groups.flatMap { it.entries }) {
             assertEquals(shader, catalog.find(shader.id))
             assertTrue(shader.descriptionKo.any { it in '가'..'힣' })
@@ -125,6 +127,17 @@ class PictureSettingsTest {
         assertEquals("shaders/plezy/nvscaler/NVScaler.glsl", catalog.find("plezy/nvscaler")!!.assetPaths.single())
         assertNull(catalog.find("plezy/anime4k_fast_modeAA"))
         assertFalse(root.resolve("shaders/plezy/anime4k").walk().any { it.isFile })
+        assertFalse(root.resolve("shaders/plezy/artcnn").walk().any { it.isFile })
+    }
+
+    @Test fun removedShaderDoesNotRequestPlaybackEffectsAfterRestore() {
+        val old = PictureSettings(libraryShaderId = "plezy/artcnn_c4f32_dn", shaderRealtime = false)
+        val restored = decodePictureSettings(JSONObject(encodePictureSettings(old))
+            .put("libraryShaderId", old.libraryShaderId).toString())
+        assertEquals(PictureSettings(shaderRealtime = false), restored)
+        assertTrue(restored.isNeutral)
+        assertFalse(restored.requiresExoPictureHandling)
+        assertFalse(JSONObject(encodePictureSettings(old)).has("libraryShaderId"))
     }
 
     @Test fun builtInsOfferOneNeutralResetAndFourDistinctVideoLooks() {

@@ -152,7 +152,7 @@ internal class PictureSettingsDialog(
         val selected = value.libraryShaderId?.let { shaderCatalog.find(it) }
         action(selected?.let { shaderLabel(it, "셰이더 · ${it.label}") } ?: "셰이더 · 끔", "picture-library") { showShaderLibrary() }
         realtimeSwitch()
-        content.addView(text("NVScaler·ArtCNN에 적용되는 옵션입니다. 켜면 가벼운 보정으로 대체합니다. Android 화질 개선은 이 옵션과 관계없이 선택한 효과를 적용합니다.",
+        content.addView(text("NVScaler에서 실시간 최적화를 켜면 가벼운 보정을 적용합니다. Android 화질 개선에는 영향을 주지 않습니다.",
             12f, secondary = true), matchWrap())
         action("어두운 화면 노이즈 · ${listOf("끔", "약하게", "강하게")[value.darkNoise]}", "picture-dark-noise") { showDarkNoise() }
         action("기본 설정 적용", "picture-optimized-default") {
@@ -177,7 +177,7 @@ internal class PictureSettingsDialog(
     }
 
     private fun showShaderLibrary() {
-        beginPage("셰이더", "한 번에 하나를 적용합니다. Android 화질 개선은 MPV·ExoPlayer에서 지원하며, 그 외 셰이더는 MPV에서 적용합니다. HDR·Dolby Vision·보호된 영상에는 적용하지 않습니다.")
+        beginPage("셰이더", "한 번에 하나를 적용합니다. Android 화질 개선은 MPV와 ExoPlayer에서, NVScaler는 MPV에서 지원합니다. HDR·Dolby Vision·보호된 영상에는 적용하지 않습니다.")
         addRealtimeLabel()
         libraryBack = { showControls("picture-library") }
         action(if (value.libraryShaderId == null) "✓ 끔" else "끔", "shader-off") {

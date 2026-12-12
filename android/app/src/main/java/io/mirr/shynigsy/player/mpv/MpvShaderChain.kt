@@ -19,6 +19,7 @@ import java.util.concurrent.Future
 import java.util.concurrent.atomic.AtomicLong
 
 internal const val PLEZY_NVSCALER_ID = "plezy/nvscaler"
+internal const val MPV_SHADER_CACHE_DIR = "mpv-plezy-shaders-v2"
 internal enum class MpvShaderFailure { SHADER, TEXTURE_ALLOCATION }
 
 internal fun mpvShaderFailure(message: String): MpvShaderFailure? = when {
@@ -167,18 +168,20 @@ internal class MpvShaderChain(
     private val gpu by lazy(LazyThreadSafetyMode.NONE, capabilities)
 
     fun discardPreviousShaderCache(filesDir: File) {
-        val oldLibrary = File(filesDir, "mpv-shader-library")
+        val oldLibraries = listOf("mpv-shader-library", "mpv-plezy-shaders").map { File(filesDir, it) }
         val oldFilters = listOf("playback-denoise.glsl", "playback-denoise-1.glsl", "playback-denoise-2.glsl",
             "playback-denoise-3.glsl").map { File(filesDir, it) }
-        if (!oldLibrary.exists() && oldFilters.none { it.exists() }) return
+        if (oldLibraries.none { it.exists() } && oldFilters.none { it.exists() }) return
         worker.execute {
             oldFilters.forEach { if (it.isFile) it.delete() }
-            if (!oldLibrary.isDirectory || Files.isSymbolicLink(oldLibrary.toPath())) return@execute
             val generatedName = Regex("""[0-9a-f]{64}\.glsl|shader-[0-9]+\.tmp""")
-            oldLibrary.listFiles()?.forEach { file ->
-                if (file.isFile && generatedName.matches(file.name)) file.delete()
+            for (oldLibrary in oldLibraries) {
+                if (!oldLibrary.isDirectory || Files.isSymbolicLink(oldLibrary.toPath())) continue
+                oldLibrary.listFiles()?.forEach { file ->
+                    if (file.isFile && generatedName.matches(file.name)) file.delete()
+                }
+                oldLibrary.delete() // Succeeds only if the obsolete directory is empty.
             }
-            oldLibrary.delete() // Succeeds only if the obsolete directory is empty.
         }
     }
 
@@ -348,8 +351,7 @@ internal class MpvShaderChain(
             val id = requested
             if (!closed && appliedRevision == ticket && generation == installedLibraryGeneration) {
                 if (failure == MpvShaderFailure.TEXTURE_ALLOCATION && library.isNotEmpty() && id != null) {
-                    // Both implementations allocate feature textures for the same network.
-                    // Drop the preset before drawing again when the renderer cannot allocate them.
+                    // Avoid retrying a failed texture allocation with another shader implementation.
                     library = emptyList()
                     libraryUsesCompute = false
                     apply()
@@ -395,19 +397,13 @@ internal class MpvShaderChain(
         val original = openAsset(path).use { it.readBytes() }
         require(original.isNotEmpty())
         val raw = original.toString(Charsets.UTF_8)
-        val nvScaler = path == "shaders/plezy/nvscaler/NVScaler.glsl"
-        val artCnn = path.startsWith("shaders/plezy/artcnn/")
-        if (allowCompute && (artCnn || nvScaler) && !gpu.usesArtcnnFragment(path) && "//!COMPUTE " in raw &&
-            (!nvScaler || gpu.maxSharedMemoryBytes >= 21_776) &&
+        val nvScaler = path == PLEZY_NVSCALER_ASSET
+        if (allowCompute && nvScaler && "//!COMPUTE " in raw && gpu.maxSharedMemoryBytes >= 21_776 &&
             runCatching { gpu.checkRequirements(raw) }.isSuccess) {
             val bytes = plezyComputeGles(path, raw) { asset -> openAsset(asset).use { it.readBytes() } }
             return PreparedShader(store(bytes), nativeCompute = true)
         }
-        val source = when {
-            artCnn -> plezyArtcnnGles(path, raw)
-            nvScaler -> plezyNvScalerGles(raw)
-            else -> raw
-        }
+        val source = if (nvScaler) plezyNvScalerGles(raw) else raw
         val bytes = if (source === raw) original else
             ("// Android OpenGL ES adaptation, 2026-11-24. Original notices follow.\n" + source).toByteArray(Charsets.UTF_8)
         if (source.contains("//!COMPUTE") || source.contains("//!TEXTURE") || source.contains("#extension") || source.contains("textureGather")) {
@@ -445,13 +441,7 @@ internal data class MpvShaderGpu(
     val max3dTextureSize: Int = 0,
     val extensions: Set<String> = emptySet(),
     val maxSharedMemoryBytes: Int = 0,
-    val renderer: String = "",
 ) {
-    // Adreno stalls on the packed 16-channel compute path and can render the 32-channel
-    // variant black. Both use the same model in separate full-resolution feature planes.
-    fun usesArtcnnFragment(path: String): Boolean =
-        renderer.contains("Adreno", ignoreCase = true) && path.startsWith("shaders/plezy/artcnn/ArtCNN_C4F")
-
     fun checkRequirements(source: String) {
         // A guarded texture gather has a normal sampling fallback.
         if ("textureGather" in source && "ifdef HOOKED_gather" !in source && "defined(HOOKED_gather)" !in source) {

@@ -61,7 +61,7 @@ class MpvDeviceColorTest {
         assertTrue(mpvDirectHdrPictureNeutral(PictureSettings(deviceColor = cool, colorMatching = true)))
         assertFalse(mpvDirectHdrPictureNeutral(PictureSettings(brightness = 2, deviceColor = cool)))
         assertTrue(mpvDirectHdrPictureNeutral(PictureSettings(balanced = true, deviceColor = cool)))
-        for (shader in listOf("plezy/nvscaler", "plezy/artcnn_c4f16_neutral", "plezy/artcnn_c4f32_dn")) {
+        for (shader in listOf(PLEZY_NVSCALER_ID, "plezy/quality_upscale", "plezy/quality_detail", "plezy/quality_deband")) {
             assertTrue(mpvDirectHdrPictureNeutral(PictureSettings(libraryShaderId = shader, deviceColor = cool)))
             assertFalse(mpvDirectHdrPictureNeutral(PictureSettings(libraryShaderId = shader, contrast = 5)))
         }

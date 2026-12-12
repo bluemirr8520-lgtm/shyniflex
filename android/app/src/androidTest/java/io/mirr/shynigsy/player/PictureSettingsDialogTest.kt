@@ -40,6 +40,26 @@ class PictureSettingsDialogTest {
     private var originalTouchMode = true
     private var changedInputMode = false
 
+    @Test fun retiredShaderReopensOffWithTheSelectedPresetAndManualOptionsIntact() {
+        val expected = PictureSettings(6, 3, -2, darkNoise = 1, shaderRealtime = false)
+        val preset = store.save("유지할 색상", expected)
+        store.writeCurrent(expected)
+        assertTrue(store.selectAppliedPreset(preset.id, expected))
+        val legacy = org.json.JSONObject(encodePictureSettings(expected))
+            .put("libraryShaderId", "plezy/artcnn_c4f16_ds")
+        preferences.edit().putString("picture_settings_v1", legacy.toString())
+            .putBoolean("picture_smooth_playback_migrated_v1", true).apply()
+        current = PicturePresetStore(preferences).readCurrent()
+        assertEquals(expected, current)
+        assertEquals(preset, store.currentPreset())
+        show(television = false)
+        scenario.onActivity {
+            assertEquals("셰이더 · 끔", (view("picture-library") as TextView).text.toString())
+            assertFalse((view("picture-shader-realtime") as SwitchCompat).isChecked)
+            assertTrue(applied.isEmpty())
+        }
+    }
+
     @Test fun shaderOptimizationSwitchKeepsSelectedShaderColorsAndPresetAcrossReopen() {
         current = PictureSettings(8, 2, -3, libraryShaderId = "plezy/nvscaler", darkNoise = 1)
         val original = current
@@ -169,7 +189,7 @@ class PictureSettingsDialogTest {
     }
 
     @Test fun touchscreenOptimizationSwitchTogglesTheWholeRowAndPersistsAcrossReopen() {
-        current = PictureSettings(5, 2, 8, libraryShaderId = "plezy/artcnn_c4f16_dn", darkNoise = 2)
+        current = PictureSettings(5, 2, 8, libraryShaderId = "plezy/nvscaler", darkNoise = 2)
         val original = current
         store.writeCurrent(current)
         show(television = false)
@@ -283,8 +303,10 @@ class PictureSettingsDialogTest {
         scenario.onActivity {
             assertTrue(applied.isEmpty())
             val labels = arrayListOf<View>()
-            helper.dialog.window!!.decorView.findViewsWithText(labels, "Anime4K", View.FIND_VIEWS_WITH_TEXT)
-            assertTrue("The removed shader family must be absent from the library menu", labels.isEmpty())
+            for (family in listOf("Anime4K", "ArtCNN")) {
+                helper.dialog.window!!.decorView.findViewsWithText(labels, family, View.FIND_VIEWS_WITH_TEXT)
+                assertTrue("$family must be absent from the library menu", labels.isEmpty())
+            }
         }
         click(id)
         scenario.onActivity {
@@ -302,7 +324,7 @@ class PictureSettingsDialogTest {
     @Test fun touchscreenSelectsPlezyPresetsAndRestoresTheSavedSelection() {
         val baseline = PictureSettings(brightness = 5, saturation = 8)
         val scaler = "plezy/nvscaler"
-        val denoise = "plezy/artcnn_c4f16_dn"
+        val deband = "plezy/quality_deband"
         assertEquals(defaultAndroidPicture, store.readCurrent())
         current = baseline
         store.writeCurrent(baseline)
@@ -319,9 +341,9 @@ class PictureSettingsDialogTest {
         scenario.onActivity { assertTrue(applied.isEmpty()) }
         tap(scaler)
         scenario.onActivity { assertEquals(listOf(baseline.copy(libraryShaderId = scaler)), applied) }
-        tap(denoise)
+        tap(deband)
         scenario.onActivity {
-            assertEquals(baseline.copy(libraryShaderId = denoise), store.readCurrent())
+            assertEquals(baseline.copy(libraryShaderId = deband), store.readCurrent())
             helper.dismiss()
             current = PicturePresetStore(preferences).readCurrent()
         }
@@ -329,7 +351,7 @@ class PictureSettingsDialogTest {
         show(television = false)
         tap("picture-library")
         scenario.onActivity {
-            assertTrue((view(denoise) as TextView).text.startsWith("✓"))
+            assertTrue((view(deband) as TextView).text.startsWith("✓"))
             assertEquals(2, applied.size)
         }
         tap("shader-off")
@@ -341,13 +363,13 @@ class PictureSettingsDialogTest {
     }
 
     @Test fun colorPresetsPreserveTheSelectedPlezyShader() {
-        current = PictureSettings(libraryShaderId = "plezy/artcnn_c4f16_dn")
+        current = PictureSettings(libraryShaderId = "plezy/nvscaler")
         show()
         click("picture-presets")
         click("picture-lg-lg_vivid")
         scenario.onActivity {
             val vivid = lgInspiredPicturePresets().single { it.id == "lg_vivid" }
-            assertEquals(vivid.settings.copy(libraryShaderId = "plezy/artcnn_c4f16_dn"), current)
+            assertEquals(vivid.settings.copy(libraryShaderId = "plezy/nvscaler"), current)
             assertEquals(vivid, store.currentPreset())
         }
         scenario.onActivity { assertNull(helper.dialog.window!!.decorView.findViewWithTag<View>("picture-reset")) }
@@ -550,7 +572,15 @@ class PictureSettingsDialogTest {
     }
 
     private fun click(tag: String) {
-        scenario.onActivity { assertTrue(view(tag).performClick()) }
+        scenario.onActivity {
+            val control = view(tag)
+            if (control is SwitchCompat) {
+                // A checked-change listener toggles the switch without an OnClickListener.
+                val previous = control.isChecked
+                control.performClick()
+                assertEquals(!previous, control.isChecked)
+            } else assertTrue(control.performClick())
+        }
         idle()
     }
 
