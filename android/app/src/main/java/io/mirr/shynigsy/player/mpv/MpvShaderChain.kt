@@ -447,10 +447,10 @@ internal data class MpvShaderGpu(
     val maxSharedMemoryBytes: Int = 0,
     val renderer: String = "",
 ) {
-    // Adreno can silently render the packed C4F32 compute network black. The fragment
-    // implementation splits the same 32 feature channels across render targets.
+    // Adreno stalls on the packed 16-channel compute path and can render the 32-channel
+    // variant black. Both use the same model in separate full-resolution feature planes.
     fun usesArtcnnFragment(path: String): Boolean =
-        renderer.contains("Adreno", ignoreCase = true) && path.startsWith("shaders/plezy/artcnn/ArtCNN_C4F32")
+        renderer.contains("Adreno", ignoreCase = true) && path.startsWith("shaders/plezy/artcnn/ArtCNN_C4F")
 
     fun checkRequirements(source: String) {
         // A guarded texture gather has a normal sampling fallback.
