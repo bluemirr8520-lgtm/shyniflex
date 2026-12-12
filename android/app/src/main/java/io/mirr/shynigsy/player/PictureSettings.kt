@@ -1,5 +1,6 @@
 package io.mirr.shynigsy.player
 
+import io.mirr.shynigsy.player.mpv.PLEZY_NVSCALER_ID
 import java.text.Normalizer
 import java.util.Locale
 import org.json.JSONArray
@@ -29,9 +30,9 @@ internal data class PictureSettings(val brightness: Int = 0, val contrast: Int =
 internal val RED_TONE_RANGE = -30..30
 internal val defaultAndroidPicture = PictureSettings()
 
-private val libraryIdPattern = Regex("plezy/[A-Za-z0-9_]{1,80}")
+// Only restore shaders the current app can render. Legacy selections are cleared on read.
 internal fun validLibraryShaderId(id: String): Boolean =
-    libraryIdPattern.matches(id) && !id.startsWith("plezy/anime4k_", ignoreCase = true)
+    id == PLEZY_NVSCALER_ID || androidQualityMode(id) != null
 
 internal data class PicturePreset(val id: String, val name: String, val settings: PictureSettings)
 internal const val MAX_PICTURE_PRESETS = 20

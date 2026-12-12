@@ -113,7 +113,7 @@ class MpvPlayer(
         private set
     var onShaderPerformanceModeChanged: ((Boolean) -> Unit)? = null
     private val shaderChain = MpvShaderChain(
-        directory = File(app.filesDir, "mpv-plezy-shaders"),
+        directory = File(app.filesDir, MPV_SHADER_CACHE_DIR),
         lookup = { BundledShaderCatalog.from(app).find(it)?.assetPaths.orEmpty() },
         openAsset = { app.assets.open(it) },
         capabilities = { mpvShaderGpu },
