@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "status": "All 14 primary and 7 recursive native source archives collected and SHA-256 verified.",
-  "application_release": "1.0.142-renewed",
+  "application_release": "1.0.143-renewed",
   "exoplayer_audio_extension": {
     "module": "android/ffmpeg-extension",
     "media3_version": "1.10.1",
@@ -424,7 +424,7 @@
   "application_source": {
     "repository": "https://github.com/bluemirr8520-lgtm/shyniflex",
     "source_asset": "shyniflex-corresponding-source.zip",
-    "branch": "v1.0.142-renewed"
+    "branch": "v1.0.143-renewed"
   },
   "native_library_hashes": [
     {

@@ -469,7 +469,7 @@ class MpvShaderChainTest {
         } finally { chain.close() }
     }
 
-    @Test fun adrenoUsesTheMatchingOriginalFragmentNetworkForEachC4F32Preset() {
+    @Test fun adrenoUsesTheMatchingOriginalFragmentNetworkForEachArtcnnPreset() {
         val gpu = MpvShaderGpu(3, 1024, 1024, 1024, 8192, 2048, maxSharedMemoryBytes = 32_768,
             renderer = "Adreno (TM) 740")
         val chain = MpvShaderChain(folder.root, { listOf(it) }, { File("src/main/assets", it).inputStream() },
@@ -477,8 +477,8 @@ class MpvShaderChainTest {
         val dir = "shaders/plezy/artcnn/"
         try {
             chain.nativeComputeStorage = true
-            for (suffix in listOf("", "_DN", "_DS")) {
-                val path = dir + "ArtCNN_C4F32" + suffix + ".glsl"
+            for (model in listOf("C4F16", "C4F32")) for (suffix in listOf("", "_DN", "_DS")) {
+                val path = dir + "ArtCNN_" + model + suffix + ".glsl"
                 assertTrue(gpu.usesArtcnnFragment(path))
                 assertFalse(gpu.copy(renderer = "NVIDIA Tegra").usesArtcnnFragment(path))
                 val raw = File("src/main/assets", path).readText()
@@ -486,12 +486,9 @@ class MpvShaderChainTest {
                 next().invoke()
                 val installed = applied.last().single().readText().substringAfter('\n')
                 assertEquals(plezyArtcnnGles(path, raw), installed)
-                assertFalse(gpu.usesArtcnnFragment(dir + "ArtCNN_C4F16" + suffix + ".glsl"))
+                assertFalse("//!COMPUTE " in installed)
+                assertTrue("texelFetchOffset(" in installed)
             }
-            val light = dir + "ArtCNN_C4F16.glsl"
-            chain.select(light)
-            next().invoke()
-            assertTrue("//!COMPUTE " in applied.last().single().readText())
             assertFalse(gpu.usesArtcnnFragment("shaders/plezy/nvscaler/NVScaler.glsl"))
             assertTrue(failed.isEmpty())
         } finally { chain.close() }
