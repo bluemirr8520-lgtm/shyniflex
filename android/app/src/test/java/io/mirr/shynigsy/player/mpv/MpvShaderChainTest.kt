@@ -469,6 +469,60 @@ class MpvShaderChainTest {
         } finally { chain.close() }
     }
 
+    @Test fun adrenoUsesTheMatchingOriginalFragmentNetworkForEachC4F32Preset() {
+        val gpu = MpvShaderGpu(3, 1024, 1024, 1024, 8192, 2048, maxSharedMemoryBytes = 32_768,
+            renderer = "Adreno (TM) 740")
+        val chain = MpvShaderChain(folder.root, { listOf(it) }, { File("src/main/assets", it).inputStream() },
+            { gpu }, { posted.add(it) }, { applied.add(it) }, { failed.add(it) })
+        val dir = "shaders/plezy/artcnn/"
+        try {
+            chain.nativeComputeStorage = true
+            for (suffix in listOf("", "_DN", "_DS")) {
+                val path = dir + "ArtCNN_C4F32" + suffix + ".glsl"
+                assertTrue(gpu.usesArtcnnFragment(path))
+                assertFalse(gpu.copy(renderer = "NVIDIA Tegra").usesArtcnnFragment(path))
+                val raw = File("src/main/assets", path).readText()
+                chain.select(path)
+                next().invoke()
+                val installed = applied.last().single().readText().substringAfter('\n')
+                assertEquals(plezyArtcnnGles(path, raw), installed)
+                assertFalse(gpu.usesArtcnnFragment(dir + "ArtCNN_C4F16" + suffix + ".glsl"))
+            }
+            val light = dir + "ArtCNN_C4F16.glsl"
+            chain.select(light)
+            next().invoke()
+            assertTrue("//!COMPUTE " in applied.last().single().readText())
+            assertFalse(gpu.usesArtcnnFragment("shaders/plezy/nvscaler/NVScaler.glsl"))
+            assertTrue(failed.isEmpty())
+        } finally { chain.close() }
+    }
+
+    @Test fun allocationFailureRemovesArtcnnWithoutRetryingItsLargeTextures() {
+        val preset = "plezy/artcnn_c4f32_neutral"
+        val path = "shaders/plezy/artcnn/ArtCNN_C4F32.glsl"
+        val gpu = MpvShaderGpu(3, 1024, 1024, 1024, 8192, 2048, maxSharedMemoryBytes = 32_768)
+        val chain = MpvShaderChain(folder.root, { listOf(path) }, { File("src/main/assets", it).inputStream() },
+            { gpu }, { posted.add(it) }, { applied.add(it) }, { failed.add(it) })
+        try {
+            chain.nativeComputeStorage = true
+            chain.setDarkNoise(1)
+            next().invoke()
+            val noise = applied.last().single()
+            chain.select(preset)
+            next().invoke()
+            assertTrue("//!COMPUTE " in applied.last().last().readText())
+
+            val failure = mpvShaderFailure("after dispatching compute shader: OpenGL error OUT_OF_MEMORY.")
+            assertEquals(MpvShaderFailure.TEXTURE_ALLOCATION, failure)
+            assertEquals(failure, mpvShaderFailure("Error: texture could not be created."))
+            assertNull(mpvShaderFailure("unrelated renderer diagnostic"))
+            chain.rendererFailed(requireNotNull(failure))
+            next().invoke()
+            assertEquals(listOf(noise), applied.last())
+            assertEquals(listOf(preset), failed)
+        } finally { chain.close() }
+    }
+
     @Test fun nativeComputeUsesTheOriginalKernelAndRetriesDriverFailuresWithTheSameAlgorithm() {
         val paths = listOf("artcnn/ArtCNN_C4F16.glsl", "nvscaler/NVScaler.glsl")
         val gpu = MpvShaderGpu(3, 1024, 1024, 1024, 8192, 2048, maxSharedMemoryBytes = 32_768)
@@ -491,7 +545,7 @@ class MpvShaderChainTest {
                     assertEquals(2, hook.lineSequence().count { it.trim() == "//!FORMAT rgba8" })
                     assertFalse("//!FORMAT rgba32f" in hook)
                 }
-                chain.rendererFailed()
+                chain.rendererFailed(requireNotNull(mpvShaderFailure("shader compile log (status=0):")))
                 next().invoke()
                 next().invoke()
                 val compatible = applied.last().single().readText()

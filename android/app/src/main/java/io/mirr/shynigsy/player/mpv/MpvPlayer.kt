@@ -126,10 +126,7 @@ class MpvPlayer(
     private val shaderLogObserver = object : MPVLib.LogObserver {
         override fun logMessage(prefix: String, level: Int, text: String) {
             if (!prefix.startsWith("vo/gpu") || level !in 1..MPVLib.MpvLogLevel.MPV_LOG_LEVEL_ERROR) return
-            if (text.contains("shader source:", true) || text.contains("shader compile log (status=0)", true) ||
-                text.contains("shader link log (status=0)", true) || text.contains("parsing user shader", true) ||
-                text.contains("Unrecognized/unavailable FORMAT name", true) ||
-                text.contains("failed to create texture", true)) shaderChain.rendererFailed()
+            mpvShaderFailure(text)?.let(shaderChain::rendererFailed)
         }
     }
     private var firstFrame = false

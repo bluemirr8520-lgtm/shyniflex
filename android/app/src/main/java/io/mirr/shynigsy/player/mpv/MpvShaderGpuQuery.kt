@@ -43,7 +43,8 @@ private fun queryMpvShaderGpu(): MpvShaderGpu {
             return MpvShaderGpu(major, if (compute) group(0) else 0, if (compute) group(1) else 0,
                 if (compute) limit(GLES31.GL_MAX_COMPUTE_WORK_GROUP_INVOCATIONS) else 0,
                 limit(GLES20.GL_MAX_TEXTURE_SIZE), if (major >= 3) limit(GLES30.GL_MAX_3D_TEXTURE_SIZE) else 0, extensions,
-                if (compute) limit(GLES31.GL_MAX_COMPUTE_SHARED_MEMORY_SIZE) else 0)
+                if (compute) limit(GLES31.GL_MAX_COMPUTE_SHARED_MEMORY_SIZE) else 0,
+                GLES20.glGetString(GLES20.GL_RENDERER).orEmpty())
         }
         return MpvShaderGpu()
     } finally {

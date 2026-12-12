@@ -1,6 +1,6 @@
 # shyniflex
 
-**PLEXMINI 1.0.43**(빌드 44) [설치 파일과 대응 소스](https://github.com/bluemirr8520-lgtm/shyniflex/releases/tag/plexmini-renewed-v1.0.43)
+**PLEXMINI 1.0.44**(빌드 45) [설치 파일과 대응 소스](https://github.com/bluemirr8520-lgtm/shyniflex/releases/tag/plexmini-renewed-v1.0.44)
 
 **PLEXMINI 1.0.25 오른쪽 인덱스:** 라이브러리 화면 오른쪽에 문자 인덱스를 세로로 표시합니다. 문자를 누르면 제목순으로 해당 위치에 이동하며, ↑는 맨 처음으로 이동합니다. 인덱스는 포스터와 별도 공간에 표시되고 문자가 많으면 인덱스 열을 스크롤할 수 있습니다. TV 리모컨 왼쪽 키로 작품 목록에 돌아갈 수 있습니다. 서버에 따라 일부 한글 제목은 #로 묶일 수 있습니다. [1.0.25 설치 파일](https://github.com/bluemirr8520-lgtm/shyniflex/releases/download/plexmini-renewed-v1.0.25/PLEXMINI-1.0.25.apk)
 
