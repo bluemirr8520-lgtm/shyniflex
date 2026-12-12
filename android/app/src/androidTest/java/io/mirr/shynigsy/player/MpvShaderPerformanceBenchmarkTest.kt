@@ -46,6 +46,8 @@ import org.junit.runner.RunWith
  * Synthetic MPV measurement only. No sessions, server, progress reporting or production preferences.
  * Reuses the shipped QA application's MpvPlayer; no production benchmark hook is required.
  * shaderCase=all, 1080, low, or a full case ID; benchmarkLabel=baseline|candidate.
+ * artcnn-{1080,low,hdr}-{original,realtime} compares fixed-frame luminance against the unfiltered reference.
+ * artcnnProfile optionally selects one model (e.g. c4f32_dn); artcnnHotChange=true selects it during playback.
  * Each case records 0-3s separately from 3-9s, starting at prepare(). Low-resolution media loops.
  * Performance has NO pass threshold. Missing frames, stalls and shader failures remain in reports.
  * First-frame time includes decoder/startup/driver compilation; it is NOT pure shader compile time.
@@ -64,17 +66,37 @@ class MpvShaderPerformanceBenchmarkTest {
         val requested = arguments.getString("shaderCase") ?: "all"
         val sources = listOf(Source("1080", "picture-perf-1080-h264.mp4", 12_000), Source("low", "gesture-av.mp4", 6_000))
         val families = listOf("nis" to "plezy/nvscaler", "artcnn" to "plezy/artcnn_c4f16_neutral")
-        val cases = sources.flatMap { source ->
+        val artcnnCases = if (requested.startsWith("artcnn-")) {
+            val source = when (requested.substringAfter("artcnn-").substringBefore("-")) {
+                "1080" -> sources.first()
+                "low" -> sources.last()
+                "hdr" -> Source("hdr", "hdr-reference-wide-640x268.mkv", 10_000)
+                else -> error("Unknown ArtCNN fixture")
+            }
+            val mode = requested.substringAfterLast("-")
+            require(mode in setOf("original", "realtime")) { "Unknown ArtCNN mode" }
+            val profile = arguments.getString("artcnnProfile")
+            listOf(Case(source, "neutral", null, false)) +
+                listOf("c4f16", "c4f32").flatMap { model ->
+                    listOf("neutral", "dn", "ds").mapNotNull { variant ->
+                        val name = "${model}_$variant"
+                        if (profile != null && profile != name) null else
+                            Case(source, name, "plezy/artcnn_$name", mode == "realtime")
+                    }
+                }
+        } else emptyList()
+        val cases = artcnnCases.ifEmpty { sources.flatMap { source ->
             listOf(Case(source, "neutral", null, false),
                 Case(source, "quality", if (source.id == "low") "plezy/quality_upscale" else "plezy/quality_detail", false)) +
                 families.flatMap { (name, id) -> listOf(Case(source, "$name-original", id, false), Case(source, "$name-realtime", id, true)) }
         }.filter { requested == "all" || requested == it.source.id || requested == it.id ||
             (requested in setOf("tv-original", "phone-original") && it.source.id == "1080" &&
-                it.name in setOf("neutral", "nis-original", "artcnn-original")) }
+                it.name in setOf("neutral", "nis-original", "artcnn-original")) } }
         assertTrue("Unknown shaderCase", cases.isNotEmpty())
         val output = File(context.cacheDir, "mpv-shader-performance").apply { mkdirs() }
         val reports = JSONArray()
         try {
+            var referenceLuma: Double? = null
             for (case in cases) {
                 val bytes = instrumentation.context.assets.open("media3/${case.source.asset}").use { it.readBytes() }
                 val clip = File(output, "synthetic-${case.source.asset}").apply { writeBytes(bytes) }
@@ -86,6 +108,13 @@ class MpvShaderPerformanceBenchmarkTest {
                     .put("scope", "Local synthetic SDR; production MpvPlayer in a QA-only PlayerView; no accounts/network/history")
                     .put("gpuTiming", "Unavailable: shipped JNI has no MPV_FORMAT_NODE getter; no gfxinfo proxy used")
                 File(output, "$label-${case.id}.json").writeText(report.toString(2))
+                if (artcnnCases.isNotEmpty()) {
+                    val output = report.getJSONObject("pixels")
+                    val mean = output.optDouble("meanLuma")
+                    if (case.shader == null) referenceLuma = mean
+                    val ratio = mean / requireNotNull(referenceLuma)
+                    if (ratio.isFinite()) output.put("fractionOfReference", ratio)
+                }
                 reports.put(report)
                 File(output, "$label-summary.json").writeText(JSONObject().put("cases", reports).toString(2))
                 Log.i("MpvShaderBenchmark", JSONObject().put("case", case.id).put("path", report.optString("path"))
@@ -94,6 +123,30 @@ class MpvShaderPerformanceBenchmarkTest {
             }
         } finally {
             File(output, "$label-summary.json").writeText(JSONObject().put("cases", reports).toString(2))
+        }
+        if (artcnnCases.isNotEmpty()) {
+            assertTrue("ArtCNN profile must select a shader", reports.length() > 1)
+            for (index in 0 until reports.length()) {
+                val report = reports.getJSONObject(index)
+                val pixel = report.getJSONObject("pixels")
+                val id = report.getString("case")
+                assertEquals("$id PixelCopy failed", PixelCopy.SUCCESS, pixel.optInt("status"))
+                if (!report.isNull("selectedShaderId")) {
+                    assertTrue("$id did not activate the requested path", report.getString("path") in
+                        setOf("original_compute", "original_fragment", "realtime", "hdr_bypass"))
+                    arguments.getString("artcnnExpectedPath")?.let { expected ->
+                        assertEquals("$id verified shader file", expected, report.getString("path"))
+                    }
+                    if (arguments.getString("artcnnHotChange") == "true") {
+                        assertTrue("$id did not apply during playback", report.getBoolean("hotChangeApplied"))
+                    }
+                }
+                assertTrue("$id did not reach the reference frame", pixel.optBoolean("matchedFrame"))
+                val steady = report.getJSONObject("steady")
+                assertTrue("$id stalled during playback", steady.optDouble("clockProgressMs") > 1000)
+                assertTrue("$id lost the reference pattern", pixel.optDouble("meanLuma") > 6 &&
+                    pixel.optDouble("fractionOfReference") in 0.7..1.3)
+            }
         }
         assertEquals("All selected cases must produce measurement reports", cases.size, reports.length())
         if (requested in setOf("tv-original", "phone-original")) {
@@ -124,6 +177,18 @@ class MpvShaderPerformanceBenchmarkTest {
         var actualRealtime = false
         var dimensions = JSONObject()
         var pixelResult = JSONObject()
+        val hotChange = InstrumentationRegistry.getArguments().getString("artcnnHotChange") == "true" && case.shader != null
+        val startingShader = when {
+            !hotChange -> case.shader
+            case.shader?.contains("_c4f32_") == true -> "plezy/artcnn_c4f16_neutral"
+            else -> null
+        }
+        val observeMs = if (InstrumentationRegistry.getArguments().getString("artcnnColdStart") == "true" && case.shader != null) 35_000L else 9_000L
+        var appliedMidPlayback = false
+        var initialVo: String? = null
+        var initialDecoder: String? = null
+        var lastVo: String? = null
+        var lastDecoder: String? = null
         var active: MpvPlayer? = null
         var view: PlayerView? = null
         val thermalStart = thermal(context)
@@ -160,7 +225,7 @@ class MpvShaderPerformanceBenchmarkTest {
                         volume = 0f
                         setAudioAttributes(AudioAttributes.DEFAULT, false)
                         onLibraryShaderUnavailable = { shaderUnavailable.incrementAndGet() }
-                        setPictureSettings(PictureSettings(libraryShaderId = case.shader, shaderRealtime = case.realtime))
+                        setPictureSettings(PictureSettings(libraryShaderId = startingShader, shaderRealtime = case.realtime))
                         addListener(object : Player.Listener {
                             override fun onRenderedFirstFrame() { firstFrame.compareAndSet(-1, SystemClock.elapsedRealtime() - prepareAt) }
                         })
@@ -175,10 +240,20 @@ class MpvShaderPerformanceBenchmarkTest {
                     MPVLib.setPropertyString("loop-file", "inf")
                     player.play()
                 }
-                while (SystemClock.elapsedRealtime() - prepareAt < 9_000) {
+                while (SystemClock.elapsedRealtime() - prepareAt < observeMs) {
                     scenario.onActivity {
                         val player = requireNotNull(active)
                         val elapsed = SystemClock.elapsedRealtime() - prepareAt
+                        lastVo = MPVLib.getPropertyString("current-vo")
+                        lastDecoder = MPVLib.getPropertyString("hwdec-current")
+                        if (firstFrame.get() >= 0 && initialVo == null && lastVo != null) {
+                            initialVo = lastVo
+                            initialDecoder = lastDecoder
+                        }
+                        if (hotChange && !appliedMidPlayback && elapsed > 2000 && firstFrame.get() >= 0) {
+                            player.setPictureSettings(PictureSettings(libraryShaderId = case.shader, shaderRealtime = case.realtime))
+                            appliedMidPlayback = true
+                        }
                         player.playerError?.let { issues += "player_error_${it.errorCode}" }
                         val surface = view!!.videoSurfaceView as? SurfaceView
                         val width = MPVLib.getPropertyInt("video-params/w") ?: 0
@@ -197,9 +272,12 @@ class MpvShaderPerformanceBenchmarkTest {
                             if (player.playbackState == Player.STATE_READY) {
                                 val paths = MPVLib.getPropertyString("glsl-shaders").orEmpty().split(':').filter { it.isNotBlank() }.map(::File)
                                 val hashes = paths.map { it.nameWithoutExtension }
-                                val inactive = case.shader == null || size.allPassesInactive(case.shader, false)
+                                val hdrBypass = case.source.id == "hdr" &&
+                                    MPVLib.getPropertyString("video-params/gamma") in setOf("pq", "hlg")
+                                val inactive = hdrBypass || case.shader == null || size.allPassesInactive(case.shader, false)
                                 val path = when {
                                     hashes.isEmpty() && case.shader == null -> "neutral"
+                                    hashes.isEmpty() && hdrBypass -> "hdr_bypass"
                                     hashes.isEmpty() && inactive -> "inactive_no_upscale"
                                     inactive || actualRealtime != case.realtime -> "pending"
                                     else -> variants[hashes] ?: "pending"
@@ -226,7 +304,22 @@ class MpvShaderPerformanceBenchmarkTest {
                     }
                     Thread.sleep(100)
                 }
+                val compareFrame = InstrumentationRegistry.getArguments().getString("shaderCase").orEmpty().startsWith("artcnn-")
+                var matchedFrame = false
+                if (compareFrame) {
+                    scenario.onActivity { active!!.pause(); MPVLib.command(arrayOf("seek", "1.0", "absolute+exact")) }
+                    val timeout = SystemClock.elapsedRealtime() + 4000
+                    while (!matchedFrame && SystemClock.elapsedRealtime() < timeout) {
+                        scenario.onActivity {
+                            val position = number("video-pts") ?: number("time-pos")
+                            matchedFrame = position?.let { abs(it - 1.0) < 0.06 } == true
+                        }
+                        Thread.sleep(50)
+                    }
+                    Thread.sleep(160)
+                }
                 pixelResult = pixels(view!!.videoSurfaceView as? SurfaceView)
+                if (compareFrame) pixelResult.put("matchedFrame", matchedFrame)
                 if (firstFrame.get() < 0) issues += "no_first_frame_in_measurement"
                 if (shaderReady < 0) issues += "requested_chain_not_observed"
                 if (shaderUnavailable.get() > 0) issues += "shader_unavailable"
@@ -242,9 +335,10 @@ class MpvShaderPerformanceBenchmarkTest {
             .put("firstFrameMs", firstFrame.get().takeIf { it >= 0 } ?: JSONObject.NULL)
             .put("shaderFilesObservedMs", shaderReady.takeIf { it >= 0 } ?: JSONObject.NULL)
             .put("gpuErrorCount", gpuErrors.get()).put("shaderUnavailableCount", shaderUnavailable.get())
-            .put("pixels", pixelResult).put("thermalStart", thermalStart).put("thermalEnd", thermal(context))
+            .put("initialVo", initialVo).put("initialDecoder", initialDecoder).put("finalVo", lastVo)
+            .put("finalDecoder", lastDecoder).put("hotChangeApplied", appliedMidPlayback).put("pixels", pixelResult).put("thermalStart", thermalStart).put("thermalEnd", thermal(context))
             .put("initial", window(samples, 0, 3_000, case.source.durationMs))
-            .put("steady", window(samples, 3_000, 9_000, case.source.durationMs))
+            .put("steady", window(samples, 3_000, observeMs, case.source.durationMs))
             .put("samples", JSONArray(samples.map { it.json() })).put("issues", JSONArray(issues.toList()))
     }
 
@@ -303,7 +397,11 @@ class MpvShaderPerformanceBenchmarkTest {
         val values = IntArray(48 * 27)
         if (completed && status == PixelCopy.SUCCESS) bitmap.getPixels(values, 0, 48, 0, 0, 48, 27)
         if (completed) bitmap.recycle()
+        val luma = values.map { argb ->
+            ((argb ushr 16 and 255) * 54 + (argb ushr 8 and 255) * 183 + (argb and 255) * 19) / 256
+        }
         return JSONObject().put("status", if (completed) status else "timeout").put("distinctColors", values.toSet().size)
+            .put("meanLuma", luma.average()).put("litFraction", luma.count { it > 16 }.toDouble() / luma.size)
     }
 
     private fun thermal(context: Context): Int = if (Build.VERSION.SDK_INT >= 29)

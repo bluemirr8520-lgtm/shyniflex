@@ -29,7 +29,7 @@ internal fun effectiveMpvDeviceColor(profile: DeviceColorCalibration, eligible: 
 
 /** SDR-only preferences must not make an otherwise neutral HDR source leave direct output. */
 internal fun mpvDirectHdrPictureNeutral(settings: PictureSettings): Boolean =
-    settings.copy(deviceColor = DeviceColorCalibration(), colorMatching = false).isNeutral
+    settings.copy(libraryShaderId = null, deviceColor = DeviceColorCalibration(), colorMatching = false).isNeutral
 
 /** Generated only when the manually stored device profile changes, never for analysis samples. */
 internal fun mpvDeviceColorShaderSource(profile: DeviceColorCalibration): String {

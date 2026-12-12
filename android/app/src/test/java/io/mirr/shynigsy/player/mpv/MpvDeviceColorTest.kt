@@ -57,11 +57,14 @@ class MpvDeviceColorTest {
         assertEquals(cool, effective()) // HDR bypass never rewrites the stored profile.
     }
 
-    @Test fun sdrOnlyMatchingDoesNotDisqualifyTheExistingDirectHdrOutput() {
+    @Test fun sdrOnlyCalibrationAndLibraryShadersAllowDirectHdrOutput() {
         assertTrue(mpvDirectHdrPictureNeutral(PictureSettings(deviceColor = cool, colorMatching = true)))
         assertFalse(mpvDirectHdrPictureNeutral(PictureSettings(brightness = 2, deviceColor = cool)))
         assertTrue(mpvDirectHdrPictureNeutral(PictureSettings(balanced = true, deviceColor = cool)))
-        assertFalse(mpvDirectHdrPictureNeutral(PictureSettings(libraryShaderId = "plezy/nvscaler", deviceColor = cool)))
+        for (shader in listOf("plezy/nvscaler", "plezy/artcnn_c4f16_neutral", "plezy/artcnn_c4f32_dn")) {
+            assertTrue(mpvDirectHdrPictureNeutral(PictureSettings(libraryShaderId = shader, deviceColor = cool)))
+            assertFalse(mpvDirectHdrPictureNeutral(PictureSettings(libraryShaderId = shader, contrast = 5)))
+        }
     }
 
     @Test fun outputShaderUsesTheSharedAffineMatrixWithoutChangingAlphaGeometryOrLocale() {

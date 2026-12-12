@@ -19,6 +19,19 @@ import java.util.concurrent.Future
 import java.util.concurrent.atomic.AtomicLong
 
 internal const val PLEZY_NVSCALER_ID = "plezy/nvscaler"
+internal enum class MpvShaderFailure { SHADER, TEXTURE_ALLOCATION }
+
+internal fun mpvShaderFailure(message: String): MpvShaderFailure? = when {
+    message.contains("texture could not be created", true) ||
+        message.contains("failed to create texture", true) ||
+        message.contains("OpenGL error OUT_OF_MEMORY", true) ||
+        message.contains("GL_OUT_OF_MEMORY", true) -> MpvShaderFailure.TEXTURE_ALLOCATION
+    message.contains("shader source:", true) || message.contains("shader compile log (status=0)", true) ||
+        message.contains("shader link log (status=0)", true) || message.contains("parsing user shader", true) ||
+        message.contains("Unrecognized/unavailable FORMAT name", true) -> MpvShaderFailure.SHADER
+    else -> null
+}
+
 private val sdrTransfers = setOf("bt.1886", "bt.709", "srgb", "gamma1.8", "gamma2.0", "gamma2.2", "gamma2.4", "gamma2.6", "gamma2.8", "prophoto")
 
 /** HDR retains mpv's normal color processing, without app-authored picture corrections. */
@@ -328,13 +341,20 @@ internal class MpvShaderChain(
     }
 
     /** Native renderer errors arrive on the JNI event thread. A newer selection always wins. */
-    fun rendererFailed() {
+    fun rendererFailed(failure: MpvShaderFailure = MpvShaderFailure.SHADER) {
         val ticket = renderingGeneration.get()
         if (ticket == 0L || !renderingGeneration.compareAndSet(ticket, 0)) return
         post {
             val id = requested
             if (!closed && appliedRevision == ticket && generation == installedLibraryGeneration) {
-                if (libraryUsesCompute && id != null) {
+                if (failure == MpvShaderFailure.TEXTURE_ALLOCATION && library.isNotEmpty() && id != null) {
+                    // Both implementations allocate feature textures for the same network.
+                    // Drop the preset before drawing again when the renderer cannot allocate them.
+                    library = emptyList()
+                    libraryUsesCompute = false
+                    apply()
+                    unavailable(id)
+                } else if (libraryUsesCompute && id != null) {
                     // A driver can reject a valid compute shader. Retry the same preset's
                     // fragment implementation without changing the user's optimization setting.
                     compatibilityOnly.add(id)
@@ -377,7 +397,7 @@ internal class MpvShaderChain(
         val raw = original.toString(Charsets.UTF_8)
         val nvScaler = path == "shaders/plezy/nvscaler/NVScaler.glsl"
         val artCnn = path.startsWith("shaders/plezy/artcnn/")
-        if (allowCompute && (artCnn || nvScaler) && "//!COMPUTE " in raw &&
+        if (allowCompute && (artCnn || nvScaler) && !gpu.usesArtcnnFragment(path) && "//!COMPUTE " in raw &&
             (!nvScaler || gpu.maxSharedMemoryBytes >= 21_776) &&
             runCatching { gpu.checkRequirements(raw) }.isSuccess) {
             val bytes = plezyComputeGles(path, raw) { asset -> openAsset(asset).use { it.readBytes() } }
@@ -425,7 +445,13 @@ internal data class MpvShaderGpu(
     val max3dTextureSize: Int = 0,
     val extensions: Set<String> = emptySet(),
     val maxSharedMemoryBytes: Int = 0,
+    val renderer: String = "",
 ) {
+    // Adreno can silently render the packed C4F32 compute network black. The fragment
+    // implementation splits the same 32 feature channels across render targets.
+    fun usesArtcnnFragment(path: String): Boolean =
+        renderer.contains("Adreno", ignoreCase = true) && path.startsWith("shaders/plezy/artcnn/ArtCNN_C4F32")
+
     fun checkRequirements(source: String) {
         // A guarded texture gather has a normal sampling fallback.
         if ("textureGather" in source && "ifdef HOOKED_gather" !in source && "defined(HOOKED_gather)" !in source) {
