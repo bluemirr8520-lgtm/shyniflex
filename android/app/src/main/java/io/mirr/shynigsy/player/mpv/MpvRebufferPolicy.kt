@@ -18,7 +18,7 @@ internal class MpvRebufferPolicy(cacheSeconds: Int, forwardCacheMiB: Int) {
     private var stableSinceMs: Long? = null
 
     /**
-     * eligible: a network original after its first frame, with playback requested,
+     * eligible: a network original or HLS stream after its first frame, with playback requested,
      * and without a seek, user pause, focus loss, error or EOF.
      * progressing: that same source is currently ready and playing.
      * Returns an option change only; duplicate notifications cannot add a stall.

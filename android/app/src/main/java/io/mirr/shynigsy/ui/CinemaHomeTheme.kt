@@ -21,6 +21,7 @@ import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.LocalContext
 import androidx.core.view.WindowCompat
+import io.mirr.shynigsy.isTelevision
 
 internal const val DEFAULT_CINEMA_BACKGROUND = 0xFF211914.toInt()
 
@@ -117,12 +118,32 @@ internal fun CinemaAppearanceTheme(content: @Composable () -> Unit) {
         preferences.preferences.registerOnSharedPreferenceChangeListener(listener)
         onDispose { preferences.preferences.unregisterOnSharedPreferenceChangeListener(listener) }
     }
-    val colors = remember(appearance) { cinemaColorScheme(Color(appearance.backgroundArgb), appearance.style) }
-    val controller = CinemaAppearanceController(appearance.backgroundArgb) { color ->
+    val mobile = !context.isTelevision()
+    val current = remember(appearance, mobile) {
+        if (mobile && !preferences.hasSavedBackground(CinemaStyle.CINEMA))
+            appearance.copy(backgrounds = appearance.backgrounds + (CinemaStyle.CINEMA to MobileCinemaBackground))
+        else appearance
+    }
+    val colors = remember(current, mobile) {
+        val base = cinemaColorScheme(Color(current.backgroundArgb), current.style)
+        if (mobile && current.backgroundArgb == MobileCinemaBackground)
+            darkColorScheme(primary = Color(0xFFF5F5F5), onPrimary = Color(0xFF101114),
+                primaryContainer = Color(0xFF292B30), onPrimaryContainer = Color.White,
+                secondary = Color(0xFFE3E4E8), onSecondary = Color(0xFF101114),
+                secondaryContainer = Color(0xFF27292E), onSecondaryContainer = Color.White,
+                background = Color(0xFF0D0F11), onBackground = Color(0xFFF5F5F5),
+                surface = Color(0xFF111315), onSurface = Color(0xFFF4F4F5),
+                surfaceVariant = Color(0xFF222428), onSurfaceVariant = Color(0xFFAAABB0),
+                surfaceContainer = Color(0xFF1B1D21), surfaceContainerLow = Color(0xFF15171A),
+                surfaceContainerHigh = Color(0xFF24262A), surfaceContainerHighest = Color(0xFF303236),
+                surfaceTint = Color.White, outline = Color(0xFF85868A), outlineVariant = Color(0xFF333539))
+        else base
+    }
+    val controller = CinemaAppearanceController(current.backgroundArgb) { color ->
         preferences.saveCurrentBackground(color)
         appearance = preferences.read()
     }
-    val styleController = CinemaStyleController(appearance.style, appearance.backgrounds) { style, backgrounds ->
+    val styleController = CinemaStyleController(current.style, current.backgrounds) { style, backgrounds ->
         preferences.apply(style, backgrounds)
         appearance = preferences.read()
     }
@@ -138,7 +159,7 @@ internal fun CinemaAppearanceTheme(content: @Composable () -> Unit) {
         }
         onDispose { }
     }
-    CompositionLocalProvider(LocalCinemaAppearance provides controller, LocalCinemaStyle provides appearance.style,
+    CompositionLocalProvider(LocalCinemaAppearance provides controller, LocalCinemaStyle provides current.style,
         LocalCinemaStyleController provides styleController) {
         MaterialTheme(colorScheme = colors, typography = CompactTypography, shapes = CompactShapes, content = content)
     }

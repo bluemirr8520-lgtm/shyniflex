@@ -140,10 +140,7 @@ class NativePlayerActivity : AppCompatActivity() {
     private lateinit var errorText: TextView
     private lateinit var subtitleOverlay: PlexSubtitleOverlayView
     private var subtitleTimeline: SubtitleTimeline? = null
-    private data class SubtitleOverlayOwner(val server: String, val account: String?, val library: Int,
-        val item: Int, val part: Int, val view: Int?, val session: String?) {
-        override fun toString(): String = "SubtitleOverlayOwner(redacted)"
-    }
+    private val convertedSubtitleLoad = ConvertedSubtitleLoad()
     private var subtitleOverlayOwner: SubtitleOverlayOwner? = null
     private data class PreparedEmbeddedOverlay(val track: SubtitleTrack, val timeline: SubtitleTimeline,
         val owner: SubtitleOverlayOwner)
@@ -174,8 +171,11 @@ class NativePlayerActivity : AppCompatActivity() {
     private var subtitleManuallySelected = false
     private lateinit var seriesSubtitles: SeriesSubtitlePreferences
     private var deferredSubtitlePreference: SubtitleTrack? = null
+    private var deferredConvertedText: PlaybackTrackPreference? = null
+    private var deferredSamePart = false
     private var playbackFirstFrameReported = false
     private var subtitleDialog: AlertDialog? = null
+    private var pendingTrackDialog: AlertDialog? = null
     private var tvSubtitlePositionDialog: TvSubtitlePositionDialog? = null
     private var subtitleSelectionRevision = 0
     private var externalSubtitleId: Int? = null
@@ -1318,10 +1318,11 @@ class NativePlayerActivity : AppCompatActivity() {
 
     private fun hlsSnapshot(position: Long, playing: Boolean): ConversionRestore = ConversionRestore(
         specWithCurrentSourceAudioCodec(), position, playing,
-        spec.subtitles.firstOrNull { it.id == (embeddedServerSubtitleId ?: externalSubtitleId) },
+        spec.subtitles.firstOrNull { it.id == (embeddedServerSubtitleId ?: externalSubtitleId) }
+            ?: deferredSubtitlePreference.takeIf { spec.subtitlesPending && deferredSamePart },
         selectedTrackPreference(C.TRACK_TYPE_AUDIO),
         if (subtitlesEnabled && externalSubtitleId == null && embeddedServerSubtitleId == null && localSubtitleActiveId == null)
-            selectedTrackPreference(C.TRACK_TYPE_TEXT) else null,
+            deferredConvertedText ?: selectedTrackPreference(C.TRACK_TYPE_TEXT) else null,
         spec.selectedAudioStreamIndex, lastDuration, subtitlesEnabled, subtitleManuallySelected, localSubtitleActiveId)
 
     private fun requestHlsPosition(position: Long, playing: Boolean, recovery: Boolean = false) {
@@ -2845,7 +2846,7 @@ class NativePlayerActivity : AppCompatActivity() {
                     addRow("자막 위치") { showSubtitlePosition() }
                     addRow("자막 정렬") { showSubtitleAlignment() }
                     addRow("자막 모양") { showSubtitleAppearance() }
-                    if (externalSubtitleId != null || localSubtitleActiveId != null) addRow("자막 싱크", String.format(Locale.KOREAN, "%+.1f초", subtitleOffsetMs / 1000.0)) { showSubtitleOffset() }
+                    if (canAdjustSubtitleOffset()) addRow("자막 싱크", String.format(Locale.KOREAN, "%+.1f초", subtitleOffsetMs / 1000.0)) { showSubtitleOffset() }
                     addRow("싱크 다시 맞추기") { resynchronize() }
                 }
                 0 -> {
@@ -2876,7 +2877,7 @@ class NativePlayerActivity : AppCompatActivity() {
                     addRow("자막 위치", if (television) "방향별 위치 조절" else "길게 눌러 이동") { showSubtitlePosition() }
                     addRow("자막 정렬") { showSubtitleAlignment() }
                     addRow("자막 모양") { showSubtitleAppearance() }
-                    if (externalSubtitleId != null || localSubtitleActiveId != null) addRow("자막 싱크", String.format(Locale.KOREAN, "%+.1f초", subtitleOffsetMs / 1000.0)) { showSubtitleOffset() }
+                    if (canAdjustSubtitleOffset()) addRow("자막 싱크", String.format(Locale.KOREAN, "%+.1f초", subtitleOffsetMs / 1000.0)) { showSubtitleOffset() }
                 }
             }
             if (television) {
@@ -3225,7 +3226,7 @@ class NativePlayerActivity : AppCompatActivity() {
         if (type == C.TRACK_TYPE_TEXT) {
             choices += TrackChoice("자막 끄기", !subtitlesEnabled) {
                 subtitleManuallySelected = true
-                subtitlesEnabled = false; clearExternalSubtitle(); studySecondary.clear()
+                subtitlesEnabled = false; clearExternalSubtitle(); convertedSubtitleLoad.clear(); studySecondary.clear()
                 active.trackSelectionParameters = active.trackSelectionParameters.buildUpon().setTrackTypeDisabled(type, true).build()
                 playerView.subtitleView?.visibility = View.GONE
             }
@@ -3358,7 +3359,11 @@ class NativePlayerActivity : AppCompatActivity() {
         subtitleDialog?.dismiss()
         val dialog = builder.setSingleChoiceItems(adapter, selected, choose).create()
         subtitleDialog = dialog
-        dialog.setOnDismissListener { if (subtitleDialog === dialog) subtitleDialog = null }
+        pendingTrackDialog = dialog.takeIf { spec.subtitlesPending }
+        dialog.setOnDismissListener {
+            if (subtitleDialog === dialog) subtitleDialog = null
+            if (pendingTrackDialog === dialog) pendingTrackDialog = null
+        }
         dialog.show()
         dialog.findViewById<TextView>(androidx.appcompat.R.id.alertTitle)?.apply {
             textSize = 16f; setTextColor(0xFF18242F.toInt())
@@ -3967,6 +3972,7 @@ class NativePlayerActivity : AppCompatActivity() {
         Log.i("ShyniFlixSubtitle", "default_off=true reason=${if (subtitleAudioDefaultOff) "selected_audio" else "work_origin"}")
         // Invalidate automatic loads; imported files remain selectable and are not deleted.
         subtitlesEnabled = false
+        convertedSubtitleLoad.clear()
         subtitleAutomaticRestoreRevision = null
         clearExternalSubtitle(); externalSubtitleId = null
         pendingTextPreference = null; deferredSubtitlePreference = null
@@ -4001,20 +4007,30 @@ class NativePlayerActivity : AppCompatActivity() {
                 val preferred = if (localSubtitleActiveId != null || liveSubripIdentity != null) null else deferredSubtitleSelection(spec, savedId, deferredSubtitlePreference,
                     subtitlesEnabled, subtitleManuallySelected, pendingTextPreference != null,
                     subtitleSelectionRevision == selectionRevision || (!subtitleManuallySelected &&
-                        subtitleAutomaticRestoreRevision == subtitleSelectionRevision))
+                        subtitleAutomaticRestoreRevision == subtitleSelectionRevision),
+                    convertedNative = deferredConvertedText, samePart = deferredSamePart)
                 subtitleAutomaticRestoreRevision = null
                 deferredSubtitlePreference = null
+                deferredConvertedText = null
+                deferredSamePart = false
                 preferred?.let(::selectServerSubtitle)
-                if (subtitleDialog?.isShowing == true) toast("서버 자막을 불러왔습니다. 자막 선택을 다시 열어 주세요.")
+                refreshPendingTrackDialog()
             } catch (cancelled: kotlinx.coroutines.CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
                 if (isCurrent() && !closeLockedSpoilerPlayback()) {
                     subtitleListFailed = true
+                    refreshPendingTrackDialog()
                     toast("서버 자막을 불러오지 못했습니다. 자막 선택에서 다시 시도해 주세요.")
                 }
             }
         }
+    }
+
+    private fun refreshPendingTrackDialog() {
+        val dialog = pendingTrackDialog ?: return
+        if (dialog === subtitleDialog && dialog.isShowing && !isFinishing && !isDestroyed)
+            showTracks(C.TRACK_TYPE_TEXT)
     }
 
     private fun cancelPlaybackMetadata() {
@@ -4073,7 +4089,7 @@ class NativePlayerActivity : AppCompatActivity() {
                 var next = client.playback(target, deferSubtitles = true, deferHlsTransport = true)
                     .copy(resumeMs = 0, navigationQuery = previous.spec.navigationQuery)
                 next = applyPlaybackNetworkQuality(next, currentPlaybackNetwork(this@NativePlayerActivity), previous.spec) { source, height, position ->
-                    client.convertPlayback(source, height, position).also(::rememberHlsTransport)
+                    client.convertInitialPlayback(source, height, position).also(::rememberHlsTransport)
                 }
                 next = client.preparePlaybackTransport(next).also(::rememberHlsTransport)
                 if (exiting || isDestroyed || closeLockedSpoilerPlayback()) return@launch
@@ -4235,6 +4251,8 @@ class NativePlayerActivity : AppCompatActivity() {
 
     private fun applyConversionPlayback(refreshed: PlaybackSpec, previous: ConversionRestore) {
         val sameSource = subtitlePlaybackContentKey(refreshed) == subtitlePlaybackContentKey(previous.spec)
+        if (!sameSource || !refreshed.isServerConversion || refreshed.partId != previous.spec.partId)
+            convertedSubtitleLoad.clear()
         subtitlePolicyContentKey = subtitlePlaybackContentKey(refreshed)
         if (!sameSource) {
             subtitleOriginAttemptedKey = null
@@ -4249,13 +4267,23 @@ class NativePlayerActivity : AppCompatActivity() {
         val previousSubtitle = previous.subtitle.takeIf { carryText }
         val previousText = previous.text.takeIf { carryText }
         deferredSubtitlePreference = previousSubtitle.takeIf { subtitlesEnabled && refreshed.subtitlesPending }
+        val samePart = sameSource && previous.spec.itemId == refreshed.itemId &&
+            previous.spec.viewItemId == refreshed.viewItemId && refreshed.partId > 0
+        deferredSamePart = samePart && refreshed.subtitlesPending
+        deferredConvertedText = previousText.takeIf {
+            subtitlesEnabled && refreshed.isServerConversion && refreshed.subtitlesPending && restoredLocalSubtitleId == null
+        }
         val nativeText = previousText.takeIf { subtitlesEnabled && !refreshed.isServerConversion && restoredLocalSubtitleId == null }
         val preferredText = previousSubtitle ?: previousText?.let { preference ->
             matchingPlaybackTrack(preference, refreshed.subtitles.map { PlaybackTrackPreference(it.language, it.title ?: it.label) })
                 ?.let(refreshed.subtitles::get)
         }
-        val subtitle = if (!subtitlesEnabled || nativeText != null || restoredLocalSubtitleId != null) null else
-            replacementSubtitle(preferredText, refreshed.subtitles) ?: preferredSubtitle(refreshed)
+        val subtitle = when {
+            !subtitlesEnabled || nativeText != null || restoredLocalSubtitleId != null -> null
+            refreshed.isServerConversion -> convertedSubtitleSelection(
+                refreshed, previousSubtitle, previousText, samePart, subtitleManuallySelected)
+            else -> replacementSubtitle(preferredText, refreshed.subtitles) ?: preferredSubtitle(refreshed)
+        }
         spec = refreshed.copy(resumeMs = previous.position)
         lastDuration = maxOf(0L, refreshed.durationMs, if (sameSource) previous.duration else 0L)
         playerView.findViewById<TextView>(R.id.player_title).text = spec.controllerTitle
@@ -4834,20 +4862,49 @@ class NativePlayerActivity : AppCompatActivity() {
         subtitleJob?.cancel(); val revision = ++subtitleSelectionRevision
         subtitleTimeline = null; subtitleOverlayOwner = null; subtitleOverlay.subtitleText = ""
         val owner = currentSubtitleOverlayOwner()
+        val source = spec
+        val previewUrl = client.subtitlePreviewPlaylist(source, track)
+        fun stillSelected() = revision == subtitleSelectionRevision && subtitlesEnabled && !exiting &&
+            externalSubtitleId == track.id && owner == currentSubtitleOverlayOwner() && !closeLockedSpoilerPlayback()
         playerView.subtitleView?.visibility = View.GONE
         subtitleOverlay.visibility = if (subtitlesEnabled) View.VISIBLE else View.GONE
         subtitleJob = scope.launch {
-            try {
+            suspend fun extract(): SubtitleTimeline {
                 val cues = subtitleLoader.load(track)
-                val timeline = withContext(Dispatchers.Default) { SubtitleTimeline(cues) }
-                if (revision == subtitleSelectionRevision && !exiting && owner == currentSubtitleOverlayOwner() &&
-                    !closeLockedSpoilerPlayback()) {
+                Log.i("ShyniFlixSubtitle", "downloaded id=${track.id} cues=${cues.size}")
+                return withContext(Dispatchers.Default) { SubtitleTimeline(cues) }
+            }
+            val waiting = if (source.isServerConversion) launch {
+                delay(2_500)
+                if (stillSelected() && subtitleTimeline == null && visible) toast("자막을 불러오는 중입니다.")
+            } else null
+            try {
+                if (previewUrl != null) {
+                    var confirmed = false
+                    val streamed = subtitleLoader.streamHlsSubtitles(previewUrl, source.streamStartPositionMs,
+                        positionMs = { player?.currentPosition ?: lastPosition }) { timeline ->
+                        if (stillSelected() && spec.hlsSessionId == source.hlsSessionId) {
+                            if (subtitleTimeline == null) Log.i("ShyniFlixSubtitle", "stage=subtitle_preview")
+                            if (!confirmed && (player?.currentPosition ?: 0) - source.streamStartPositionMs > 45_000L) {
+                                confirmed = true
+                                Log.i("ShyniFlixSubtitle", "stage=subtitle_continuous")
+                            }
+                            subtitleTimeline = timeline
+                            subtitleOverlayOwner = owner
+                            updateSubtitleText()
+                        }
+                    }
+                    if (streamed || !stillSelected() || spec.hlsSessionId != source.hlsSessionId) return@launch
+                    Log.i("ShyniFlixSubtitle", "stage=subtitle_full_fallback")
+                }
+                val full = convertedSubtitleLoad.request(scope, owner, source, track, ::extract)
+                val timeline = full?.await() ?: extract()
+                if (stillSelected()) {
                     subtitleTimeline = timeline; subtitleOverlayOwner = owner; updateSubtitleText()
-                    Log.i("ShyniFlixSubtitle", "downloaded id=${track.id} cues=${cues.size}")
                 }
             } catch (_: kotlinx.coroutines.CancellationException) {
             } catch (error: Exception) {
-                if (revision == subtitleSelectionRevision && !exiting) {
+                if (stillSelected()) {
                     externalSubtitleId = null; clearExternalSubtitle()
                     if (player is ExoPlayer) {
                         externalSubtitleId = track.id
@@ -4863,11 +4920,15 @@ class NativePlayerActivity : AppCompatActivity() {
                         else -> "자막 연결에 실패했습니다."
                     })
                 }
+            } finally {
+                waiting?.cancel()
             }
         }
     }
 
     private fun clearExternalSubtitle() {
+        deferredConvertedText = null
+        deferredSamePart = false
         exoSubtitleUnavailable = null
         recoveringSubripAfterSeek = false
         liveSubripIdentity = null
@@ -5045,7 +5106,9 @@ class NativePlayerActivity : AppCompatActivity() {
         if (subtitlesEnabled && (externalSubtitleId != null || localSubtitleActiveId != null || manualEmbeddedOverlayActive())) {
             val position = gestures.pendingSeekPositionMs ?: player?.currentPosition ?: lastPosition
             val timeline = if (localSubtitleActiveId != null) localSubtitleTimeline else subtitleTimeline
-            subtitleOverlay.subtitleText = timeline?.textAt((position + subtitleOffsetMs).coerceAtLeast(0)).orEmpty()
+            val cueTime = subtitleSourceTimeMs(position, subtitleOffsetMs)
+            if (timeline != null) subtitleOverlay.visibility = View.VISIBLE
+            subtitleOverlay.subtitleText = if (cueTime == null) "" else timeline?.textAt(cueTime).orEmpty()
         }
     }
 
@@ -5058,6 +5121,7 @@ class NativePlayerActivity : AppCompatActivity() {
         applyStudySecondaryStyle()
         playerView.subtitleView?.let { applyPlexSubtitleStyle(it, subtitleAppearance, typeface) }
         player?.let { renderEmbeddedCues(it.currentCues) }
+        if (::gestures.isInitialized) updateSubtitleText()
         getSharedPreferences("gsy_settings", MODE_PRIVATE).edit().putString("subtitle_font", subtitleFont)
             .putInt("subtitle_size", subtitleAppearance.sizePercent).putInt("subtitle_x", subtitleAppearance.horizontalOffsetPercent)
             .putInt("subtitle_y", subtitleAppearance.verticalOffsetPercent).putBoolean("subtitle_vertical", subtitleAppearance.verticalWriting)
@@ -5234,8 +5298,11 @@ class NativePlayerActivity : AppCompatActivity() {
         dialog?.dismiss()
     }
 
+    private fun canAdjustSubtitleOffset(): Boolean = spec.isServerConversion ||
+        externalSubtitleId != null || localSubtitleActiveId != null || manualEmbeddedOverlayActive()
+
     private fun showSubtitleOffset() {
-        if (externalSubtitleId == null && localSubtitleActiveId == null) { toast("텍스트 자막을 선택한 뒤 싱크를 조절할 수 있습니다."); return }
+        if (!canAdjustSubtitleOffset()) { toast("텍스트 자막을 선택한 뒤 싱크를 조절할 수 있습니다."); return }
         AlertDialog.Builder(this).setTitle("자막 싱크: ${String.format(Locale.KOREAN, "%+.1f", subtitleOffsetMs / 1000.0)}초")
             .setItems(arrayOf("0.5초 앞당기기", "0.5초 늦추기", "기본값")) { _, index ->
                 subtitleOffsetMs = when (index) { 0 -> subtitleOffsetMs + 500; 1 -> subtitleOffsetMs - 500; else -> 0 }
@@ -5470,7 +5537,7 @@ class NativePlayerActivity : AppCompatActivity() {
                     preparedNext = preparedNext.copy(resumeMs = 0, navigationQuery = previous.spec.navigationQuery,
                         multipartAutoResume = true)
                     preparedNext = applyPlaybackNetworkQuality(preparedNext, currentPlaybackNetwork(this@NativePlayerActivity), previous.spec) { source, height, position ->
-                        client.convertPlayback(source, height, position).also(::rememberHlsTransport)
+                        client.convertInitialPlayback(source, height, position).also(::rememberHlsTransport)
                     }
                     client.preparePlaybackTransport(preparedNext).also(::rememberHlsTransport)
                 }
@@ -5579,7 +5646,7 @@ class NativePlayerActivity : AppCompatActivity() {
                     var preparedNext = client.playback(target, deferSubtitles = true, deferHlsTransport = true)
                         .copy(resumeMs = 0, navigationQuery = previous.spec.navigationQuery)
                     preparedNext = applyPlaybackNetworkQuality(preparedNext, currentPlaybackNetwork(this@NativePlayerActivity), previous.spec) { source, height, position ->
-                        client.convertPlayback(source, height, position).also(::rememberHlsTransport)
+                        client.convertInitialPlayback(source, height, position).also(::rememberHlsTransport)
                     }
                     client.preparePlaybackTransport(preparedNext).also(::rememberHlsTransport)
                 }
@@ -5692,6 +5759,10 @@ class NativePlayerActivity : AppCompatActivity() {
     }
 
     private fun releasePlayer() {
+        if (::spec.isInitialized && spec.isHlsConversion) {
+            subtitleJob?.cancel()
+            subtitleSelectionRevision++
+        }
         pendingAudioNotice = null
         engineChoiceDialog?.dismiss()
         engineChoiceDialog = null
@@ -5840,6 +5911,7 @@ class NativePlayerActivity : AppCompatActivity() {
             suspendedAudioStreamIndex = if (spec.isServerConversion) spec.selectedAudioStreamIndex else
                 player?.selectedAudioStreamIndex() ?: spec.selectedAudioStreamIndex
             needsForegroundReconnect = true
+            convertedSubtitleLoad.clear()
             presenceLifecycle.close(endSession = false)
             releasePlayer()
             prepared = false

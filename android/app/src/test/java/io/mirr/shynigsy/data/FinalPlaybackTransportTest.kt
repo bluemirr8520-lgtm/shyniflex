@@ -26,6 +26,12 @@ class FinalPlaybackTransportTest {
     private val createEntered = CountDownLatch(1)
     private val deleted = CountDownLatch(1)
     private var hlsStatus = 200
+    private var eac3SingleStream = false
+    private var uhdAudioBitrate: Int? = null
+    private var ticketMode = "video"
+    private var textRendition = false
+    private var rejectText = false
+    private val decisions = CopyOnWriteArrayList<JSONObject>()
     private var rejectSubtitleReads = false
     private fun json(value: String) = MockResponse().setBody(value).setHeader("Content-Type", "application/json")
 
@@ -36,11 +42,38 @@ class FinalPlaybackTransportTest {
                 requests += request
                 return when (val path = request.requestUrl!!.encodedPath) {
                     "/spoiler/client/unlock" -> json("""{"token":"spc_fixture-grant","expires_in":1800}""")
-                    "/playback/decision" -> json("""{"selected":{"part_id":90,"duration_ms":120000},"library_view_id":8,"view_item_id":501,"playback_context_token":"context","decision":"video_transcode","selected_audio_stream_index":2,"transcode":{"mode":"video","max_height":1080,"audio_stream_index":2}}""")
-                    "/playback/transcode-ticket/90" -> json("""{"ticket":"transcode-ticket","library_view_id":8,"view_item_id":501,"part_id":90}""")
+                    "/playback/decision" -> {
+                        val body = JSONObject(request.body.clone().readUtf8())
+                        decisions += body
+                        if (!eac3SingleStream) json("""{"selected":{"part_id":90,"duration_ms":120000},"library_view_id":8,"view_item_id":501,"playback_context_token":"context","decision":"video_transcode","selected_audio_stream_index":2,"transcode":{"mode":"video","max_height":1080,"audio_stream_index":2}}""")
+                        else if (body.getString("client_session_id") != decisions.first().getString("client_session_id"))
+                            json("""{"detail":"stream limit"}""").setResponseCode(403)
+                        else if (uhdAudioBitrate != null && body.has("max_video_height"))
+                            json("""{"decision":"unsupported","selected":null,"reasons":["no_playable_candidate"]}""")
+                        else if (uhdAudioBitrate != null) json("""{
+                            "selected":{"part_id":90,"duration_ms":120000,"audio_codec":"eac3","audio_bitrate_bps":$uhdAudioBitrate,
+                                "resolution":"3840x2160","video_codec":"hevc","hdr_format":"DoVi/HDR10"},
+                            "library_view_id":8,"view_item_id":501,"playback_context_token":"context",
+                            "subtitle":{"id":4,"source":"embedded","lang_code":"ko","stream_index":19,"format":"srt"},
+                            "playback_source":{"status":"proxy","url":"/stream/90?ticket=original","stream_ticket":"original","headers":{}},
+                            "decision":"direct_play","selected_audio_stream_index":2}""")
+                        else if (!body.has("max_video_height")) json("""{
+                            "selected":{"part_id":90,"duration_ms":120000,"audio_codec":"eac3"},
+                            "library_view_id":8,"view_item_id":501,"playback_context_token":"context",
+                            "decision":"direct_play","selected_audio_stream_index":2}""")
+                        else json("""{
+                            "selected":{"part_id":90,"duration_ms":120000,"audio_codec":"eac3"},
+                            "library_view_id":8,"view_item_id":501,"playback_context_token":"fresh-aac-context",
+                            "decision":"video_transcode","selected_audio_stream_index":2,
+                            "transcode":{"mode":"video","max_height":480,"audio_stream_index":2},
+                            "playback_info":{"playback_method":"video_transcode","is_transcoding":true,
+                                "audio":{"source_codec":"eac3","output_codec":"aac"}}}""")
+                    }
+                    "/playback/transcode-ticket/90" -> json("""{"ticket":"transcode-ticket","mode":"$ticketMode","library_view_id":8,"view_item_id":501,"part_id":90}""")
                     "/stream-ticket/90" -> if (rejectSubtitleReads) MockResponse().setResponseCode(503)
                         else json("""{"ticket":"original-ticket","library_view_id":8,"view_item_id":501,"part_id":90}""")
                     "/subtitles/90" -> if (rejectSubtitleReads) MockResponse().setResponseCode(503)
+                        else if (textRendition) json("""[{"id":4,"source":"embedded","lang_code":"ko","format":"srt","stream_index":19,"playable":true}]""")
                         else json("""[{"id":4,"source":"embedded","format":"ass","stream_index":3,"playable":true}]""")
                     "/playback/progress" -> json("""{"23":{"position_ms":65000,"duration_ms":120000}}""")
                     "/transcode/90/hls" -> {
@@ -48,6 +81,10 @@ class FinalPlaybackTransportTest {
                         createEntered.countDown()
                         createBarrier?.await(8, TimeUnit.SECONDS)
                         if (hlsStatus != 200) MockResponse().setResponseCode(hlsStatus)
+                        else if (rejectText && request.requestUrl!!.queryParameter("subtitle_id") != null)
+                            json("""{"detail":"선택한 자막이 이 재생 버전에 없습니다"}""").setResponseCode(400)
+                        else if (textRendition && request.requestUrl!!.queryParameter("subtitle_id") == "4")
+                            json("""{"session_id":"$id","playlist":"/transcode/hls/$id/master.m3u8","start_ms":65000,"segment_format":"mpegts","subtitle_included":true}""")
                         else json(JSONObject().put("session_id", id).put("playlist", "/transcode/hls/$id/index.m3u8")
                             .put("start_ms", request.requestUrl!!.queryParameter("start_ms")!!.toLong())
                             .put("segment_format", "mpegts").toString())
@@ -86,12 +123,13 @@ class FinalPlaybackTransportTest {
         rejectSubtitleReads = true
         val selected = pending().copy(resumeMs = 0)
         val quality = applyPlaybackNetworkQuality(selected, PlaybackNetwork.CELLULAR) { source, height, position ->
-            client.convertPlayback(source, height, position)
+            client.convertInitialPlayback(source, height, position)
         }
         val ready = client.preparePlaybackTransport(quality)
         assertEquals(1, created.get())
         val request = creates().single().requestUrl!!
         assertEquals("480", request.queryParameter("max_height"))
+        assertEquals(selected.sessionId, ready.sessionId)
         assertEquals("0", request.queryParameter("start_ms"))
         assertEquals(ready.sessionId, request.queryParameter("client_session_id"))
         assertTrue(ready.subtitlesPending)
@@ -104,11 +142,163 @@ class FinalPlaybackTransportTest {
         assertEquals(2, subtitleReads().size)
     }
 
+    @Test fun eac3ConversionFitsOneStreamReservationAndKeepsTheFreshAudioGrant() = runBlocking {
+        eac3SingleStream = true
+        val selected = pending()
+        val quality = applyPlaybackNetworkQuality(selected, PlaybackNetwork.CELLULAR) { source, height, position ->
+            client.convertInitialPlayback(source, height, position)
+        }
+        val ready = client.preparePlaybackTransport(quality)
+        assertEquals(2, decisions.size)
+        assertEquals(480, decisions.last().getInt("max_video_height"))
+        assertEquals(listOf(selected.sessionId, selected.sessionId), decisions.map { it.getString("client_session_id") })
+        assertTrue(ready.aacConversionContext)
+        assertEquals("fresh-aac-context", ready.progressToken)
+        val ticket = requests.single { it.requestUrl!!.encodedPath == "/playback/transcode-ticket/90" }
+        assertEquals(ready.progressToken, ticket.requestUrl!!.queryParameter("playback_context_token"))
+        val hls = creates().single().requestUrl!!
+        assertEquals(selected.sessionId, hls.queryParameter("client_session_id"))
+        assertEquals(selected.sessionId, ready.sessionId)
+        assertEquals("65000", hls.queryParameter("start_ms"))
+        assertEquals("480", hls.queryParameter("max_height"))
+        assertEquals("2", hls.queryParameter("audio_stream_index"))
+    }
+
+    @Test fun cellularUhdEpisodeMintsOnlyTheVideoTicketBeforePlayback() = runBlocking {
+        eac3SingleStream = true
+        uhdAudioBitrate = 768_000
+        textRendition = true
+        val prepared = client.playback(item, 90, deferSubtitles = true, deferHlsTransport = true,
+            initialCellular480 = true)
+        assertEquals(480, prepared.conversionHeight)
+        assertNull(prepared.serverStreamTicket)
+        assertEquals(0, created.get())
+        val quality = applyPlaybackNetworkQuality(prepared, PlaybackNetwork.CELLULAR) { _, _, _ ->
+            error("Duplicate conversion")
+        }
+        val ready = client.preparePlaybackTransport(quality)
+        assertTrue(ready.isHlsConversion)
+        assertEquals(4, ready.hlsSubtitleId)
+        assertEquals(1, decisions.size)
+        assertEquals(1, requests.count { it.requestUrl!!.encodedPath == "/playback/transcode-ticket/90" })
+        val hls = creates().single().requestUrl!!
+        assertEquals("transcode-ticket", hls.queryParameter("ticket"))
+        assertEquals("2", hls.queryParameter("audio_stream_index"))
+        assertEquals("480", hls.queryParameter("max_height"))
+        assertEquals("65000", hls.queryParameter("start_ms"))
+        assertEquals(ready.sessionId, hls.queryParameter("client_session_id"))
+        assertTrue(subtitleReads().isEmpty())
+        val subtitle = client.playbackSubtitles(ready).single()
+        assertEquals("original-ticket", subtitle.url.toHttpUrl().queryParameter("ticket"))
+        assertEquals(1, requests.count { it.requestUrl!!.encodedPath == "/stream-ticket/90" })
+    }
+
+    @Test fun cellularUhdEpisodeRejectsUnverifiedTicketsAndCannotFallBackToOriginal() = runBlocking {
+        eac3SingleStream = true
+        uhdAudioBitrate = 768_000
+        ticketMode = "audio"
+        val error = runCatching {
+            client.playback(item, 90, deferSubtitles = true, deferHlsTransport = true, initialCellular480 = true)
+        }.exceptionOrNull()
+        assertEquals(403, (error as ApiException).status)
+        assertTrue(subtitleReads().isEmpty())
+        assertEquals(0, created.get())
+        ticketMode = "video"
+        decisions.clear()
+        val pending = client.playback(item, 90, deferSubtitles = true, deferHlsTransport = true, initialCellular480 = true)
+        hlsStatus = 404
+        assertTrue(runCatching { client.preparePlaybackTransport(pending) }.exceptionOrNull() is ApiException)
+        assertTrue(subtitleReads().isEmpty())
+    }
+
+    @Test fun uhdEac3UsesAuthorized480HlsWithTheOriginalClockEvenAfterSeeking() = runBlocking {
+        eac3SingleStream = true
+        uhdAudioBitrate = 768_000
+        val selected = pending()
+        val ready = applyPlaybackNetworkQuality(selected, PlaybackNetwork.CELLULAR, convert = client::convertInitialPlayback)
+        val next = client.seekHlsPlayback(PlaybackSpec.fromJson(ready.toJson()), 92_000L)
+        assertEquals(1, decisions.size)
+        assertEquals(2, created.get())
+        assertEquals(listOf("65000","92000"), creates().map { it.requestUrl!!.queryParameter("start_ms") })
+        for (req in creates()) {
+            assertEquals("480", req.requestUrl!!.queryParameter("max_height"))
+            assertEquals("2", req.requestUrl!!.queryParameter("audio_stream_index"))
+            assertEquals(selected.sessionId, req.requestUrl!!.queryParameter("client_session_id"))
+            assertEquals("transcode-ticket", req.requestUrl!!.queryParameter("ticket"))
+        }
+        assertTrue(next.isHlsConversion)
+        assertFalse(next.aacConversionContext)
+        assertEquals("external", client.playbackSubtitles(next).single().source)
+    }
+
+    @Test fun uhdAudioObservationCannotReplaceVideoAuthorizationOrEnableUnverifiedProgressive() = runBlocking {
+        eac3SingleStream = true
+        uhdAudioBitrate = 768_000
+        val source = pending()
+        ticketMode = "audio"
+        val error = runCatching { client.convertInitialPlayback(source, 480, 0) }.exceptionOrNull()
+        assertEquals(403, (error as ApiException).status)
+        assertEquals(0, created.get())
+        ticketMode = "video"
+        hlsStatus = 404
+        assertTrue(runCatching { client.convertInitialPlayback(source, 480, 0) }.exceptionOrNull() is ApiException)
+        assertEquals(1, created.get())
+    }
+
+    @Test fun separateRenditionUsesTheSubtitleIdNotTheStreamIndexAndKeepsNativeTextOff() = runBlocking {
+        eac3SingleStream = true
+        uhdAudioBitrate = 768_000
+        textRendition = true
+        val source = pending()
+        // An initial direct-play decision already has its stream ticket.
+        val initialReads = subtitleReads()
+        val ready = PlaybackSpec.fromJson(client.convertInitialPlayback(source, 480, 65_000).toJson())
+        assertEquals("4", creates().single().requestUrl!!.queryParameter("subtitle_id"))
+        assertEquals("false", creates().single().requestUrl!!.queryParameter("subtitle_default"))
+        assertEquals(initialReads, subtitleReads())
+        assertTrue(initialReads.none { it.requestUrl!!.encodedPath == "/subtitles/90" })
+        assertEquals(4, ready.hlsSubtitleId)
+        assertEquals("index.m3u8", ready.url.toHttpUrl().pathSegments.last())
+        val track = client.playbackSubtitles(ready).single()
+        val verified = ready.copy(subtitlesPending = false, subtitles = listOf(track))
+        val playlist = client.subtitlePreviewPlaylist(verified, track)!!
+        assertEquals("index_vtt.m3u8", playlist.pathSegments.last())
+        assertEquals("transcode-ticket", playlist.queryParameter("ticket"))
+        assertNull(client.subtitlePreviewPlaylist(ready, track))
+        assertNull(client.subtitlePreviewPlaylist(verified.copy(hlsSubtitleId = 7), track))
+        val other = ready.url.toHttpUrl().newBuilder().host("other.invalid").build()
+        assertNull(client.subtitlePreviewPlaylist(verified.copy(url = other.toString()), track))
+    }
+
+    @Test fun unavailableRenditionCanOnlyRetryVideoWithTheSame480Ticket() = runBlocking {
+        eac3SingleStream = true
+        uhdAudioBitrate = 768_000
+        rejectText = true
+        val ready = client.convertInitialPlayback(pending(), 480, 65_000)
+        assertEquals(2, creates().size)
+        assertNull(ready.hlsSubtitleId)
+        assertNull(creates().last().requestUrl!!.queryParameter("subtitle_id"))
+        assertEquals(creates().first().requestUrl!!.newBuilder().removeAllQueryParameters("subtitle_id")
+            .removeAllQueryParameters("subtitle_default").build(), creates().last().requestUrl)
+        hlsStatus = 403
+        assertEquals(403, (runCatching { client.seekHlsPlayback(ready, 76_000) }.exceptionOrNull() as ApiException).status)
+        assertEquals(3, creates().size)
+    }
+
+    @Test fun lowRateEac3StillRequiresAnExplicitAacDecision() = runBlocking {
+        eac3SingleStream = true
+        uhdAudioBitrate = 256_000
+        val source = pending()
+        assertTrue(runCatching { client.convertInitialPlayback(source, 480, 0) }.exceptionOrNull() is ApiException)
+        assertEquals(2, decisions.size)
+        assertEquals(0, created.get())
+    }
+
     @Test fun explicitOriginalWinsWithoutStartingAnUnusedEncoder() = runBlocking {
         val selected = pending()
         val previous = selected.copy(qualitySelectionExplicit = true, conversionHeight = null)
         val quality = applyPlaybackNetworkQuality(selected, PlaybackNetwork.CELLULAR, previous) { source, height, position ->
-            client.convertPlayback(source, height, position)
+            client.convertInitialPlayback(source, height, position)
         }
         val ready = client.preparePlaybackTransport(quality)
         assertFalse(ready.isServerConversion)

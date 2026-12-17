@@ -19,6 +19,8 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.Icon
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -90,7 +92,7 @@ private fun CinemaHeaderAction(icon: ImageVector, label: String, onClick: () -> 
     }
 }
 
-/** Page chrome uses the user's palette; selection is one short underline, never a filled tile. */
+/** Mobile navigation uses a single high-contrast selection on the page surface. */
 @Composable
 internal fun CinemaHomeBottomNavigation(
     homeSelected: Boolean,
@@ -105,13 +107,13 @@ internal fun CinemaHomeBottomNavigation(
 ) {
     Row(modifier.fillMaxWidth().background(MaterialTheme.colorScheme.background).navigationBarsPadding()
         .testTag("cinema-mobile-navigation"), horizontalArrangement = Arrangement.SpaceEvenly) {
-        CinemaNavigationItem("홈", cinemaIcon(CinemaGlyph.Home), homeSelected, onHome,
+        CinemaNavigationItem("홈", Icons.Rounded.Home, homeSelected, onHome,
             Modifier.weight(1f).testTag("cinema-mobile-home"))
-        CinemaNavigationItem("검색", cinemaIcon(CinemaGlyph.Search), searchSelected, onSearch,
-            Modifier.weight(1f).testTag("cinema-mobile-search"))
-        CinemaNavigationItem("라이브러리", cinemaIcon(CinemaGlyph.Library), librarySelected, onLibraries,
+        CinemaNavigationItem("라이브러리", Icons.Rounded.VideoLibrary, librarySelected, onLibraries,
             Modifier.weight(1f).testTag("cinema-mobile-libraries"))
-        CinemaNavigationItem("더보기", cinemaIcon(CinemaGlyph.More), moreSelected, onMore,
+        CinemaNavigationItem("검색", Icons.Rounded.Search, searchSelected, onSearch,
+            Modifier.weight(1f).testTag("cinema-mobile-search"))
+        CinemaNavigationItem("더보기", Icons.Rounded.Settings, moreSelected, onMore,
             Modifier.weight(1f).testTag("cinema-mobile-more"))
     }
 }
@@ -125,15 +127,13 @@ private fun CinemaNavigationItem(
     val pressed by interaction.collectIsPressedAsState()
     val colors = MaterialTheme.colorScheme
     val active = selected || focused || pressed
-    val foreground = if (active) colors.primary else colors.onSurfaceVariant
+    val foreground = if (active) colors.onBackground else colors.onSurfaceVariant.copy(alpha = .88f)
     Column(modifier.heightIn(min = 64.dp).semantics { this.selected = selected }
         .clickable(interactionSource = interaction, indication = null, role = Role.Tab, onClick = onClick)
-        .padding(horizontal = 8.dp, vertical = 7.dp),
-        horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(2.dp)) {
-        Icon(icon, null, Modifier.size(24.dp), tint = foreground)
-        Text(label, style = MaterialTheme.typography.labelMedium, color = foreground,
+        .padding(horizontal = 3.dp, vertical = 8.dp),
+        horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterVertically)) {
+        Icon(icon, null, Modifier.size(23.dp), tint = foreground)
+        Text(label, fontSize = 11.sp, lineHeight = 15.sp, fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal, color = foreground,
             maxLines = 1, overflow = TextOverflow.Ellipsis)
-        Box(Modifier.width(if (focused) 26.dp else 16.dp).height(2.dp)
-            .background(if (active) colors.primary else Color.Transparent))
     }
 }

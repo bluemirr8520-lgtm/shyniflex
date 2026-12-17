@@ -65,6 +65,32 @@ class CellularPlaybackConversionTest {
         }
     }
 
+    @Test fun expiredPlaylistPreparationCanContinueOnlyWithAnAuthorized480pStream() = runBlocking {
+        MockWebServer().use { server ->
+            server.start()
+            val client = ShyniClient(server.url("/").toString(), "fixture-account")
+            val original = PlaybackSpec("Fixture", server.url("/stream/90?ticket=old").toString(),
+                itemId = 23, libraryId = 8, partId = 90, viewItemId = 501, sessionId = "player",
+                progressToken = "fixture-context", resumeMs = 42_000, subtitlesPending = true,
+                sourceItem = MediaItem(23, 8, "Fixture", "movie", viewItemId = 501))
+            server.enqueue(MockResponse().setBody("""{"ticket":"video","library_view_id":8,"view_item_id":501}"""))
+            server.enqueue(MockResponse().setResponseCode(500)
+                .setBody("""{"detail":"ffmpeg가 HLS playlist를 준비하지 못했습니다"}"""))
+            val ready = applyPlaybackNetworkQuality(original, PlaybackNetwork.CELLULAR, convert = client::convertInitialPlayback)
+            assertFalse(ready.isHlsConversion)
+            assertTrue(ready.isServerConversion)
+            assertEquals(480, ready.conversionHeight)
+            assertEquals(42_000L, ready.streamStartPositionMs)
+            assertTrue(ready.subtitlesPending)
+            val url = ready.url.toHttpUrl()
+            assertEquals("/transcode/90", url.encodedPath)
+            assertEquals("480", url.queryParameter("max_height"))
+            assertEquals("video", url.queryParameter("ticket"))
+            assertEquals("player", url.queryParameter("client_session_id"))
+            assertEquals(2, server.requestCount)
+        }
+    }
+
     @Test fun mobileTranscodeRefusalDoesNotRequestAnOriginalTicket() = runBlocking {
         MockWebServer().use { server ->
             server.enqueue(MockResponse().setResponseCode(403).setBody("""{"detail":"denied"}"""))

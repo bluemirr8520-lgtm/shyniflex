@@ -5,6 +5,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.suspendCancellableCoroutine
 import okhttp3.Call
 import okhttp3.Callback
+import okhttp3.HttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
@@ -30,7 +31,13 @@ internal class SubtitleLoader(
                 val metadataHeaders = track.headers.filterKeys {
                     !it.equals("Authorization", ignoreCase = true) && !it.equals("Cookie", ignoreCase = true)
                 }
-                return fetch(url, metadataHeaders + headersFor(url))
+                val request = Request.Builder().url(url).apply {
+                    (metadataHeaders + headersFor(url)).forEach { (name, value) -> header(name, value) }
+                }.build()
+                return fetch(request, 8L * 1024 * 1024) { bytes ->
+                    parseManualSubtitleCues(decodeSubtitleBytes(bytes))
+                        .takeIf { it.isNotEmpty() } ?: throw SubtitleLoadException(empty = true)
+                }
             } catch (cancel: CancellationException) {
                 throw cancel
             } catch (error: Exception) {
@@ -40,12 +47,17 @@ internal class SubtitleLoader(
         throw failure ?: SubtitleLoadException()
     }
 
-    private suspend fun fetch(url: String, headers: Map<String, String>): List<ManualSubtitleCue> =
+    /** The HLS ticket is the only credential. Never attach account or subtitle headers. */
+    internal suspend fun previewText(url: HttpUrl): String =
+        fetch(Request.Builder().url(url).build(),
+            if (url.encodedPath.endsWith(".m3u8")) 2L * 1024 * 1024 else 64L * 1024, preview = true) {
+            it.toString(Charsets.UTF_8).removePrefix("\uFEFF")
+        }
+
+    private suspend fun <T> fetch(request: Request, limit: Long, preview: Boolean = false, parse: (ByteArray) -> T): T =
         suspendCancellableCoroutine { continuation ->
-            val request = Request.Builder().url(url).apply {
-                headers.forEach { (name, value) -> header(name, value) }
-            }.build()
             val call = http.newCall(request)
+            if (preview) call.timeout().timeout(3, TimeUnit.SECONDS)
             continuation.invokeOnCancellation { call.cancel() }
             call.enqueue(object : Callback {
                 override fun onFailure(call: Call, error: IOException) {
@@ -57,17 +69,14 @@ internal class SubtitleLoader(
                         val cues = response.use {
                             if (!it.isSuccessful) throw SubtitleLoadException(status = it.code)
                             val body = it.body ?: throw SubtitleLoadException(empty = true)
-                            val limit = 8L * 1024 * 1024
                             if (body.contentLength() > limit) throw SubtitleLoadException()
                             val buffer = okio.Buffer()
                             val source = body.source()
-                            while (source.read(buffer, 65_536) >= 0) {
+                            while (source.read(buffer, minOf(65_536L, limit + 1 - buffer.size)) >= 0) {
                                 if (buffer.size > limit) throw SubtitleLoadException()
                                 if (!continuation.isActive) return
                             }
-                            parseManualSubtitleCues(decodeSubtitleBytes(buffer.readByteArray()))
-                                .takeIf { parsed -> parsed.isNotEmpty() }
-                                ?: throw SubtitleLoadException(empty = true)
+                            parse(buffer.readByteArray())
                         }
                         if (continuation.isActive) continuation.resume(cues)
                     } catch (error: Exception) {

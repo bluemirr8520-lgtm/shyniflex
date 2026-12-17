@@ -4,6 +4,7 @@ import android.content.Context
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import kotlinx.coroutines.CancellationException
+import java.io.IOException
 import java.net.URI
 
 internal enum class PlaybackNetwork { CELLULAR, WIFI, OTHER, UNKNOWN }
@@ -79,8 +80,7 @@ internal suspend fun applyPlaybackNetworkQuality(
         throw cancel
     } catch (failure: Exception) {
         if (!explicit && network == PlaybackNetwork.CELLULAR && desiredHeight == 480) {
-            throw ApiException("모바일 데이터용 480p 변환을 준비하지 못했습니다. 서버의 변환 설정을 확인하거나 Wi-Fi에서 다시 재생해 주세요.",
-                (failure as? ApiException)?.status ?: 0)
+            throw mobileConversionFailure(failure)
         }
         throw failure
     }
@@ -88,4 +88,28 @@ internal suspend fun applyPlaybackNetworkQuality(
         throw ApiException("요청한 데이터 절약 화질을 확인하지 못했습니다. 다시 재생해 주세요.")
     }
     return converted.copy(qualitySelectionExplicit = explicit, navigationQuery = source.navigationQuery)
+}
+
+/** Never display a raw network exception or server response. They can contain signed URLs. */
+private fun mobileConversionFailure(error: Exception): ApiException {
+    val status = (error as? ApiException)?.status ?: 0
+    val reason = when {
+        status == 401 -> "로그인이 만료됐습니다. 다시 로그인해 주세요."
+        status == 403 && error.message?.startsWith("최대 동시 스트림 수") == true ->
+            "동시 재생 한도에 도달했습니다. 다른 재생을 종료한 뒤 다시 시도해 주세요."
+        status == 403 -> "서버가 재생 또는 변환 권한을 허용하지 않았습니다."
+        status == 408 || status == 504 || error is java.net.SocketTimeoutException ||
+            error.cause is java.net.SocketTimeoutException -> "변환 준비 시간이 초과됐습니다. 잠시 후 다시 시도해 주세요."
+        status == 429 -> "서버 요청이 많습니다. 잠시 후 다시 시도해 주세요."
+        status == 503 && error.message?.contains("슬롯이 가득") == true ->
+            "서버가 다른 영상을 변환 중입니다. 잠시 후 다시 시도해 주세요."
+        status == 400 && error.message?.contains("HDR 톤매핑") == true -> "서버가 이 영상의 HDR 변환을 지원하지 않습니다."
+        status in 500..599 -> "서버가 지금 변환을 시작할 수 없습니다. 서버의 변환 상태를 확인해 주세요."
+        status != 0 -> "서버가 변환 요청을 처리하지 못했습니다."
+        error is IOException || error.cause is IOException -> "서버와 통신하지 못했습니다. 데이터 연결을 확인해 주세요."
+        error.message?.contains("AAC") == true -> "선택한 음성을 AAC로 변환할 수 있는지 확인하지 못했습니다."
+        else -> "서버에서 이 파일의 변환을 확인하지 못했습니다. 다른 버전이 있다면 선택해 주세요."
+    }
+    val code = if (status in 400..599) " (HTTP $status)" else ""
+    return ApiException("모바일 데이터 480p · $reason$code", status).apply { initCause(error) }
 }

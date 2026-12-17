@@ -71,4 +71,31 @@ class DeferredSubtitleSelectionTest {
             assertFalse(sameDeferredSubtitleSource(pending, changed))
         }
     }
+
+    @Test fun convertedEmbeddedTrackKeepsItsIdButUsesFreshExternalUrl() {
+        val original = korean.copy(source = "embedded", streamIndex = 4, url = "https://test.invalid/old")
+        val converted = spec.copy(conversionHeight = 480, subtitles = listOf(korean.copy(id = 8), korean))
+        assertEquals(korean, convertedSubtitleSelection(converted, original, null, samePart = true, manual = true))
+        assertEquals(korean, deferredSubtitleSelection(converted, null, original, true, true, false, true, samePart = true))
+        assertEquals(8, convertedSubtitleSelection(converted, original, null, samePart = false, manual = true)?.id)
+    }
+
+    @Test fun convertedManualNativeSelectionSurvivesDelayedServerListUnlessUserChangesIt() {
+        val converted = spec.copy(conversionHeight = 480, hlsMode = "video", hlsSessionId = "a".repeat(32),
+            streamStartPositionMs = 42_000, selectedSubtitleId = korean.id)
+        val native = PlaybackTrackPreference("eng", "English")
+        assertEquals(english, convertedSubtitleSelection(converted, null, native, true, true))
+        assertEquals(english, deferredSubtitleSelection(converted, null, null, true, true, false, true, native))
+        assertNull(deferredSubtitleSelection(converted, null, null, false, true, false, true, native))
+        assertNull(deferredSubtitleSelection(converted, null, null, true, true, false, false, native))
+        assertNull(convertedSubtitleSelection(converted, null, PlaybackTrackPreference("fr", null), true, true))
+        assertEquals(korean, convertedSubtitleSelection(converted, null, null, true, false))
+    }
+
+    @Test fun originalClockReceivesOffsetOnceAndDelayedFirstCueStaysHidden() {
+        assertEquals(42_500L, subtitleSourceTimeMs(42_000, 500))
+        assertEquals(41_500L, subtitleSourceTimeMs(42_000, -500))
+        assertNull(subtitleSourceTimeMs(300, -500))
+        assertEquals(0L, subtitleSourceTimeMs(500, -500))
+    }
 }

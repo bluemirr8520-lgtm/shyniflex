@@ -2226,8 +2226,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         if (!current() || active.token != account) return
         val preparedSessions = mutableListOf<PlaybackSpec>()
         var publishedSessionId: String? = null
+        val cellularEpisode = item.type == "episode" &&
+            currentPlaybackNetwork(getApplication()) == PlaybackNetwork.CELLULAR
         suspend fun prepare(part: Int?): PlaybackSpec = active.playback(item, part, deferSubtitles = true,
-            deferHlsTransport = true).also { preparedSessions += it }
+            deferHlsTransport = true, initialCellular480 = cellularEpisode).also { preparedSessions += it }
         try {
             var resolved = prepare(partId)
             currentCoroutineContext().ensureActive()
@@ -2343,7 +2345,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 resumeMs = if (startOver) 0 else resolved.resumeMs,
                 multipartAutoResume = item.type == "movie" && !startOver && !explicitFile && item.navigationPartId == null)
             val quality = applyPlaybackNetworkQuality(prepared, currentPlaybackNetwork(getApplication())) { source, height, position ->
-                active.convertPlayback(source, height, position).also { preparedSessions += it }
+                active.convertInitialPlayback(source, height, position).also { preparedSessions += it }
             }
             currentCoroutineContext().ensureActive()
             if (!current() || active.token != account) return

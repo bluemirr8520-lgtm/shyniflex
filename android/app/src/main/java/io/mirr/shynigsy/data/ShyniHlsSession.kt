@@ -9,7 +9,8 @@ import org.json.JSONObject
 internal val SHYNI_HLS_VIDEO_MODES = setOf("video", "audio", "remux")
 internal fun validShyniHlsSessionId(value: String?): Boolean = value?.matches(Regex("[0-9a-f]{32}")) == true
 
-internal data class ShyniHlsSession(val id: String, val url: String, val startMs: Long, val segmentFormat: String, val idleTtlSeconds: Int)
+internal data class ShyniHlsSession(val id: String, val url: String, val startMs: Long, val segmentFormat: String,
+    val idleTtlSeconds: Int, val subtitleId: Int? = null)
 
 /** Never serialized: the account/PIN grant which authorized the ticket remains bound to its creator. */
 class PendingHlsTransport internal constructor(
@@ -31,7 +32,8 @@ class PendingHlsTransport internal constructor(
 }
 
 /** Server paths are validated before attaching the ticket; a response cannot choose another origin. */
-internal fun parseShyniHlsSession(response: JSONObject, origin: HttpUrl, ticket: String, expectedStartMs: Long): ShyniHlsSession {
+internal fun parseShyniHlsSession(response: JSONObject, origin: HttpUrl, ticket: String, expectedStartMs: Long,
+    requestedSubtitleId: Int? = null): ShyniHlsSession {
     val id = response.opt("session_id") as? String
     if (!validShyniHlsSessionId(id)) throw ApiException("HLS 재생 세션 정보를 확인할 수 없습니다.")
     val playlist = response.opt("playlist") as? String
@@ -49,7 +51,13 @@ internal fun parseShyniHlsSession(response: JSONObject, origin: HttpUrl, ticket:
     val ttl = (response.opt("idle_ttl_sec") as? Number)?.let { raw ->
         raw.toInt().takeIf { it in 1..86_400 && raw.toDouble() == it.toDouble() }
     } ?: 90
-    return ShyniHlsSession(id!!, resolved.newBuilder().addQueryParameter("ticket", ticket).build().toString(), start!!, format!!, ttl)
+    // The app owns subtitle rendering. Keep the two players on the video playlist
+    // so neither can auto-select a second, unstyled copy of the WebVTT track.
+    val subtitleId = requestedSubtitleId?.takeIf { it > 0 && response.opt("subtitle_included") == true &&
+        resolved.encodedPath == "/transcode/hls/$id/master.m3u8" }
+    val video = resolved.newBuilder().addQueryParameter("ticket", ticket)
+    if (subtitleId != null) video.encodedPath("/transcode/hls/$id/index.m3u8")
+    return ShyniHlsSession(id!!, video.build().toString(), start!!, format!!, ttl, subtitleId)
 }
 
 /** A control request can only address the exact returned session, with its original scoped ticket. */

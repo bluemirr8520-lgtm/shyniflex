@@ -104,6 +104,20 @@ class PlaybackNetworkQualityTest {
         }.exceptionOrNull() is ApiException)
     }
 
+    @Test fun mobileFailuresKeepStatusAndCauseWithoutLeakingServerDetails() = runBlocking {
+        for ((status, hint) in listOf(401 to "로그인", 403 to "권한", 504 to "시간", 503 to "변환 상태")) {
+            val original = ApiException("https://private.invalid/?ticket=secret", status)
+            val error = runCatching {
+                applyPlaybackNetworkQuality(stream(), PlaybackNetwork.CELLULAR) { _, _, _ -> throw original }
+            }.exceptionOrNull() as ApiException
+            assertEquals(status, error.status)
+            assertSame(original, error.cause)
+            assertTrue(error.message!!.contains(hint))
+            assertTrue(error.message!!.contains("HTTP $status"))
+            assertFalse(error.message!!.contains("secret"))
+        }
+    }
+
     @Test fun cancellationIsNotTurnedIntoAUserError() = runBlocking {
         val cancel = CancellationException("cancel")
         val result = runCatching {

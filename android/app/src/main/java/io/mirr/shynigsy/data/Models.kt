@@ -212,6 +212,8 @@ data class PlaybackSpec(
     val selectedAudioStreamOrdinal: Int? = null,
     val selectedAudioLanguage: String? = null,
     val selectedSubtitleId: Int? = null,
+    /** Server's embedded text choice, usable before the optional track list arrives. */
+    val embeddedTextHint: Int? = null,
     val requestedPartId: Int? = null,
     val conversionHeight: Int? = null,
     val streamStartPositionMs: Long = 0,
@@ -226,6 +228,8 @@ data class PlaybackSpec(
     /** Format observations for the exact part selected by playback/decision. */
     val sourceContainer: String? = null,
     val sourceVideoCodec: String? = null,
+    /** Source audio observation only. The video ticket still authorizes every HLS start. */
+    val uhdDataSaverAudioIndex: Int? = null,
     /** Authenticated server progress snapshot; null means the server state is unknown. */
     val multipartServerRevision: String? = null,
     val multipartServerPartId: Int? = null,
@@ -234,6 +238,8 @@ data class PlaybackSpec(
     /** A manual quality choice, including original/null, survives player navigation. */
     val qualitySelectionExplicit: Boolean = false,
     val hlsSessionId: String? = null,
+    /** Only set when this HLS session confirmed a separate WebVTT rendition. */
+    val hlsSubtitleId: Int? = null,
     val hlsMode: String? = null,
     val hlsSegmentFormat: String? = null,
     val hlsIdleTtlSeconds: Int = 90,
@@ -279,6 +285,7 @@ data class PlaybackSpec(
         put("selectedAudioStreamOrdinal", selectedAudioStreamOrdinal)
         put("selectedAudioLanguage", selectedAudioLanguage)
         put("selectedSubtitleId", selectedSubtitleId)
+        put("embeddedTextHint", embeddedTextHint); put("hlsSubtitleId", hlsSubtitleId)
         put("requestedPartId", requestedPartId)
         put("conversionHeight", conversionHeight); put("streamStartPositionMs", streamStartPositionMs)
         put("sourceItem", sourceItem?.asJson()); put("navigationQuery", navigationQuery)
@@ -286,6 +293,7 @@ data class PlaybackSpec(
         put("selectedAudioCodec", selectedAudioCodec); put("aacConversionContext", aacConversionContext)
         put("subtitlesPending", subtitlesPending)
         put("sourceContainer", sourceContainer); put("sourceVideoCodec", sourceVideoCodec)
+        put("uhdDataSaverAudioIndex", uhdDataSaverAudioIndex)
         put("multipartServerRevision", multipartServerRevision)
         put("multipartServerPartId", multipartServerPartId)
         put("multipartAutoResume", multipartAutoResume)
@@ -324,6 +332,8 @@ data class PlaybackSpec(
                 selectedAudioStreamOrdinal = json.indexOrNull("selectedAudioStreamOrdinal"),
                 selectedAudioLanguage = json.stringOrNull("selectedAudioLanguage"),
                 selectedSubtitleId = json.intOrNull("selectedSubtitleId"),
+                embeddedTextHint = json.intOrNull("embeddedTextHint")?.takeIf { it > 0 },
+                hlsSubtitleId = json.intOrNull("hlsSubtitleId")?.takeIf { it > 0 },
                 requestedPartId = json.intOrNull("requestedPartId"),
                 conversionHeight = json.intOrNull("conversionHeight"),
                 streamStartPositionMs = json.optLong("streamStartPositionMs").coerceAtLeast(0),
@@ -335,6 +345,7 @@ data class PlaybackSpec(
                 subtitlesPending = json.opt("subtitlesPending") == true,
                 sourceContainer = json.stringOrNull("sourceContainer"),
                 sourceVideoCodec = json.stringOrNull("sourceVideoCodec"),
+                uhdDataSaverAudioIndex = json.indexOrNull("uhdDataSaverAudioIndex"),
                 multipartServerRevision = json.stringOrNull("multipartServerRevision"),
                 multipartServerPartId = json.intOrNull("multipartServerPartId"),
                 multipartAutoResume = json.optBoolean("multipartAutoResume"),

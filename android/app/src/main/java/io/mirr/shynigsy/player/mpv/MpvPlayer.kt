@@ -1181,7 +1181,7 @@ class MpvPlayer(
         val scheme = item?.localConfiguration?.uri?.scheme
         val eligible = loaded && nativeFirstFrameSeen && requestedPlay && !focusSuppressed &&
             !readiness.restartPending && !stopRequested && failure == null && status != Player.STATE_ENDED &&
-            !isServerConverted && (scheme == "https" || scheme == "http") &&
+            (!isServerConverted || hlsTimeline != null) && (scheme == "https" || scheme == "http") &&
             MPVLib.getPropertyBoolean("seeking") == false && MPVLib.getPropertyBoolean("eof-reached") == false
         rebufferPolicy.observe(SystemClock.elapsedRealtime(), cachePaused, eligible,
             progressing = eligible && readiness.ready && !nativePaused)?.let {

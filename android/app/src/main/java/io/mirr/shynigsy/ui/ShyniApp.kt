@@ -232,22 +232,18 @@ fun ShyniApp(
     MaterialTheme(colorScheme = MaterialTheme.colorScheme, typography = CompactTypography, shapes = CompactShapes) {
         Scaffold(
             containerColor = AppBackground,
-            contentWindowInsets = if (mobileDetail) WindowInsets(0, 0, 0, 0)
+            contentWindowInsets = if (mobileDetail || (state.loggedIn && !tv && state.library == null &&
+                !state.searchOpen && completedEpisodePending == null)) WindowInsets(0, 0, 0, 0)
                 else androidx.compose.material3.ScaffoldDefaults.contentWindowInsets,
             topBar = {
                 if (state.loggedIn && completedEpisodePending == null && !mobileDetail) {
-                    // The home hero owns its transparent cinema header on phones.
-                    if (tv || detail != null || state.library != null || state.searchOpen) {
-                    Column(Modifier.statusBarsPadding()) {
-                    if (!tv) Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Text(detail?.item?.title ?: state.library?.title ?: if (state.searchOpen) "검색" else "shyniflex", Modifier.weight(1f).padding(start = 8.dp),
-                            style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    }
-                    else if (detail != null || state.library != null || state.searchOpen) TvHeader(
-                        title = detail?.item?.title ?: state.library?.title ?: "검색",
-                        onHome = if (state.library != null) viewModel::openHome else null,
-                    )
-                    }
+                    if (detail != null || state.library != null || state.searchOpen) {
+                        if (tv) Column(Modifier.statusBarsPadding()) {
+                            TvHeader(title = detail?.item?.title ?: state.library?.title ?: "검색",
+                                onHome = if (state.library != null) viewModel::openHome else null)
+                        } else PlezyBrowseHeader(if (state.searchOpen) "검색" else state.library?.title.orEmpty(),
+                            viewModel::back, if (state.searchOpen) null else ({ libraryPickerOpen = true }),
+                            viewModel::refresh)
                     }
                 } else if (!state.loggedIn && !state.restoringSession)
                 AppHeader(
@@ -327,7 +323,22 @@ fun ShyniApp(
                             when {
                                 detail != null -> TvDetail(state, viewModel, onWatchOptions)
                                 state.searchOpen -> GlobalSearchScreen(state, viewModel, onWatchOptions)
-                                state.library != null -> TvLibrary(state, viewModel, onWatchOptions)
+                                state.library != null -> if (tv) TvLibrary(state, viewModel, onWatchOptions)
+                                    else PlezyLibrary(state, viewModel, onWatchOptions)
+                                !tv -> PlezyHome(state, onResume = viewModel::playContinue, onOpen = viewModel::openItem,
+                                    onSelect = viewModel::selectContinueItem, onLibrary = viewModel::selectLibrary,
+                                    onWatch = onWatchOptions, refresh = viewModel::refresh,
+                                    retryContinue = viewModel::refresh, retryRecent = viewModel::retryRecentLibrary,
+                                    onAppearance = { appearanceOpen = true }, onMore = { mobileMoreOpen = true },
+                                    artwork = { item, url, modifier, hero ->
+                                        Poster(item, viewModel, modifier, imageUrl = url, transparentBackground = hero)
+                                    },
+                                    remainingCount = { item ->
+                                        androidx.compose.runtime.produceState<Int?>(null, item, state.seriesCountRevision) {
+                                            kotlinx.coroutines.delay(350)
+                                            value = viewModel.seriesUnwatchedCount(item)
+                                        }.value
+                                    })
                                 else -> TvHome(state, viewModel, onWatchOptions,
                                     onAppearance = { appearanceOpen = true },
                                     onSearch = viewModel::openSearch)

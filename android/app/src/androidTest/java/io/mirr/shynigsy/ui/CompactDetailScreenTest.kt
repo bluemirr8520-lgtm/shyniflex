@@ -97,17 +97,39 @@ class CompactDetailScreenTest {
         }
     }
 
+    @Test fun episodePlayButtonTargetsTheSelectedEpisodeAndRespectsBusyState() {
+        val busy = mutableStateOf(false)
+        var opened: MediaItem? = null
+        val plays = mutableListOf<Pair<MediaItem, Boolean>>()
+        val watched = episode.copy(id = 29, episodeNumber = 2, watched = true, resumeMs = 0)
+        render(series(listOf(episode, watched)), busy = busy, onOpen = { opened = it },
+            onPlay = { item, restart -> plays.add(item to restart) })
+        screen.onNodeWithTag("detail-episode-list").performClick()
+        for (item in listOf(episode, watched)) {
+            scrollToRow(item)
+            screen.onNodeWithTag("mobile-episode-play-${compactMediaIdentity(item)}").assertIsDisplayed().performClick()
+        }
+        screen.runOnIdle {
+            assertNull(opened)
+            assertEquals(listOf(episode to false, watched to true), plays)
+            busy.value = true
+        }
+        screen.onNodeWithTag("mobile-episode-play-${compactMediaIdentity(watched)}").assertIsNotEnabled()
+    }
+
     @Test fun seasonSelectorPreservesSpecialSeasonZeroAndBusyDisablesActions() {
         val busy = mutableStateOf(false)
         var selected: MediaItem? = null
         var opened: MediaItem? = null
         render(series().copy(selectedSeasonId = special.id), busy = busy,
             onSeason = { selected = it }, onOpen = { opened = it })
-        screen.onNodeWithTag("compact-seasons").performClick()
-        screen.onNodeWithTag(seasonTag(special)).assertIsSelected().performClick()
+        screen.onNodeWithTag("compact-detail").performScrollToNode(hasTestTag("compact-seasons"))
+        screen.onNodeWithTag(seasonTag(regular)).assertIsDisplayed()
+        screen.onNodeWithTag(seasonTag(special)).assertIsSelected().assertIsDisplayed().performClick()
         screen.runOnIdle { assertEquals(special, selected); assertNull(opened); busy.value = true }
         screen.waitForIdle()
-        screen.onNodeWithTag("compact-seasons").assertIsNotEnabled()
+        screen.onNodeWithTag(seasonTag(regular)).assertIsNotEnabled()
+        screen.onNodeWithTag(seasonTag(special)).assertIsNotEnabled()
         scrollToRow(episode)
         screen.onNodeWithTag(rowTag(episode)).assertIsNotEnabled()
     }
@@ -200,7 +222,10 @@ class CompactDetailScreenTest {
         saveScreenshot("compact-home-overview.png")
         val play = screen.onNodeWithTag("compact-detail-play").assertIsDisplayed().fetchSemanticsNode().boundsInRoot
         val full = screen.onNodeWithTag("compact-detail").fetchSemanticsNode().boundsInRoot
-        assertTrue("The primary action spans the content width", play.width > full.width * .85f)
+        val list = screen.onNodeWithTag("detail-episode-list").assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+        assertTrue("The play button shares its row with the episode shortcut",
+            play.width < full.width * .7f && play.right <= list.left && list.top < play.bottom && play.top < list.bottom)
+        screen.onNodeWithTag("compact-detail-play").assertTextEquals("S1E1")
         assertTrue("Summary follows playback", play.bottom <= summary.top)
         screen.onNodeWithTag("compact-detail-play").performClick()
         scrollToRow(episodes.first())
