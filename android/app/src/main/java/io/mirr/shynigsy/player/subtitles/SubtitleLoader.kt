@@ -1,6 +1,7 @@
 package io.mirr.shynigsy.player.subtitles
 
 import io.mirr.shynigsy.data.SubtitleTrack
+import io.mirr.shynigsy.data.isPlexExtractedText
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.suspendCancellableCoroutine
 import okhttp3.Call
@@ -30,7 +31,11 @@ internal class SubtitleLoader(
                 val metadataHeaders = track.headers.filterKeys {
                     !it.equals("Authorization", ignoreCase = true) && !it.equals("Cookie", ignoreCase = true)
                 }
-                return fetch(url, metadataHeaders + headersFor(url))
+                val headers = metadataHeaders + headersFor(url)
+                return fetch(url, if (track.isPlexExtractedText) headers + mapOf(
+                    "X-Plex-Platform" to "Generic", "X-Plex-Client-Profile-Name" to "Generic",
+                    "Accept" to "text/*, application/ttml+xml, */*", "Accept-Encoding" to "identity"
+                ) else headers)
             } catch (cancel: CancellationException) {
                 throw cancel
             } catch (error: Exception) {

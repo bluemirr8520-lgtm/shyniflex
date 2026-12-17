@@ -51,11 +51,23 @@ class PlexPlaybackPreparationTest {
             val source = server.takeRequest()
             val convert = server.takeRequest()
             assertEquals("/library/metadata/42", source.requestUrl!!.encodedPath)
+            assertEquals("Android", source.getHeader("X-Plex-Platform"))
             assertEquals("fixture-token", source.getHeader("X-Plex-Token"))
             assertEquals("/video/:/transcode/universal/decision", convert.requestUrl!!.encodedPath)
             assertEquals("fixture-token", convert.getHeader("X-Plex-Token"))
             assertEquals("854x480", convert.requestUrl!!.queryParameter("videoResolution"))
             assertEquals("1500", convert.requestUrl!!.queryParameter("maxVideoBitrate"))
+            assertEquals("Generic", convert.getHeader("X-Plex-Platform"))
+            val stream = spec.url.toHttpUrl()
+            assertEquals("/video/:/transcode/universal/start.mkv", stream.encodedPath)
+            assertEquals(convert.requestUrl!!.encodedQuery, stream.encodedQuery)
+            assertEquals("Generic", stream.queryParameter("X-Plex-Platform"))
+            assertEquals("Generic", stream.queryParameter("X-Plex-Client-Profile-Name"))
+            assertEquals("1", stream.queryParameter("hasMDE"))
+            assertEquals("0", stream.queryParameter("autoAdjustQuality"))
+            assertEquals("0", stream.queryParameter("directPlay"))
+            assertEquals("0", stream.queryParameter("directStream"))
+            assertNull(stream.queryParameter("X-Plex-Token"))
             assertEquals("65", convert.requestUrl!!.queryParameter("offset"))
             assertEquals("22", convert.requestUrl!!.queryParameter("audioStreamID"))
             assertEquals(spec.sessionId, convert.requestUrl!!.queryParameter("X-Plex-Session-Identifier"))
@@ -161,6 +173,38 @@ class PlexPlaybackPreparationTest {
             } }.exceptionOrNull()
             assertTrue(failure is CancellationException)
             assertEquals(1, server.requestCount)
+        }
+    }
+
+    @Test fun topLevelConversionDecisionIsAcceptedWithoutLooseningMetadataParsing() = runBlocking {
+        MockWebServer().use { server ->
+            server.enqueue(metadata())
+            server.enqueue(MockResponse().setBody("""{"transcodeDecisionCode":"1001"}"""))
+            val spec = client(server).preparePlayback(item, null, false, { PlaybackNetwork.CELLULAR })
+            assertEquals(480, spec.conversionHeight)
+            assertEquals(65_000L, spec.streamStartPositionMs)
+            assertEquals(2, server.requestCount)
+        }
+    }
+
+    @Test fun explicitDirectOnlyOrMalformedDecisionCannotBeOverriddenByAGenericSuccess() = runBlocking {
+        MockWebServer().use { server ->
+            val client = client(server)
+            val invalid = listOf(
+                """{"generalDecisionCode":1001,"transcodeDecisionCode":1000}""",
+                """{"generalDecisionCode":1001,"transcodeDecisionCode":"invalid"}""",
+                """{"transcodeDecisionCode":1001,"terminationCode":1}""",
+                """{"transcodeDecisionCode":1001,"mdeDecisionCode":2000}""",
+                """{"MediaContainer":{},"transcodeDecisionCode":1001}""",
+                """{}""",
+            )
+            for (body in invalid) {
+                server.enqueue(metadata())
+                server.enqueue(MockResponse().setBody(body))
+                val failure = runCatching { client.preparePlayback(item, null, false, { PlaybackNetwork.CELLULAR }) }.exceptionOrNull()
+                assertTrue(body, failure is ApiException)
+            }
+            assertEquals(2 * invalid.size, server.requestCount)
         }
     }
 

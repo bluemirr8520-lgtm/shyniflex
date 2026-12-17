@@ -46,6 +46,8 @@ import io.mirr.shynigsy.player.mpvSelectedEmbeddedTextMatches
 import java.io.File
 import java.util.Locale
 
+internal fun mpvSubtitleDelaySeconds(offsetMs: Long) = offsetMs / -1_000.0
+
 /** Media3 controls and gestures backed entirely by the bundled libmpv decoder. */
 @UnstableApi
 class MpvPlayer(
@@ -174,6 +176,16 @@ class MpvPlayer(
      * is required. Hosts must post a handoff instead of releasing in this callback. */
     var onNativeHeadersReady: (() -> Unit)? = null
 
+    private var subtitleDelaySeconds = 0.0
+
+    /** A positive app offset advances cues, whereas a positive MPV delay postpones them. */
+    fun setSubtitleOffsetMs(offsetMs: Long) {
+        check(Looper.myLooper() == Looper.getMainLooper())
+        if (released) return
+        subtitleDelaySeconds = mpvSubtitleDelaySeconds(offsetMs)
+        if (alive) MPVLib.setPropertyDouble("sub-delay", subtitleDelaySeconds)
+    }
+
     /** Hides glyphs only; the subtitle decoder and sub-text observation stay active. */
     var nativeSubtitleVisibility: Boolean = true
         set(value) {
@@ -251,7 +263,7 @@ class MpvPlayer(
                 "audio-pitch-correction" to "yes", "tls-verify" to "yes", "tls-ca-file" to ca.path,
                 "rebase-start-time" to "yes",
                 "network-timeout" to "20", "sub-ass-override" to "no", "embeddedfonts" to "yes",
-                "sub-auto" to "no", "sub-codepage" to "auto", "input-default-bindings" to "no",
+                "sub-auto" to "no", "sub-delay" to "0", "sub-codepage" to "auto", "input-default-bindings" to "no",
                 "input-vo-keyboard" to "no", "osc" to "no", "osd-level" to "0",
                 "gpu-shader-cache-dir" to File(app.cacheDir, "mpv-shaders").apply { mkdirs() }.path
             )
@@ -779,6 +791,7 @@ class MpvPlayer(
                 updatePlaybackReadiness()
                 synchronizeNativePosition()
                 refreshTracks(); applyTrackPreferences(selection); updateVideoSize()
+                MPVLib.setPropertyDouble("sub-delay", subtitleDelaySeconds)
                 MPVLib.setPropertyBoolean("sub-visibility", nativeSubtitleVisibility)
                 setText(MPVLib.getPropertyString("sub-text").orEmpty())
                 reconcileNativeEof()

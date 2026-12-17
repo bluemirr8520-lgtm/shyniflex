@@ -19,6 +19,11 @@ internal enum class CinemaStyle(
     }
 }
 
+internal val MobileCinemaBackground = 0xFF0D0F11.toInt()
+
+internal fun CinemaStyle.defaultBackground(television: Boolean): Int =
+    if (this == CinemaStyle.CINEMA && !television) MobileCinemaBackground else defaultBackgroundArgb
+
 internal val LocalCinemaStyle = staticCompositionLocalOf { CinemaStyle.CINEMA }
 
 internal data class CinemaStyleController(
@@ -78,6 +83,9 @@ internal class CinemaAppearancePreferences(val preferences: SharedPreferences) {
 
     fun ownsKey(key: String?): Boolean = key == STYLE_KEY || key == LEGACY_COLOR ||
         CinemaStyle.entries.any { colorKey(it) == key }
+
+    fun hasSavedBackground(style: CinemaStyle): Boolean = preferences.contains(colorKey(style)) ||
+        (style == CinemaStyle.CINEMA && preferences.contains(LEGACY_COLOR))
 
     private fun readInt(key: String, default: Int): Int =
         runCatching { preferences.getInt(key, default) }.getOrDefault(default) or 0xFF000000.toInt()

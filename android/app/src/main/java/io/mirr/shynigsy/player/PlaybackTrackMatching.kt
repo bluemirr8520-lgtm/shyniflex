@@ -1,10 +1,37 @@
 package io.mirr.shynigsy.player
 
+import io.mirr.shynigsy.data.PlaybackSpec
 import io.mirr.shynigsy.data.SubtitleTrack
+import io.mirr.shynigsy.data.isPlexExtractedText
+import io.mirr.shynigsy.data.plexMuxedTextId
+import io.mirr.shynigsy.player.subtitles.EmbeddedSubtitleOption
+import io.mirr.shynigsy.player.subtitles.isMpvBitmapSubtitle
 import java.util.Locale
 
 /** A selection's metadata, independent of a container's track IDs or ordering. */
 data class PlaybackTrackPreference(val language: String?, val label: String?)
+
+internal fun plexMuxedTextIndex(spec: PlaybackSpec, track: SubtitleTrack, options: List<EmbeddedSubtitleOption>): Int? {
+    if (!track.isPlexExtractedText || spec.plexMuxedTextId() != track.id) return null
+    val option = options.singleOrNull() ?: return null
+    if (!option.supported || isMpvBitmapSubtitle(option.originalMimeType) ||
+        conflicts(normalizedLanguage(track.language), normalizedLanguage(option.language))) return null
+    return 0
+}
+
+/** Carry a native text choice across the change to a lower resolution. A selected
+ * bitmap still belongs to the decoder, even when a text track shares its language. */
+internal fun plexAdjustableSubtitle(spec: PlaybackSpec, previous: PlaybackTrackPreference): SubtitleTrack? {
+    if (!spec.isServerConversion) return null
+    val selected = spec.selectedSubtitleId?.let { id -> spec.subtitles.firstOrNull { it.id == id } ?: return null }
+    val candidates = spec.subtitles.filter { it.isPlexExtractedText }
+    val ordered = candidates.sortedByDescending { it.id == selected?.id }
+    val choices = ordered.map { PlaybackTrackPreference(it.language, it.title ?: it.label) }
+    return matchingPlaybackTrack(previous, choices)?.let(ordered::get)
+        ?: selected?.takeIf { it.isPlexExtractedText &&
+            (normalizedLanguage(previous.language) == null || normalizedLanguage(it.language) == null) }
+        ?: candidates.singleOrNull()?.takeIf { normalizedLanguage(previous.language) == null }
+}
 
 /** Returns null when there is no evidence for replacing the new source's default. */
 fun matchingPlaybackTrack(

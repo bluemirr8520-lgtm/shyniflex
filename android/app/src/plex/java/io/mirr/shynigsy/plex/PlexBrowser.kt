@@ -96,10 +96,12 @@ private fun PlexSessionBrowser(appName: String, model: PlexBrowseModel, play: (M
     BackHandler(enabled = !home && menu == null && watchItem == null) { model.back() }
     val screens = rememberSaveableStateHolder()
     Scaffold(
-        contentWindowInsets = if (mobileDetail) WindowInsets(0, 0, 0, 0)
+        contentWindowInsets = if (mobileDetail || (!television && home)) WindowInsets(0, 0, 0, 0)
             else WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Top),
         topBar = {
-            if (!home && !mobileDetail) {
+            if (!home && !mobileDetail && !television) {
+                PlezyBrowseHeader(title, model::back, if (search) null else ({ menu = BrowserMenu.LIBRARIES }), model::reload)
+            } else if (!home && !mobileDetail) {
                 Row(Modifier.fillMaxWidth().statusBarsPadding().padding(horizontal = 8.dp),
                     verticalAlignment = Alignment.CenterVertically) {
                     IconButton(onClick = model::back, modifier = Modifier.tvOnlyFocus()) {
@@ -132,9 +134,23 @@ private fun PlexSessionBrowser(appName: String, model: PlexBrowseModel, play: (M
             val content: @Composable () -> Unit = {
                 screens.SaveableStateProvider(screenKey) {
                     when (page) {
-                        is PlexPage.Home -> PlexCinemaHome(appName, page, model, libraries, play,
+                        is PlexPage.Home -> if (television) PlexCinemaHome(appName, page, model, libraries, play,
                             onAppearance = { menu = BrowserMenu.APPEARANCE }, onWatch = { watchItem = it })
-                        is PlexPage.Shelf -> PlexCatalog(page, model, play) { watchItem = it }
+                        else PlezyHome(
+                            state = io.mirr.shynigsy.AppState(libraries = libraries, continueItems = page.ongoing,
+                                recentItems = page.recent, busy = model.busy, error = model.error,
+                                continueLoading = page.continueLoading, continueError = page.continueError,
+                                recentLibraryStatus = page.recentLibraryStatus),
+                            onResume = { play(it, false) }, onOpen = model::openItem,
+                            onSelect = model::selectContinueItem, onLibrary = model::openLibrary,
+                            onWatch = { watchItem = it }, refresh = model::reload, retryContinue = model::retryContinue,
+                            retryRecent = { id -> libraries.firstOrNull { it.id == id }?.let(model::retryRecentLibrary) },
+                            onAppearance = { menu = BrowserMenu.APPEARANCE }, onMore = { menu = BrowserMenu.MORE },
+                            artwork = { _, url, modifier, hero ->
+                                PlexArtwork(url, model, modifier, backdrop = hero, alignment = Alignment.Center)
+                            })
+                        is PlexPage.Shelf -> if (television) PlexCatalog(page, model, play) { watchItem = it }
+                            else PlezyPlexLibrary(page, model, play) { watchItem = it }
                         is PlexPage.Search -> GlobalSearchContent(page.query, page.items, libraries,
                             model.busy, model.error, page.failedLibraryCount, false, model::search, model::openItem, { watchItem = it },
                             artwork = { item, modifier -> PlexMediaArtwork(item, model, modifier) },

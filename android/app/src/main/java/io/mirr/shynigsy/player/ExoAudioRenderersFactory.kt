@@ -2,6 +2,7 @@ package io.mirr.shynigsy.player
 
 import android.content.Context
 import android.os.Handler
+import android.os.Looper
 import androidx.annotation.RequiresApi
 import androidx.media3.common.Format
 import androidx.media3.common.MimeTypes
@@ -13,13 +14,30 @@ import androidx.media3.exoplayer.audio.AudioRendererEventListener
 import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.audio.ForwardingAudioSink
 import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
+import androidx.media3.exoplayer.text.TextOutput
+import java.util.concurrent.atomic.AtomicLong
 
 /** Audio policy shared by neutral and picture-corrected Exo playback. */
 @UnstableApi
 internal open class ExoAudioRenderersFactory(
     context: Context,
     private val audioPassthroughEnabled: Boolean = false,
+    private val nativeSubtitleOffsetMs: AtomicLong = AtomicLong(),
 ) : DefaultRenderersFactory(context) {
+    override fun buildTextRenderers(
+        context: Context,
+        output: TextOutput,
+        outputLooper: Looper,
+        extensionRendererMode: Int,
+        out: ArrayList<Renderer>,
+    ) {
+        val first = out.size
+        super.buildTextRenderers(context, output, outputLooper, extensionRendererMode, out)
+        for (index in first until out.size) {
+            out[index] = SubtitleOffsetRenderer(out[index], nativeSubtitleOffsetMs)
+        }
+    }
+
     override fun buildAudioRenderers(
         context: Context,
         extensionRendererMode: Int,
@@ -46,6 +64,17 @@ internal open class ExoAudioRenderersFactory(
         // A new player is required when this policy changes; an already configured
         // compressed renderer cannot switch to a decoder by changing sink support alone.
         return ExoPassthroughAudioSink(sink, audioPassthroughEnabled)
+    }
+}
+
+/** Match the overlay clock (position + offset) without shifting audio or video. */
+@UnstableApi
+internal class SubtitleOffsetRenderer(
+    private val text: Renderer,
+    private val offsetMs: AtomicLong,
+) : Renderer by text {
+    override fun render(positionUs: Long, elapsedRealtimeUs: Long) {
+        text.render(positionUs + offsetMs.get() * 1_000L, elapsedRealtimeUs)
     }
 }
 

@@ -10,13 +10,15 @@ import androidx.media3.exoplayer.video.PlaybackVideoGraphWrapper
 import androidx.media3.exoplayer.video.VideoFrameReleaseControl
 import androidx.media3.exoplayer.video.VideoRendererEventListener
 import java.util.ArrayList
+import java.util.concurrent.atomic.AtomicLong
 
 /** Used for corrected Exo playback, sharing the neutral player's audio output policy. */
 @UnstableApi
 internal class ExoPictureRenderersFactory(
     context: Context,
     audioPassthroughEnabled: Boolean = false,
-) : ExoAudioRenderersFactory(context, audioPassthroughEnabled) {
+    nativeSubtitleOffsetMs: AtomicLong = AtomicLong(),
+) : ExoAudioRenderersFactory(context, audioPassthroughEnabled, nativeSubtitleOffsetMs) {
     override fun buildVideoRenderers(
         context: Context,
         extensionRendererMode: Int,

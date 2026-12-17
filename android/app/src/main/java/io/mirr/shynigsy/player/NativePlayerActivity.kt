@@ -70,6 +70,8 @@ import io.mirr.shynigsy.data.ApiException
 import io.mirr.shynigsy.data.SessionStore
 import io.mirr.shynigsy.data.PlayerServer
 import io.mirr.shynigsy.data.PlexPlayerServer
+import io.mirr.shynigsy.data.isPlexExtractedText
+import io.mirr.shynigsy.data.plexMuxedTextId
 import io.mirr.shynigsy.data.ShyniPlayerServer
 import io.mirr.shynigsy.data.SubtitleTrack
 import io.mirr.shynigsy.data.hasKnownMediaOrigin
@@ -145,11 +147,8 @@ class NativePlayerActivity : AppCompatActivity() {
     private var matroskaSubripSeek: MatroskaSubripSeek? = null
     private var recoveringSubripAfterSeek = false
     private var playerTransportSpec: PlaybackSpec? = null
-    private data class SubtitleOverlayOwner(val server: String, val account: String?, val library: Int,
-        val item: Int, val part: Int, val view: Int?, val session: String?) {
-        override fun toString(): String = "SubtitleOverlayOwner(redacted)"
-    }
     private var subtitleOverlayOwner: SubtitleOverlayOwner? = null
+    private var loadedPlexTimelineKey: PlexSubtitleTimelineKey? = null
     private data class PreparedEmbeddedOverlay(val track: SubtitleTrack, val timeline: SubtitleTimeline,
         val owner: SubtitleOverlayOwner)
     private var manualEmbeddedOverlay: PreparedEmbeddedOverlay? = null
@@ -187,6 +186,7 @@ class NativePlayerActivity : AppCompatActivity() {
     private var subtitlesEnabled = true
     private var awaitingEmbeddedSubtitle = false
     private var subtitleOffsetMs = 0L
+    private val nativeSubtitleOffsetMs = java.util.concurrent.atomic.AtomicLong(0L)
     private var subtitleFont = "system"
     private var subtitleAppearance = PlexSubtitleAppearance()
     private lateinit var subtitleLoader: SubtitleLoader
@@ -1128,6 +1128,20 @@ class NativePlayerActivity : AppCompatActivity() {
     private fun currentSubtitleOverlayOwner() = SubtitleOverlayOwner(client.server, client.token,
         spec.libraryId, spec.itemId, spec.partId, spec.viewItemId, spec.sessionId)
 
+    private fun plexTimelineKey(id: Int?): PlexSubtitleTimelineKey? =
+        if (BuildConfig.IS_PLEX && spec.isServerConversion) PlexSubtitleTimelineKey.capture(
+            currentSubtitleOverlayOwner(), playbackAuthentication.captureProgress(), spec, id, client::headersFor)
+        else null
+
+    private fun canReusePlexTimeline(id: Int?): Boolean {
+        val loaded = loadedPlexTimelineKey ?: return false
+        val active = player ?: return false
+        return !exiting && !isDestroyed && active.playerError == null && subtitlesEnabled &&
+            id != null && id == externalSubtitleId && embeddedServerSubtitleId == null &&
+            localSubtitleActiveId == null && manualEmbeddedOverlay == null && manualTextStillSafe() &&
+            loaded == plexTimelineKey(id)
+    }
+
     private fun manualEmbeddedOverlayActive(): Boolean = player is ExoPlayer && manualExoIgnoreText &&
         manualEmbeddedOverlay != null && manualTextStillSafe()
 
@@ -1321,8 +1335,8 @@ class NativePlayerActivity : AppCompatActivity() {
                 ExoPlayer.Builder(this).apply {
                     val passthrough = attemptingExoPassthrough
                     setRenderersFactory(if (picturePlan != ExoPictureGraphPlan.NONE)
-                        ExoPictureRenderersFactory(this@NativePlayerActivity, passthrough)
-                    else ExoAudioRenderersFactory(this@NativePlayerActivity, passthrough))
+                        ExoPictureRenderersFactory(this@NativePlayerActivity, passthrough, nativeSubtitleOffsetMs)
+                    else ExoAudioRenderersFactory(this@NativePlayerActivity, passthrough, nativeSubtitleOffsetMs))
                 }.setMediaSourceFactory(mediaSource)
                     .setLoadControl(exoPlaybackLoadControl())
                     .setHandleAudioBecomingNoisy(true).build().apply {
@@ -1401,6 +1415,7 @@ class NativePlayerActivity : AppCompatActivity() {
         manualExoIgnoreText = manualIgnoreText && (manualExoProbePending || manualExoInUse)
         manualEmbeddedOverlay = preparedEmbedded.takeIf { manualExoIgnoreText }
         if (manualExoInUse && manualEmbeddedOverlay != null) {
+            loadedPlexTimelineKey = null
             subtitleTimeline = manualEmbeddedOverlay?.timeline
             subtitleOverlayOwner = manualEmbeddedOverlay?.owner
             pendingEmbeddedSubtitle = null
@@ -1410,6 +1425,7 @@ class NativePlayerActivity : AppCompatActivity() {
         exoValidated = created !is ExoPlayer
         gestures.seekTimeoutMs = if (spec.isServerConversion) 30_000 else 8_000
         player = created
+        applyNativeSubtitleOffset()
         playerTransportSpec = spec
         if (created is MpvPlayer) {
             created.onShaderPerformanceModeChanged = { lightweight ->
@@ -1578,6 +1594,8 @@ class NativePlayerActivity : AppCompatActivity() {
             }
             override fun onPlayerError(error: PlaybackException) {
                 if (player !== created) return
+                if (BuildConfig.IS_PLEX && (loadedPlexTimelineKey != null || subtitleJob?.isActive == true))
+                    clearExternalSubtitle()
                 // Power-off may close the socket after the healthy pause checkpoint.
                 // The foreground handoff owns that interruption, including late errors.
                 if (!visible && suspendPlaybackCandidate?.let { samePlaybackPresenceSource(it, spec) } == true) {
@@ -1681,10 +1699,17 @@ class NativePlayerActivity : AppCompatActivity() {
         created.setMediaItem(mediaItem, lastPosition.coerceAtLeast(0))
         playerView.player = created
         gestures.attachPlayer(created)
+        // A server seek replaces the video transport, but not the part's full SRT.
+        // Validate the new authenticated metadata before showing even a cached cue.
+        val reusePlexText = player === created && canReusePlexTimeline(externalSubtitleId)
+        if (loadedPlexTimelineKey != null && !reusePlexText) {
+            clearExternalSubtitle()
+            if (spec.subtitles.none { it.id == externalSubtitleId }) externalSubtitleId = null
+        }
         created.trackSelectionParameters = created.trackSelectionParameters.buildUpon()
             .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, !subtitlesEnabled || externalSubtitleId != null ||
                 localSubtitleActiveId != null || (manualExoInUse && manualEmbeddedOverlay != null)).build()
-        if (subtitlesEnabled && localSubtitleActiveId == null && liveSubripIdentity == null) {
+        if (!reusePlexText && subtitlesEnabled && localSubtitleActiveId == null && liveSubripIdentity == null) {
             val selectedId = embeddedServerSubtitleId ?: externalSubtitleId
             selectedId?.let { id ->
                 if (!(manualExoIgnoreText && subtitleTimeline != null &&
@@ -1695,7 +1720,7 @@ class NativePlayerActivity : AppCompatActivity() {
         if (created is ExoPlayer && liveSubrip != null) carriedSubripCue = liveSubrip.cue
         created.prepare()
         created.playWhenReady = resumeWhenVisible && visible && created !is ExoPlayer && !mpvProbePending
-        if (localSubtitleActiveId != null || (manualExoIgnoreText &&
+        if (reusePlexText || localSubtitleActiveId != null || (manualExoIgnoreText &&
                 (externalSubtitleId != null || manualEmbeddedOverlay != null))) {
             renderEmbeddedCues(created.currentCues); updateSubtitleText()
         }
@@ -1990,6 +2015,7 @@ class NativePlayerActivity : AppCompatActivity() {
             } catch (_: kotlinx.coroutines.CancellationException) {
             } catch (_: Exception) {
                 refreshing = false
+                if (BuildConfig.IS_PLEX && loadedPlexTimelineKey != null) clearExternalSubtitle()
                 if (!exiting && !isDestroyed) showError("재생 정보를 다시 받지 못했습니다. 서버 연결을 확인해 주세요.")
             }
         }
@@ -2210,7 +2236,7 @@ class NativePlayerActivity : AppCompatActivity() {
                     addRow("자막 위치") { showSubtitlePosition() }
                     addRow("자막 정렬") { showSubtitleAlignment() }
                     addRow("자막 모양") { showSubtitleAppearance() }
-                    if (externalSubtitleId != null || localSubtitleActiveId != null) addRow("자막 싱크", String.format(Locale.KOREAN, "%+.1f초", subtitleOffsetMs / 1000.0)) { showSubtitleOffset() }
+                    if (canAdjustSubtitleOffset()) addRow("자막 싱크", String.format(Locale.KOREAN, "%+.1f초", subtitleOffsetMs / 1000.0)) { showSubtitleOffset() }
                     addRow("싱크 다시 맞추기") { resynchronize() }
                 }
                 0 -> {
@@ -2241,7 +2267,7 @@ class NativePlayerActivity : AppCompatActivity() {
                     addRow("자막 위치", if (television) "방향별 위치 조절" else "길게 눌러 이동") { showSubtitlePosition() }
                     addRow("자막 정렬") { showSubtitleAlignment() }
                     addRow("자막 모양") { showSubtitleAppearance() }
-                    if (externalSubtitleId != null || localSubtitleActiveId != null) addRow("자막 싱크", String.format(Locale.KOREAN, "%+.1f초", subtitleOffsetMs / 1000.0)) { showSubtitleOffset() }
+                    if (canAdjustSubtitleOffset()) addRow("자막 싱크", String.format(Locale.KOREAN, "%+.1f초", subtitleOffsetMs / 1000.0)) { showSubtitleOffset() }
                 }
             }
             if (television) {
@@ -2561,6 +2587,7 @@ class NativePlayerActivity : AppCompatActivity() {
             (0 until group.length).filter { group.isTrackSupported(it) }.map { group to it }
         } else emptyList()
         val nativeIds = nativeText.mapNotNull { (group, index) -> group.getTrackFormat(index).id }.toSet()
+        val muxedTextId = if (BuildConfig.IS_PLEX && nativeText.size == 1) spec.plexMuxedTextId() else null
         // Converted responses can renumber their streams. Only the original file
         // and an exact FFmpeg stream-index mapping establish a duplicate track.
         val aliases = if (type == C.TRACK_TYPE_TEXT && !spec.isServerConversion) spec.subtitles
@@ -2585,9 +2612,19 @@ class NativePlayerActivity : AppCompatActivity() {
                 val selected = subtitlesEnabled && localSubtitleActiveId == null && (selectedId == track.id ||
                     (selectedId == null && aliases[track.id]?.let { it in selectedNativeIds } == true))
                 choices += TrackChoice(subtitleMenuLabel(track.label, track.language, track.format ?: track.mimeType,
-                    if (track.isEmbedded) "서버 내장" else "서버 외부", track.forced == true, track.sdh == true), selected) {
-                    subtitleManuallySelected = true
-                    selectServerSubtitle(track)
+                    when {
+                        track.isPlexExtractedText -> "내장 · 싱크 조절"
+                        track.isEmbedded -> "서버 내장"
+                        else -> "서버 외부"
+                    }, track.forced == true, track.sdh == true), selected) {
+                    if (track.isPlexExtractedText && track.streamIndex != null && spec.conversionHeight != null &&
+                        spec.plexMuxedTextId() != track.id && !selected) {
+                        // Switching languages requests only this stream at the current cap.
+                        switchConversion(spec.conversionHeight, track)
+                    } else {
+                        subtitleManuallySelected = true
+                        selectServerSubtitle(track)
+                    }
                 }
             }
             if (spec.subtitlesPending) {
@@ -2645,6 +2682,10 @@ class NativePlayerActivity : AppCompatActivity() {
                 if (!group.isTrackSupported(index)) continue
                 val format = group.getTrackFormat(index)
                 if (type == C.TRACK_TYPE_TEXT && format.id != null && format.id in aliases.values) continue
+                // Keep the native entry available if extraction failed. Never hide a bitmap.
+                if (type == C.TRACK_TYPE_TEXT && muxedTextId != null && (embeddedServerSubtitleId ?: externalSubtitleId) == muxedTextId &&
+                    exoSubtitleUnavailable == null && !isMpvBitmapSubtitle(format.sampleMimeType) &&
+                    !isMpvBitmapSubtitle(format.codecs)) continue
                 val language = when (format.language?.lowercase(Locale.ROOT)?.substringBefore('-')) {
                     "ko", "kor" -> "한국어"; "en", "eng" -> "영어"; "ja", "jpn" -> "일본어"; null, "und" -> null; else -> format.language
                 }
@@ -3515,7 +3556,7 @@ class NativePlayerActivity : AppCompatActivity() {
         if (television) dialog.window?.setLayout(dp(360), WindowManager.LayoutParams.WRAP_CONTENT)
     }
 
-    private fun switchConversion(height: Int?) {
+    private fun switchConversion(height: Int?, requestedText: SubtitleTrack? = null) {
         val active = player ?: return
         if (refreshing || conversionLoading || navigationLoading || exiting) return
         val wasPlaying = gestures.playWhenReadyBeforeSeek ?: active.playWhenReady
@@ -3533,7 +3574,7 @@ class NativePlayerActivity : AppCompatActivity() {
         refreshing = true; conversionLoading = true
         conversionResumeWhenVisible = snapshot.playing; resumeWhenVisible = snapshot.playing
         active.pause(); playerView.hideController(); hideLockControl(); updatePlaybackButtons()
-        val nativeSubtitleIndex = if (BuildConfig.IS_PLEX && snapshot.text != null && !snapshot.spec.isServerConversion)
+        val nativeSubtitleIndex = requestedText?.streamIndex ?: if (BuildConfig.IS_PLEX && snapshot.text != null && !snapshot.spec.isServerConversion)
             (active as? MpvPlayer)?.selectedSubtitleStreamIndex() else null
         val loading = AlertDialog.Builder(this).setTitle(conversionMenuTitle)
             .setMessage("현재 시청 위치에서 ${height?.let { "${it}p" } ?: "원본 재생"}을 준비하고 있습니다…")
@@ -3544,12 +3585,13 @@ class NativePlayerActivity : AppCompatActivity() {
             var replaced = false
             try {
                 val refreshed = client.convertPlayback(snapshot.spec, height, snapshot.position, snapshot.audioIndex, nativeSubtitleIndex)
-                    .copy(qualitySelectionExplicit = true)
+                    .copy(qualitySelectionExplicit = requestedText == null || snapshot.spec.qualitySelectionExplicit)
                 if (exiting || isDestroyed) return@launch
                 conversionRestore = snapshot
                 replaced = true
                 refreshing = false
-                applyConversionPlayback(refreshed, snapshot)
+                applyConversionPlayback(refreshed, if (requestedText == null) snapshot else snapshot.copy(
+                    subtitle = requestedText, text = null, subtitleManual = true, subtitleEnabled = true, localSubtitle = null))
                 handler.postDelayed(conversionTimeout, 45_000)
             } catch (_: kotlinx.coroutines.CancellationException) {
             } catch (error: Exception) {
@@ -3583,21 +3625,25 @@ class NativePlayerActivity : AppCompatActivity() {
         subtitlesEnabled = if (sameSource) previous.subtitleEnabled else seriesSubtitles.enabled(refreshed)
         subtitleManuallySelected = sameSource && previous.subtitleManual
         restoredLocalSubtitleId = previous.localSubtitle.takeIf { sameSource && subtitlesEnabled }
-        clearExternalSubtitle(); externalSubtitleId = null
         val carryText = sameSource || seriesSubtitles.sameSeries(previous.spec, refreshed)
         val previousSubtitle = previous.subtitle.takeIf { carryText }
         val previousText = previous.text.takeIf { carryText }
         deferredSubtitlePreference = previousSubtitle.takeIf { subtitlesEnabled && refreshed.subtitlesPending }
-        val nativeText = previousText.takeIf {
-            subtitlesEnabled && (!refreshed.isServerConversion || BuildConfig.IS_PLEX) && restoredLocalSubtitleId == null
+        val adjustableText = if (BuildConfig.IS_PLEX && refreshed.isServerConversion && previousText != null)
+            plexAdjustableSubtitle(refreshed, previousText) else null
+        val restoredText = if (BuildConfig.IS_PLEX && !refreshed.isServerConversion && previousSubtitle?.isPlexExtractedText == true)
+            PlaybackTrackPreference(previousSubtitle.language, previousSubtitle.title ?: previousSubtitle.label) else previousText
+        val nativeText = restoredText.takeIf {
+            subtitlesEnabled && adjustableText == null && (!refreshed.isServerConversion || BuildConfig.IS_PLEX) && restoredLocalSubtitleId == null
         }
         val preferredText = previousSubtitle ?: previousText?.let { preference ->
             matchingPlaybackTrack(preference, refreshed.subtitles.map { PlaybackTrackPreference(it.language, it.title ?: it.label) })
                 ?.let(refreshed.subtitles::get)
         }
         val subtitle = if (!subtitlesEnabled || nativeText != null || restoredLocalSubtitleId != null) null else
-            replacementSubtitle(preferredText, refreshed.subtitles) ?: preferredSubtitle(refreshed)
+            adjustableText ?: replacementSubtitle(preferredText, refreshed.subtitles) ?: preferredSubtitle(refreshed)
         spec = refreshed.copy(resumeMs = previous.position)
+        if (!sameSource || !canReusePlexTimeline(subtitle?.id)) clearExternalSubtitle()
         lastDuration = maxOf(0L, refreshed.durationMs, if (sameSource) previous.duration else 0L)
         playerView.findViewById<TextView>(R.id.player_title).text = spec.controllerTitle
         externalSubtitleId = subtitle?.takeUnless { it.isEmbedded }?.id
@@ -4161,29 +4207,41 @@ class NativePlayerActivity : AppCompatActivity() {
 
     private fun loadExternalSubtitle(track: SubtitleTrack) {
         if (!subtitlesEnabled || localSubtitleActiveId != null) return
+        val requestingPlayer = player ?: return
         pendingEmbeddedSubtitle = null; embeddedServerSubtitleId = null; externalSubtitleId = track.id
         awaitingEmbeddedSubtitle = false
         subtitleJob?.cancel(); val revision = ++subtitleSelectionRevision
-        subtitleTimeline = null; subtitleOverlayOwner = null; subtitleOverlay.subtitleText = ""
+        subtitleTimeline = null; subtitleOverlayOwner = null; loadedPlexTimelineKey = null; subtitleOverlay.subtitleText = ""
         val owner = currentSubtitleOverlayOwner()
+        val requestedKey = plexTimelineKey(track.id)
+        fun stillSelected() = revision == subtitleSelectionRevision && !exiting && !isDestroyed &&
+            owner == currentSubtitleOverlayOwner() && (!BuildConfig.IS_PLEX ||
+                (player === requestingPlayer && requestingPlayer.playerError == null && subtitlesEnabled &&
+                    externalSubtitleId == track.id && requestedKey == plexTimelineKey(track.id)))
         playerView.subtitleView?.visibility = View.GONE
         subtitleOverlay.visibility = if (subtitlesEnabled) View.VISIBLE else View.GONE
         subtitleJob = scope.launch {
             try {
                 val cues = subtitleLoader.load(track)
                 val timeline = withContext(Dispatchers.Default) { SubtitleTimeline(cues) }
-                if (revision == subtitleSelectionRevision && !exiting && owner == currentSubtitleOverlayOwner() &&
-                    !closeLockedSpoilerPlayback()) {
-                    subtitleTimeline = timeline; subtitleOverlayOwner = owner; updateSubtitleText()
+                if (stillSelected() && !closeLockedSpoilerPlayback()) {
+                    subtitleTimeline = timeline; subtitleOverlayOwner = owner; loadedPlexTimelineKey = requestedKey
+                    updateSubtitleText()
                     Log.i("ShyniFlixSubtitle", "downloaded id=${track.id} cues=${cues.size}")
                 }
             } catch (_: kotlinx.coroutines.CancellationException) {
             } catch (error: Exception) {
-                if (revision == subtitleSelectionRevision && !exiting) {
+                if (stillSelected()) {
                     externalSubtitleId = null; clearExternalSubtitle()
-                    if (player is ExoPlayer) {
+                    if (track.isPlexExtractedText && spec.plexMuxedTextId() == track.id &&
+                        player?.currentTracks?.groups?.filter { it.type == C.TRACK_TYPE_TEXT }?.sumOf { it.length } == 1) {
+                        selectEmbeddedSubtitleFallback()
+                    } else if (player is ExoPlayer) {
                         externalSubtitleId = track.id
                         reportExoSubtitleUnavailable("선택한 자막을 불러오지 못했습니다. 자막 메뉴에서 다시 선택해 주세요.")
+                    } else if (track.isPlexExtractedText) {
+                        // Never substitute another language just because it was muxed in the MKV.
+                        subtitlesEnabled = false
                     } else selectEmbeddedSubtitleFallback()
                     val failure = error as? SubtitleLoadException
                     Log.w("ShyniFlixSubtitle", "failed id=${track.id} source=${track.source} type=${error.javaClass.simpleName} status=${failure?.status} empty=${failure?.empty}")
@@ -4206,6 +4264,7 @@ class NativePlayerActivity : AppCompatActivity() {
         pendingEmbeddedSubtitle = null; embeddedServerSubtitleId = null
         awaitingEmbeddedSubtitle = false
         subtitleJob?.cancel(); subtitleSelectionRevision++; subtitleTimeline = null; subtitleOverlayOwner = null
+        loadedPlexTimelineKey = null
         subtitleOverlay.subtitleText = ""; subtitleOverlay.visibility = View.GONE
     }
 
@@ -4213,14 +4272,15 @@ class NativePlayerActivity : AppCompatActivity() {
         val active = player ?: return
         subtitlesEnabled = true; clearExternalSubtitle()
         playerView.subtitleView?.setCues(emptyList())
-        if (track.isEmbedded) {
+        val muxed = track.isPlexExtractedText && track.id == spec.plexMuxedTextId()
+        if (track.isEmbedded || muxed) {
             externalSubtitleId = null; embeddedServerSubtitleId = track.id; pendingEmbeddedSubtitle = track
             active.trackSelectionParameters = active.trackSelectionParameters.buildUpon()
                 // MPV's native tracks are resolved after load. For a verified Exo
                 // source, keep text enabled from prepare so early subtitle samples
                 // are not discarded before Media3 publishes the track group.
                 .clearOverridesOfType(C.TRACK_TYPE_TEXT)
-                .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, active !is ExoPlayer || !exoEmbeddedSubtitle(track)).build()
+                .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, !muxed && (active !is ExoPlayer || !exoEmbeddedSubtitle(track))).build()
             resolvePendingEmbeddedSubtitle()
         } else {
             externalSubtitleId = track.id
@@ -4260,7 +4320,10 @@ class NativePlayerActivity : AppCompatActivity() {
                 isSdh = format.roleFlags and C.ROLE_FLAG_DESCRIBES_MUSIC_AND_SOUND != 0)
         }
         val nativeId = track.streamIndex?.let(active::subtitleTrackIdForStreamIndex)
-        val matched = nativeId?.let { id -> pairs.indexOfFirst { (group, index) ->
+        // A progressive MKV has its own stream numbers. Match only the one
+        // requested text stream, after the engine has published its tracks.
+        val matched = if (track.isPlexExtractedText) plexMuxedTextIndex(spec, track, options)
+        else nativeId?.let { id -> pairs.indexOfFirst { (group, index) ->
             group.getTrackFormat(index).id == id
         }.takeIf { it >= 0 } } ?: if (active is ExoPlayer) explicitEmbeddedSubtitleIndex(track, options)
         else embeddedSubtitleIndex(track, options)
@@ -4269,6 +4332,7 @@ class NativePlayerActivity : AppCompatActivity() {
             val (group, index) = pairs[matched]
             val format = group.getTrackFormat(index)
             Log.i("ShyniFlixSubtitle", "native id=${track.id} language=${format.language} mime=${format.sampleMimeType}")
+            if (track.isPlexExtractedText) Log.i("ShyniFlixSubtitle", "stage=subtitle_muxed")
             active.trackSelectionParameters = active.trackSelectionParameters.buildUpon()
                 .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false).clearOverridesOfType(C.TRACK_TYPE_TEXT)
                 .addOverride(TrackSelectionOverride(group.mediaTrackGroup, listOf(index))).build()
@@ -4375,7 +4439,9 @@ class NativePlayerActivity : AppCompatActivity() {
         if (subtitlesEnabled && (externalSubtitleId != null || localSubtitleActiveId != null || manualEmbeddedOverlayActive())) {
             val position = gestures.pendingSeekPositionMs ?: player?.currentPosition ?: lastPosition
             val timeline = if (localSubtitleActiveId != null) localSubtitleTimeline else subtitleTimeline
-            subtitleOverlay.subtitleText = timeline?.textAt((position + subtitleOffsetMs).coerceAtLeast(0)).orEmpty()
+            val cueTime = position + subtitleOffsetMs
+            if (timeline != null) subtitleOverlay.visibility = View.VISIBLE
+            subtitleOverlay.subtitleText = if (cueTime < 0) "" else timeline?.textAt(cueTime).orEmpty()
         }
     }
 
@@ -4388,6 +4454,7 @@ class NativePlayerActivity : AppCompatActivity() {
         applyStudySecondaryStyle()
         playerView.subtitleView?.let { applyPlexSubtitleStyle(it, subtitleAppearance, typeface) }
         player?.let { renderEmbeddedCues(it.currentCues) }
+        if (::gestures.isInitialized) updateSubtitleText()
         getSharedPreferences("gsy_settings", MODE_PRIVATE).edit().putString("subtitle_font", subtitleFont)
             .putInt("subtitle_size", subtitleAppearance.sizePercent).putInt("subtitle_x", subtitleAppearance.horizontalOffsetPercent)
             .putInt("subtitle_y", subtitleAppearance.verticalOffsetPercent).putBoolean("subtitle_vertical", subtitleAppearance.verticalWriting)
@@ -4564,11 +4631,21 @@ class NativePlayerActivity : AppCompatActivity() {
         dialog?.dismiss()
     }
 
+    private fun canAdjustSubtitleOffset(): Boolean = subtitlesEnabled && (externalSubtitleId != null ||
+        localSubtitleActiveId != null || embeddedServerSubtitleId != null ||
+        player?.currentTracks?.groups?.any { it.type == C.TRACK_TYPE_TEXT && it.isSelected } == true)
+
+    private fun applyNativeSubtitleOffset() {
+        nativeSubtitleOffsetMs.set(subtitleOffsetMs)
+        (player as? MpvPlayer)?.setSubtitleOffsetMs(subtitleOffsetMs)
+    }
+
     private fun showSubtitleOffset() {
-        if (externalSubtitleId == null && localSubtitleActiveId == null) { toast("텍스트 자막을 선택한 뒤 싱크를 조절할 수 있습니다."); return }
+        if (!canAdjustSubtitleOffset()) { toast("텍스트 자막을 선택한 뒤 싱크를 조절할 수 있습니다."); return }
         AlertDialog.Builder(this).setTitle("자막 싱크: ${String.format(Locale.KOREAN, "%+.1f", subtitleOffsetMs / 1000.0)}초")
             .setItems(arrayOf("0.5초 앞당기기", "0.5초 늦추기", "기본값")) { _, index ->
                 subtitleOffsetMs = when (index) { 0 -> subtitleOffsetMs + 500; 1 -> subtitleOffsetMs - 500; else -> 0 }
+                applyNativeSubtitleOffset()
                 updateSubtitleText(); showSubtitleOffset()
             }.setNegativeButton("닫기", null).show()
     }
@@ -4898,6 +4975,11 @@ class NativePlayerActivity : AppCompatActivity() {
     }
 
     private fun releasePlayer() {
+        // Only fully decoded timelines can survive a player replacement.
+        if (BuildConfig.IS_PLEX && subtitleJob?.isActive == true) {
+            subtitleJob?.cancel()
+            subtitleSelectionRevision++
+        }
         pendingAudioNotice = null
         engineChoiceDialog?.dismiss()
         engineChoiceDialog = null

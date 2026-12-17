@@ -212,7 +212,7 @@ internal fun PlexMediaArtwork(item: MediaItem, model: PlexBrowseModel, modifier:
 }
 
 @Composable
-private fun PlexArtwork(url: String?, model: PlexBrowseModel, modifier: Modifier, backdrop: Boolean = false,
+internal fun PlexArtwork(url: String?, model: PlexBrowseModel, modifier: Modifier, backdrop: Boolean = false,
     alignment: Alignment = if (backdrop) Alignment.CenterEnd else Alignment.Center) {
     val context = LocalContext.current
     val request = remember(model.artworkSession, url) {

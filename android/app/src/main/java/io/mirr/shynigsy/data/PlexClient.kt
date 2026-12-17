@@ -23,6 +23,20 @@ import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
 internal const val PLEX_PRODUCT_NAME = "PLEXMINI"
+private const val TRANSCODE_DECISION_PATH = "/video/:/transcode/universal/decision"
+private const val PLEX_EXTRACTED_TEXT = "plex_extracted_text"
+private val PLEX_TEXT_CODECS = setOf("srt", "subrip", "ass", "ssa", "vtt", "webvtt", "mov_text", "tx3g",
+    "ttml", "dfxp", "smi", "sami", "text")
+internal val SubtitleTrack.isPlexExtractedText: Boolean get() = source == PLEX_EXTRACTED_TEXT
+
+/** PMS stream IDs are scoped to the source part. A converted MKV has its own track numbers. */
+internal fun PlaybackSpec.plexMuxedTextId(): Int? {
+    if (!isServerConversion || subtitles.none { it.isPlexExtractedText }) return null
+    val stream = url.toHttpUrlOrNull() ?: return null
+    if (stream.queryParameter("subtitles") != "embedded") return null
+    val id = stream.queryParameter("subtitleStreamID")?.toIntOrNull() ?: return null
+    return id.takeIf { subtitles.any { it.id == id && it.isPlexExtractedText } }
+}
 
 internal fun plexOffsetSeconds(positionMs: Long): String =
     java.math.BigDecimal.valueOf(positionMs, 3).stripTrailingZeros().toPlainString()
@@ -98,6 +112,8 @@ class PlexClient(server: String, token: String, deviceId: String) {
         }.build()
         val request = Request.Builder().url(url).header("Accept", "application/json").apply {
             this@PlexClient.headers.forEach { (key, value) -> header(key, value) }
+            // The server can prefer the platform header over the explicit MKV profile.
+            if (path == TRANSCODE_DECISION_PATH) header("X-Plex-Platform", "Generic")
             if (method == "PUT") put("".toRequestBody())
         }.build()
         val transport = when {
@@ -130,7 +146,9 @@ class PlexClient(server: String, token: String, deviceId: String) {
                                     throw IOException("Plex 목록이 응답 제한을 초과했습니다.")
                                 source.readUtf8()
                             }
-                            JSONObject(text).getJSONObject("MediaContainer").apply {
+                            val root = JSONObject(text)
+                            if (path == TRANSCODE_DECISION_PATH && !root.has("MediaContainer")) return@use root
+                            root.getJSONObject("MediaContainer").apply {
                                 if (!has("totalSize")) it.header("X-Plex-Container-Total-Size")?.toIntOrNull()?.let { n -> put("totalSize", n) }
                                 if (!has("offset")) it.header("X-Plex-Container-Start")?.toIntOrNull()?.let { n -> put("offset", n) }
                             }
@@ -607,6 +625,49 @@ class PlexClient(server: String, token: String, deviceId: String) {
         )
     }
 
+    /** A converted MKV only carries one native subtitle. Expose the source part's text
+     * streams to the adjustable app timeline too, without reading any of them here.
+     * The loader sends credentials only to this PMS and refuses redirects. */
+    private fun extractedSubtitle(itemId: Int, file: PlaybackPart, stream: JSONObject): SubtitleTrack? {
+        val id = stream.intOrNull("id") ?: return null
+        val codec = stream.optString("codec").lowercase()
+        if (codec !in PLEX_TEXT_CODECS) return null
+        // Full part-relative timeline, independent of the video seek position and encoder session.
+        val url = requireNotNull(resource("/video/:/transcode/universal/subtitles")).newBuilder().apply {
+            addQueryParameter("path", "/library/metadata/$itemId")
+            addQueryParameter("mediaIndex", file.mediaIndex.toString())
+            addQueryParameter("partIndex", file.partIndex.toString())
+            addQueryParameter("subtitleStreamID", id.toString())
+            // Request a separate text rendition only when the MKV cannot carry it.
+            // This endpoint returns the subtitle body, never the video itself.
+            addQueryParameter("protocol", "dash")
+            addQueryParameter("directPlay", "0")
+            addQueryParameter("directStream", "1")
+            addQueryParameter("fastSeek", "1")
+            addQueryParameter("hasMDE", "1")
+            addQueryParameter("subtitles", "sidecar")
+            addQueryParameter("advancedSubtitles", "text")
+            addQueryParameter("offset", "0")
+            val session = UUID.randomUUID().toString()
+            addQueryParameter("session", session)
+            addQueryParameter("transcodeSessionId", session)
+            addQueryParameter("X-Plex-Client-Profile-Name", "Generic")
+            addQueryParameter("X-Plex-Platform", "Generic")
+            addQueryParameter("X-Plex-Product", PLEX_PRODUCT_NAME)
+            addQueryParameter("X-Plex-Version", headers.getValue("X-Plex-Version"))
+            addQueryParameter("X-Plex-Client-Identifier", headers.getValue("X-Plex-Client-Identifier"))
+            addQueryParameter("X-Plex-Language", "ko")
+            addQueryParameter("X-Plex-Client-Profile-Extra",
+                "add-transcode-target(type=videoProfile&context=streaming&protocol=dash&container=mp4&videoCodec=h264&audioCodec=aac)+" +
+                    "add-transcode-target(type=subtitleProfile&protocol=http&context=all&subtitleCodec=srt&container=srt)")
+        }.build()
+        return SubtitleTrack(id, stream.stringOrNull("displayTitle") ?: stream.stringOrNull("language") ?: "자막 $id",
+            url.toString(), "application/x-subrip", source = PLEX_EXTRACTED_TEXT,
+            language = stream.stringOrNull("languageCode"), streamIndex = stream.indexOrNull("index"),
+            format = "srt", forced = stream.flag("forced"), sdh = stream.flag("hearingImpaired"),
+            title = stream.stringOrNull("title"))
+    }
+
     internal suspend fun convertPlayback(spec: PlaybackSpec, height: Int?, positionMs: Long,
         audioIndex: Int?, subtitleIndex: Int?): PlaybackSpec {
         val source = spec.sourceItem?.takeIf { it.id == spec.itemId }
@@ -638,40 +699,95 @@ class PlexClient(server: String, token: String, deviceId: String) {
         val embedded = streams.filter { it.optInt("streamType") == 3 && it.stringOrNull("key") == null }
         // A converted MKV renumbers tracks. On subsequent changes retain the source PMS ID.
         val priorSubtitleId = if (spec.isServerConversion) resource(spec.url)?.queryParameter("subtitleStreamID")?.toIntOrNull() else null
-        val selectedSub = if (priorSubtitleId != null) embedded.firstOrNull { it.intOrNull("id") == priorSubtitleId }
-            else subtitleIndex?.let { index -> embedded.firstOrNull { it.indexOrNull("index") == index } }
-                ?: embedded.firstOrNull { it.flag("selected") }
+        val text = embedded.filter { it.optString("codec").lowercase() in PLEX_TEXT_CODECS && it.intOrNull("id") != null }
+        val selectedSub = when {
+            // A user choice comes from the source list, never a renumbered MKV track.
+            spec.isServerConversion && subtitleIndex != null -> {
+                val chosen = spec.subtitles.singleOrNull { it.isPlexExtractedText && it.streamIndex == subtitleIndex }
+                text.singleOrNull { chosen != null && it.intOrNull("id") == chosen.id && it.indexOrNull("index") == subtitleIndex }
+                    ?: throw ApiException("선택한 자막이 이 파일에 없습니다. 자막 목록을 다시 확인해 주세요.")
+            }
+            priorSubtitleId != null -> embedded.firstOrNull { it.intOrNull("id") == priorSubtitleId }
+            subtitleIndex != null -> embedded.firstOrNull { it.indexOrNull("index") == subtitleIndex }
+            else -> embedded.firstOrNull { it.flag("selected") } ?: if (current.selectedSubtitleId != null) null else
+                text.firstOrNull { it.optString("languageCode").lowercase() in setOf("ko", "kor") }
+                    ?: text.firstOrNull { it.flag("default") } ?: text.firstOrNull()
+        }
         val transcodeSession = UUID.randomUUID().toString()
+        // The profile is itself a list of URL-encoded settings, then encoded once
+        // more as a single query parameter. Never permit a higher bitrate fallback.
+        val extra = listOf(
+            "add-limitation(scope=videoCodec&scopeName=*&type=upperBound&name=video.bitrate&value=${profile.second}&replace=true)",
+            "add-transcode-target(type=videoProfile&context=streaming&protocol=http&container=mkv&videoCodec=h264&audioCodec=aac&subtitleCodec=srt%2Cass%2Cpgs%2Cvobsub)",
+        ).joinToString("+")
         val params = linkedMapOf(
             "path" to "/library/metadata/${spec.itemId}", "mediaIndex" to file.mediaIndex.toString(), "partIndex" to file.partIndex.toString(),
+            "hasMDE" to "1", "autoAdjustQuality" to "0", "videoQuality" to "100",
             "protocol" to "http", "directPlay" to "0", "directStream" to "0", "directStreamAudio" to "0",
             "videoResolution" to profile.first, "maxVideoBitrate" to profile.second.toString(), "videoBitrate" to profile.second.toString(),
             "offset" to plexOffsetSeconds(position), "fastSeek" to "1",
             "subtitles" to (if (selectedSub != null) "embedded" else "none"),
             "subtitleStreamID" to (selectedSub?.intOrNull("id") ?: 0).toString(),
-            "advancedSubtitles" to "text", "transcodeSessionId" to transcodeSession, "session" to transcodeSession,
+            "transcodeSessionId" to transcodeSession, "session" to transcodeSession,
             "X-Plex-Session-Identifier" to requireNotNull(current.sessionId),
             "X-Plex-Client-Identifier" to headers.getValue("X-Plex-Client-Identifier"),
-            "X-Plex-Client-Profile-Name" to "Generic", "X-Plex-Platform" to "Android",
+            "X-Plex-Client-Profile-Name" to "Generic", "X-Plex-Platform" to "Generic",
             "X-Plex-Product" to PLEX_PRODUCT_NAME, "X-Plex-Version" to headers.getValue("X-Plex-Version"),
-            "X-Plex-Client-Profile-Extra" to
-                "add-transcode-target(type=videoProfile&context=streaming&protocol=http&container=mkv&videoCodec=h264&audioCodec=aac&subtitleCodec=srt,ass,pgs,vobsub&replace=true)",
+            "X-Plex-Client-Profile-Extra" to extra,
         )
+        if (selectedSub?.optString("codec")?.lowercase() !in setOf("pgs", "vobsub", "dvd_subtitle", "hdmv_pgs_subtitle"))
+            params["advancedSubtitles"] = "text"
         selectedAudio?.intOrNull("id")?.let { params["audioStreamID"] = it.toString() }
         requireCurrent()
-        val decision = try { request("/video/:/transcode/universal/decision", params, playbackPreparation = true) }
-            catch (error: PlexRequestException) { throw ApiException(error.message ?: "Plex 서버가 변환을 거부했습니다.", error.status) }
-        val general = decision.optInt("generalDecisionCode")
-        val transcode = decision.optInt("transcodeDecisionCode")
-        val mde = decision.optInt("mdeDecisionCode")
-        if (decision.optInt("terminationCode") > 0 || general >= 2000 || transcode >= 2000 || mde >= 2000 ||
-            (general != 1001 && transcode != 1001 && mde != 1001))
-            throw ApiException("Plex 서버에서 선택한 해상도로 변환할 수 없습니다.")
+        suspend fun approvedDecision(): JSONObject {
+            val decision = try { request(TRANSCODE_DECISION_PATH, params, playbackPreparation = true) }
+                catch (error: PlexRequestException) { throw ApiException(error.message ?: "Plex 서버가 변환을 거부했습니다.", error.status) }
+            requireCurrent()
+            // PMS can omit individual codes. An explicit direct-only decision must
+            // never be overridden by a generic success, even for the same media ID.
+            fun code(key: String): Int? = if (!decision.has(key)) null
+                else decision.opt(key)?.toString()?.toIntOrNull()?.takeIf { it >= 0 }
+                    ?: throw ApiException("Plex 변환 응답을 확인할 수 없습니다.")
+            val general = code("generalDecisionCode")
+            val transcode = code("transcodeDecisionCode")
+            val mde = code("mdeDecisionCode")
+            if ((code("terminationCode") ?: 0) > 0 || listOfNotNull(general, transcode, mde).any { it >= 2000 } ||
+                (transcode ?: general ?: mde) != 1001)
+                throw ApiException("Plex 서버에서 선택한 해상도로 변환할 수 없습니다.")
+            return decision
+        }
+        val decision = approvedDecision()
+        val extracted = embedded.mapNotNull { extractedSubtitle(current.itemId, file, it) }
+            .filterNot { track -> current.subtitles.any { it.id == track.id } }.distinctBy { it.id }
+        val embeddedId = selectedSub?.intOrNull("id")
+        // Never layer an editable cue over a server-burned copy. A new stream
+        // without embedded text requires a fresh decision with the very same cap.
+        if (extracted.any { it.id == embeddedId } && decision.burnsSubtitle()) {
+            params["subtitles"] = "none"
+            params["subtitleStreamID"] = "0"
+            params["skipSubtitles"] = "1"
+            params["session"] = UUID.randomUUID().toString()
+            params["transcodeSessionId"] = params.getValue("session")
+            requireCurrent()
+            if (approvedDecision().burnsSubtitle())
+                throw ApiException("Plex 서버에서 자막을 분리할 수 없습니다.")
+        }
         // Progressive MKV is one authenticated request. No credentials are passed to a global MPV header list.
         val stream = requireNotNull(resource("/video/:/transcode/universal/start.mkv")).newBuilder().apply {
             params.forEach { (name, value) -> addQueryParameter(name, value) }
         }.build()
-        return current.copy(url = stream.toString(), conversionHeight = height, streamStartPositionMs = position, decision = "transcode")
+        return current.copy(url = stream.toString(), conversionHeight = height, streamStartPositionMs = position,
+            decision = "transcode", subtitles = current.subtitles + extracted,
+            selectedSubtitleId = embeddedId ?: current.selectedSubtitleId)
+    }
+
+    private fun JSONObject.burnsSubtitle(): Boolean = rows("Metadata").any { item ->
+        item.rows("Media").any { media ->
+            media.rows("Part").any { part ->
+                part.optString("subtitleDecision").equals("burn", true) ||
+                    part.rows("Stream").any { it.optInt("streamType") == 3 && it.optString("decision").equals("burn", true) }
+            }
+        }
     }
 
     /** The old HTTP stream is already closed. Release its encoder without delaying the new player. */

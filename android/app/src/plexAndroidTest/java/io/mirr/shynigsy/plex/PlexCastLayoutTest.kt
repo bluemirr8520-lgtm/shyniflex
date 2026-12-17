@@ -91,6 +91,33 @@ class PlexCastLayoutTest {
         screen.runOnIdle { assertEquals(actors[focused], selected) }
     }
 
+    @Test fun plezyContinueOpensSelectedEpisodeOnPhone() {
+        checkTestPackage()
+        val work = episode.copy(libraryId = 7, showTitle = "테스트 드라마", resumeMs = 60_000, durationMs = 600_000)
+        var played: MediaItem? = null
+        screen.setContent {
+            io.mirr.shynigsy.ui.CinemaAppearanceTheme {
+                io.mirr.shynigsy.ui.PlezyHome(
+                    state = io.mirr.shynigsy.AppState(libraries = listOf(Library(7, "드라마", "tv")),
+                        continueItems = listOf(work)),
+                    onResume = { played = it }, onOpen = { error("Unexpected detail") }, onSelect = {},
+                    onLibrary = {}, onWatch = {}, refresh = {}, retryContinue = {}, retryRecent = {},
+                    onAppearance = {}, onMore = {}, artwork = { _, _, modifier, _ ->
+                        Box(modifier.background(Color.DarkGray))
+                    })
+            }
+        }
+        screen.onNodeWithTag("cinema-hero-title", useUnmergedTree = true)
+            .assertIsDisplayed().assertTextEquals("테스트 드라마")
+        screen.onNodeWithTag("cinema-hero-resume").assertIsDisplayed().performClick()
+        screen.runOnIdle { assertEquals(work, played) }
+    }
+
+    private fun checkTestPackage() {
+        check(InstrumentationRegistry.getInstrumentation().targetContext.packageName in setOf(
+            "io.mirr.shyniflex.plex.debug", "io.mirr.shyniflex.plex.renewed.debug"))
+    }
+
     private fun assertWrappedCast() {
         screen.onNodeWithTag("detail-cast-0").performScrollTo().assertIsDisplayed()
         val cast = screen.onNodeWithTag("detail-cast").fetchSemanticsNode()
@@ -109,7 +136,7 @@ class PlexCastLayoutTest {
     @Suppress("DEPRECATION")
     private fun render(width: Int, height: Int, television: Boolean = false, onActor: (CastMember) -> Unit = {}) {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
-        check(instrumentation.targetContext.packageName in setOf("io.mirr.shyniflex.plex.debug", "io.mirr.shyniflex.plex.renewed.debug"))
+        checkTestPackage()
         instrumentation.setInTouchMode(!television)
         screen.setContent {
             DeviceConfigurationOverride(DeviceConfigurationOverride.ForcedSize(DpSize(width.dp, height.dp))) {
