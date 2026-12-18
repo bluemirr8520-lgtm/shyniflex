@@ -40,6 +40,13 @@ import java.util.concurrent.atomic.AtomicReference
 class PlaybackReturnOrientationTest {
     private val instrumentation get() = InstrumentationRegistry.getInstrumentation()
 
+    @Test fun phoneEofHoldsPortraitPastTheOldDeadline() =
+        verifyNaturalCompletion(Surface.ROTATION_0, ActivityInfo.SCREEN_ORIENTATION_PORTRAIT, phone = true)
+
+    @Test fun phoneBackFromALandscapeListKeepsPortraitAcrossRecreation() =
+        verifyNaturalCompletion(Surface.ROTATION_90, ActivityInfo.SCREEN_ORIENTATION_PORTRAIT,
+            manualBack = true, phone = true)
+
     @Test fun completedVideoRestoresThePortraitListBeforeItsFirstVisibleFrame() =
         verifyNaturalCompletion(Surface.ROTATION_0, ActivityInfo.SCREEN_ORIENTATION_PORTRAIT)
 
@@ -192,7 +199,8 @@ class PlaybackReturnOrientationTest {
             .get(helper) as? PlaybackReturnOrientationState
     }
 
-    private fun verifyNaturalCompletion(rotation: Int, expectedRequest: Int, manualBack: Boolean = false) = withFixture(rotation) { intent, scenario ->
+    private fun verifyNaturalCompletion(rotation: Int, expectedRequest: Int, manualBack: Boolean = false,
+        phone: Boolean = false) = withFixture(rotation, phone) { intent, scenario ->
         var listHost: PlaybackReturnOrientationHostActivity? = null
         val playerActivity = AtomicReference<NativePlayerActivity?>()
         val callback = ActivityLifecycleCallback { activity, stage ->
@@ -245,6 +253,18 @@ class PlaybackReturnOrientationTest {
             assertEquals("Manual Back and normal EOF must keep their original result semantics",
                 if (manualBack) Activity.RESULT_CANCELED else Activity.RESULT_OK,
                 PlaybackReturnOrientationProbe.resultCode.get())
+            if (phone) {
+                assertEquals(Configuration.ORIENTATION_PORTRAIT, frame.configuration)
+                assertEquals(ActivityInfo.SCREEN_ORIENTATION_PORTRAIT, frame.requested)
+                assertTrue(instrumentation.uiAutomation.setRotation(UiAutomation.ROTATION_FREEZE_90))
+                if (manualBack) scenario.recreate()
+                Thread.sleep(2_600)
+                scenario.onActivity {
+                    assertEquals(ActivityInfo.SCREEN_ORIENTATION_PORTRAIT, it.requestedOrientation)
+                    assertEquals(Configuration.ORIENTATION_PORTRAIT, it.resources.configuration.orientation)
+                }
+                return@withFixture
+            }
             assertEquals("The first visible list frame must use its pre-playback direction", rotation, frame.displayRotation)
             assertEquals(if (rotation == Surface.ROTATION_0) Configuration.ORIENTATION_PORTRAIT
                 else Configuration.ORIENTATION_LANDSCAPE, frame.configuration)
@@ -293,7 +313,7 @@ class PlaybackReturnOrientationTest {
         return requireNotNull(PlaybackReturnOrientationProbe.firstVisibleReturn.get())
     }
 
-    private fun withFixture(rotation: Int, block: (Intent, ActivityScenario<PlaybackReturnOrientationHostActivity>) -> Unit) {
+    private fun withFixture(rotation: Int, phone: Boolean = false, block: (Intent, ActivityScenario<PlaybackReturnOrientationHostActivity>) -> Unit) {
         val context = instrumentation.targetContext
         assertTrue("Only the isolated QA app may run orientation fixtures", context.packageName.endsWith(".spoilerqa"))
         assertFalse("Unlock the phone before validating visible orientation", (context.getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager).isKeyguardLocked)
@@ -338,7 +358,9 @@ class PlaybackReturnOrientationTest {
                 sessionId = "synthetic-orientation-session", subtitlesPending = false)
             val playerIntent = Intent(context, NativePlayerActivity::class.java).putExtra("server", server).putExtra("spec", spec.toJson())
             PlaybackReturnOrientationProbe.reset()
-            ActivityScenario.launch(PlaybackReturnOrientationHostActivity::class.java).use { scenario ->
+            val hostIntent = Intent(context, PlaybackReturnOrientationHostActivity::class.java)
+                .putExtra("qa_phone_policy", phone)
+            ActivityScenario.launch<PlaybackReturnOrientationHostActivity>(hostIntent).use { scenario ->
                 waitUntil("The list must settle into its chosen direction before playback", 5_000) {
                     var settled = false
                     scenario.onActivity { settled = displayRotation(it) == rotation && it.window.decorView.hasWindowFocus() }

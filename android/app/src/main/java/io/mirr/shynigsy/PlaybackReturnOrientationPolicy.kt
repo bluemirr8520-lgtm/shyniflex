@@ -6,6 +6,11 @@ import android.view.Surface
 import kotlin.math.abs
 import kotlin.math.min
 
+/** Compact fullscreen browsing returns to portrait even if the phone is still lying sideways. */
+internal fun portraitAfterPlayback(smallestWidthDp: Int, television: Boolean, multiWindow: Boolean,
+    pictureInPicture: Boolean): Boolean =
+    smallestWidthDp in 1 until 600 && !television && !multiWindow && !pictureInPicture
+
 /** Match DisplayRotation.configure, including the platform's reverse-default-rotation overlay. */
 internal fun fixedPlaybackReturnOrientation(configurationOrientation: Int, displayRotation: Int,
     reverseDefaultRotation: Boolean = false): Int? {

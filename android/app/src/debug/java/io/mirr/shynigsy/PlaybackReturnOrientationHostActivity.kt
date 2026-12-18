@@ -13,7 +13,11 @@ import java.util.concurrent.atomic.AtomicReference
 
 /** Isolated instrumentation host; not compiled into any release APK. */
 class PlaybackReturnOrientationHostActivity : ComponentActivity() {
-    private val returnOrientation by lazy { PlaybackReturnOrientation(this) }
+    // Existing direction/pose tests exercise the large-screen policy on a phone.
+    private val returnOrientation by lazy {
+        if (intent.getBooleanExtra("qa_phone_policy", false)) PlaybackReturnOrientation(this)
+        else PlaybackReturnOrientation(this) { 600 }
+    }
     private var returned = false
     private lateinit var label: TextView
     private val playback = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->

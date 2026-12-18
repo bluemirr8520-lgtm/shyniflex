@@ -198,6 +198,7 @@ class MainActivity : ComponentActivity() {
     override fun onStop() {
         playbackOrientation.onStop(isChangingConfigurations)
         if (::model.isInitialized) model.cancelTvQrLogin()
+        if (::model.isInitialized) model.cancelContinuePrefetch()
         ArtworkBrowsingState.process.stopped(artworkBrowsingOwner)
         super.onStop()
     }

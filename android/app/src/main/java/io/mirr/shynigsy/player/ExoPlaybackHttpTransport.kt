@@ -14,7 +14,7 @@ internal object ExoPlaybackHttpTransport {
     // Each source still owns its OkHttpDataSource.Factory and scoped headers. Cancelling
     // that source cancels its Call; it must never shut down this shared dispatcher/pool.
     val client: OkHttpClient by lazy {
-        OkHttpClient.Builder()
+        io.mirr.shynigsy.data.MediaHttpTransport.newBuilder()
             .cookieJar(CookieJar.NO_COOKIES)
             .authenticator(Authenticator.NONE)
             .proxyAuthenticator(Authenticator.NONE)

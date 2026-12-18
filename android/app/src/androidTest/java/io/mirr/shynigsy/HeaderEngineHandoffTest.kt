@@ -64,7 +64,11 @@ class HeaderEngineHandoffTest {
 
     @Test fun savedZoomKeepsExoAndResizeControlsNeverReplaceThePlayingEngine() = handoff("exo", verifyResize = true)
 
-    private fun handoff(preference: String, verifyResize: Boolean = false) {
+    @Test fun freshExoOriginalStartsAtZeroTwice() = repeat(2) { handoff("exo", startMs = 0) }
+
+    @Test fun freshMpvOriginalStartsAtZeroTwice() = repeat(2) { handoff("mpv", startMs = 0) }
+
+    private fun handoff(preference: String, verifyResize: Boolean = false, startMs: Long = RESUME_MS) {
         val context = instrumentation.targetContext
         requireSyntheticEnvironment(context)
         val settings = context.getSharedPreferences("gsy_settings", Context.MODE_PRIVATE)
@@ -84,7 +88,7 @@ class HeaderEngineHandoffTest {
                     viewItemId = VIEW_ITEM, playbackPartId = PART)
                 val spec = PlaybackSpec(item.title, "${fixture.origin}/stream/$PART?ticket=$TICKET",
                     itemId = ITEM, libraryId = VIEW, partId = PART, viewItemId = VIEW_ITEM,
-                    resumeMs = RESUME_MS, durationMs = 6_000, sessionId = "synthetic-header-session",
+                    resumeMs = startMs, durationMs = 6_000, sessionId = "synthetic-header-session",
                     progressToken = "synthetic-header-context", sourceItem = item, subtitlesPending = true)
                 val intent = Intent(context, NativePlayerActivity::class.java)
                     .putExtra("server", fixture.origin).putExtra("spec", spec.toJson())
@@ -109,7 +113,7 @@ class HeaderEngineHandoffTest {
                     waitFor(scenario, "The selected engine must decode the source, advance from its resume point and retain external Korean subtitles", 12_000) { activity ->
                         val active = field<Player?>(activity, "player")
                         active != null && (if (preference == "exo") active is ExoPlayer else active is MpvPlayer) && firstFrame.get() && active.isPlaying &&
-                            active.currentPosition >= RESUME_MS + 300 && active.currentPosition < 5_500 &&
+                            active.currentPosition >= startMs + 300 && active.currentPosition < 5_500 &&
                             active.currentTracks.groups.any { it.type == C.TRACK_TYPE_VIDEO && it.isSelected } &&
                             active.currentTracks.groups.any { it.type == C.TRACK_TYPE_AUDIO && it.isSelected } &&
                             field<PlexSubtitleOverlayView>(activity, "subtitleOverlay").subtitleText == SUBTITLE

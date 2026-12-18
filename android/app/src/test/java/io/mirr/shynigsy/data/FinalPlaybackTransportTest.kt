@@ -1,5 +1,6 @@
 package io.mirr.shynigsy.data
 
+import io.mirr.shynigsy.player.prepareContinuousEpisode
 import kotlinx.coroutines.*
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.mockwebserver.Dispatcher
@@ -191,6 +192,36 @@ class FinalPlaybackTransportTest {
         val subtitle = client.playbackSubtitles(ready).single()
         assertEquals("original-ticket", subtitle.url.toHttpUrl().queryParameter("ticket"))
         assertEquals(1, requests.count { it.requestUrl!!.encodedPath == "/stream-ticket/90" })
+    }
+
+    @Test fun continuousCellularUhdStartsAtZeroWithoutAnOriginalTicket() = runBlocking {
+        eac3SingleStream = true
+        uhdAudioBitrate = 768_000
+        val previous = PlaybackSpec("Previous", "https://media.test/previous", itemId = 22,
+            libraryId = 8, partId = 89, navigationQuery = "series")
+        val transports = mutableListOf<PlaybackSpec>()
+        val ready = client.prepareContinuousEpisode(item, previous, { PlaybackNetwork.CELLULAR }) { transports += it }
+        assertEquals(listOf(ready), transports)
+        assertEquals(480, ready.conversionHeight)
+        assertEquals("series", ready.navigationQuery)
+        assertEquals(0L, ready.resumeMs)
+        assertEquals("0", creates().single().requestUrl!!.queryParameter("start_ms"))
+        assertEquals(1, decisions.size)
+        assertEquals(1, requests.count { it.requestUrl!!.encodedPath == "/playback/transcode-ticket/90" })
+        assertTrue(subtitleReads().isEmpty())
+    }
+
+    @Test fun continuousCellularUhdHonorsExplicitOriginal() = runBlocking {
+        eac3SingleStream = true
+        uhdAudioBitrate = 768_000
+        val previous = PlaybackSpec("Previous", "https://media.test/previous", itemId = 22,
+            libraryId = 8, partId = 89, qualitySelectionExplicit = true)
+        val ready = client.prepareContinuousEpisode(item, previous, { PlaybackNetwork.CELLULAR }) {}
+        assertTrue(ready.qualitySelectionExplicit)
+        assertNull(ready.conversionHeight)
+        assertEquals(0L, ready.resumeMs)
+        assertEquals(0, created.get())
+        assertFalse(requests.any { it.requestUrl!!.encodedPath == "/playback/transcode-ticket/90" })
     }
 
     @Test fun cellularUhdEpisodeRejectsUnverifiedTicketsAndCannotFallBackToOriginal() = runBlocking {

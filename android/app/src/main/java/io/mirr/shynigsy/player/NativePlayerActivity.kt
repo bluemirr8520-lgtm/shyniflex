@@ -1786,6 +1786,7 @@ class NativePlayerActivity : AppCompatActivity() {
                         ExoPictureRenderersFactory(this@NativePlayerActivity, passthrough)
                     else ExoAudioRenderersFactory(this@NativePlayerActivity, passthrough))
                 }.setMediaSourceFactory(mediaSource)
+                    .setLoadControl(exoPlaybackLoadControl(fastOriginalNetwork(this@NativePlayerActivity, spec.isServerConversion)))
                     .setHandleAudioBecomingNoisy(true).build().apply {
                         initializingExo = this
                         setAudioAttributes(AudioAttributes.DEFAULT, true)
@@ -5643,12 +5644,8 @@ class NativePlayerActivity : AppCompatActivity() {
                     !playbackAuthentication.isCurrent(epoch) || !samePlaybackPresenceSource(previous.spec, spec) ||
                     closeLockedSpoilerPlayback()) return@launch
                 val next = withTimeout(20_000) {
-                    var preparedNext = client.playback(target, deferSubtitles = true, deferHlsTransport = true)
-                        .copy(resumeMs = 0, navigationQuery = previous.spec.navigationQuery)
-                    preparedNext = applyPlaybackNetworkQuality(preparedNext, currentPlaybackNetwork(this@NativePlayerActivity), previous.spec) { source, height, position ->
-                        client.convertInitialPlayback(source, height, position).also(::rememberHlsTransport)
-                    }
-                    client.preparePlaybackTransport(preparedNext).also(::rememberHlsTransport)
+                    client.prepareContinuousEpisode(target, previous.spec,
+                        { currentPlaybackNetwork(this@NativePlayerActivity) }, ::rememberHlsTransport)
                 }
                 if (exiting || isDestroyed || !visible || !activityStarted || player !== active || client.token != account ||
                     !playbackAuthentication.isCurrent(epoch) || !samePlaybackPresenceSource(previous.spec, spec) ||

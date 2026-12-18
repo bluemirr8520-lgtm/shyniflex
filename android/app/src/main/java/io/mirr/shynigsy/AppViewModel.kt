@@ -256,6 +256,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     private var detailVersionsGrant: Long? = null
     private var detailVersionsSnapshot: List<MediaVersion>? = null
     private val detailVersionsHandoff = PlaybackVersionsHandoff(viewModelScope)
+    private val continueVersions = ContinueVersionsPrefetch(viewModelScope)
     private val continueDetailsCache = linkedMapOf<ContinueIdentity, MediaItem>()
     private data class CollectionWatchOverride(val first: MediaItem, val second: Boolean,
         val savedAt: Long = android.os.SystemClock.elapsedRealtime())
@@ -590,6 +591,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun launchRequest(keepCompletedEpisodePending: Boolean = false, quiet: Boolean = false, block: suspend () -> Unit): Job {
+        cancelContinuePrefetch()
         dismissPlaybackResolution()
         requestJob?.cancel()
         val current = ++revision
@@ -1673,6 +1675,33 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun cancelContinuePrefetch() = continueVersions.clear()
+
+    private fun scheduleContinuePrefetch(active: ShyniClient, source: MediaItem) {
+        val account = active.token
+        if (account.isNullOrBlank() || !source.playable || source.id <= 0 || source.libraryId <= 0 ||
+            (source.viewItemId ?: 0) <= 0) return cancelContinuePrefetch()
+        val key = continueIdentity(source)
+        val owner = PlaybackVersionsOwner.capture(active, source, SpoilerAccessRegistry.changes.value)
+        continueVersions.select(owner, isCurrent = {
+            val now = mutableState.value
+            active === client && now.loggedIn && now.library == null && !now.searchOpen && now.detailStack.isEmpty() &&
+                now.playback == null && now.playbackResolution == null && (!now.busy || now.homeLoading) &&
+                selectedContinueIdentity == key && (!source.isSpoiler || (now.spoilerUnlocked && active.spoilerUnlocked)) &&
+                visibleHomeContinue(now).firstOrNull { continueIdentity(it) == key }?.let {
+                    PlaybackVersionsOwner.capture(active, it, SpoilerAccessRegistry.changes.value)
+                } == owner
+        }, canStart = {
+            val app = getApplication<Application>()
+            when (currentPlaybackNetwork(app)) {
+                PlaybackNetwork.WIFI, PlaybackNetwork.OTHER -> runCatching {
+                    app.getSystemService(android.net.ConnectivityManager::class.java)?.isActiveNetworkMetered == false
+                }.getOrDefault(false)
+                else -> false
+            }
+        }) { active.versions(source, expectedToken = account) }
+    }
+
     /** Hover/focus enriches the hero independently of navigation and playback requests. */
     fun selectContinueItem(item: MediaItem) {
         val active = client ?: return
@@ -1681,6 +1710,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         if (item.isSpoiler && !active.spoilerUnlocked) { clearSpoilerUi(); return }
         val key = continueIdentity(item)
         val source = visibleHomeContinue(snapshot).firstOrNull { continueIdentity(it) == key } ?: return
+        scheduleContinuePrefetch(active, source)
         if (selectedContinueIdentity == key &&
             (continueDetailsJob?.isActive == true || key in continueDetailsCache)) {
             snapshot.continueDetails?.let { details ->
@@ -1740,6 +1770,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     )
 
     private fun clearContinueSelection(clearCache: Boolean = true) {
+        cancelContinuePrefetch()
         continueDetailsJob?.cancel()
         continueDetailsJob = null
         continueDetailsRevision++
@@ -2136,6 +2167,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         if (item.isSpoiler && !active.spoilerUnlocked) { clearSpoilerUi(); return }
         val snapshot = mutableState.value
         if (!item.playable || (snapshot.busy && !snapshot.homeLoading)) return
+        io.mirr.shynigsy.player.warmSelectedEngine(viewModelScope, getApplication())
         cancelDetailDiscoveryJobs()
         continueDetailsJob?.cancel()
         continueDetailsJob = null
@@ -2152,6 +2184,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         val pendingVersions = if (cachedVersions == null &&
             snapshot.detailStack.lastOrNull()?.item?.let(::continueIdentity) == continueIdentity(item)) {
             detailVersionsHandoff.take(versionsOwner)
+        } else if (cachedVersions == null && snapshot.detailStack.isEmpty()) {
+            continueVersions.take(versionsOwner)
         } else null
         val playbackRequest = launchRequest {
             val owner = HomeContinueOwner(active, active.token)

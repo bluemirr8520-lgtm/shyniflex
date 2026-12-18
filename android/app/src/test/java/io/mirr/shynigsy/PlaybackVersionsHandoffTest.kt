@@ -14,8 +14,10 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.yield
 import okhttp3.Call
 import okhttp3.EventListener
 import okhttp3.OkHttpClient
@@ -135,6 +137,104 @@ class PlaybackVersionsHandoffTest {
             assertTrue(f.cancelled.await(3, TimeUnit.SECONDS))
             assertTrue(pending.result.isCancelled)
             assertNull(f.handoff.take(f.owner()))
+        }
+    }
+
+    @Test fun continuePlayTakesDelayedVersionsBeforeHttpCompletesAndIssuesOnlyOneRead() = runBlocking {
+        Fixture().use { f ->
+            val prefetch = ContinueVersionsPrefetch(this, debounceMs = 0)
+            val owner = f.owner()
+            prefetch.select(owner, { true }, { true }) { f.client.versions(f.item, "fixture-account") }
+            withTimeout(3_000) { while (f.arrived.count > 0) delay(5) }
+            prefetch.select(owner, { true }, { true }) { error("Duplicate focus must not restart the read") }
+            val work = requireNotNull(prefetch.take(owner))
+            assertFalse(work.result.isCompleted)
+            prefetch.clear()
+            assertNull(prefetch.take(owner))
+            f.release.countDown()
+            assertEquals(90, work.await().single().partId)
+            assertEquals(1, f.server.requestCount)
+            assertEquals("/playback/versions", f.server.takeRequest().path)
+        }
+    }
+
+    @Test fun continueReadyResultIsSingleUseAndExpiresEvenIfTimerHasNotRun() = runBlocking {
+        Fixture().use { f ->
+            var now = 0L
+            val prefetch = ContinueVersionsPrefetch(this, debounceMs = 0, lifetimeMs = 8_000) { now }
+            val owner = f.owner()
+            var calls = 0
+            suspend fun focus() {
+                prefetch.select(owner, { true }, { true }) {
+                    calls++
+                    listOf(MediaVersion(90, "합성 파일"))
+                }
+                yield()
+                yield()
+            }
+            focus()
+            val ready = requireNotNull(prefetch.take(owner))
+            assertTrue(ready.result.isCompleted)
+            assertEquals(90, ready.await().single().partId)
+            assertNull(prefetch.take(owner))
+            focus()
+            now = 8_000
+            assertNull(prefetch.take(owner))
+            assertEquals(2, calls)
+        }
+    }
+
+    @Test fun quickTapMeteredNetworkAndLostFocusDoNotStartSpeculativeRequests() = runBlocking {
+        Fixture().use { f ->
+            val owner = f.owner()
+            val quick = ContinueVersionsPrefetch(this, debounceMs = 10_000)
+            quick.select(owner, { true }, { true }) { f.client.versions(f.item) }
+            assertNull(quick.take(owner))
+            val prefetch = ContinueVersionsPrefetch(this, debounceMs = 0)
+            prefetch.select(owner, { true }, { false }) { f.client.versions(f.item) }
+            yield()
+            assertNull(prefetch.take(owner))
+            prefetch.select(owner, { false }, { true }) { f.client.versions(f.item) }
+            yield()
+            assertNull(prefetch.take(owner))
+            assertEquals(0, f.server.requestCount)
+        }
+    }
+
+    @Test fun changedFileGrantAccountAndLockedSelectionCannotReuseWarmedVersions() = runBlocking {
+        Fixture().use { f ->
+            val owner = f.owner()
+            val prefetch = ContinueVersionsPrefetch(this, debounceMs = 0)
+            var unlocked = true
+            suspend fun focus() {
+                prefetch.select(owner, { unlocked }, { true }) { listOf(MediaVersion(90, "합성 파일")) }
+                yield()
+                yield()
+            }
+            focus()
+            assertNull(prefetch.take(f.owner(f.item.copy(playbackPartId = 91))))
+            focus()
+            assertNull(prefetch.take(f.owner(grant = 2)))
+            focus()
+            unlocked = false
+            assertNull(prefetch.take(owner))
+            unlocked = true
+            focus()
+            f.client.token = "new-account"
+            assertNull(prefetch.take(f.owner()))
+            assertTrue(runCatching { f.client.versions(f.item, "fixture-account") }.isFailure)
+            assertEquals(0, f.server.requestCount)
+        }
+    }
+
+    @Test fun leavingContinueCancelsHttpInFlight() = runBlocking {
+        Fixture().use { f ->
+            val prefetch = ContinueVersionsPrefetch(this, debounceMs = 0)
+            prefetch.select(f.owner(), { true }, { true }) { f.client.versions(f.item) }
+            withTimeout(3_000) { while (f.arrived.count > 0) delay(5) }
+            prefetch.clear()
+            withTimeout(3_000) { while (f.cancelled.count > 0) delay(5) }
+            assertNull(prefetch.take(f.owner()))
         }
     }
 

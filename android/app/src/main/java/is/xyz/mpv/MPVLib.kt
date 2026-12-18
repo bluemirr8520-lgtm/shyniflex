@@ -15,6 +15,9 @@ object MPVLib {
         }
     }
 
+    // Initializing this object loads the two libraries without creating an engine.
+    internal fun preloadLibraries() = Unit
+
     external fun create(appctx: Context)
     external fun init()
     external fun destroy()

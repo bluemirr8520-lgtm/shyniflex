@@ -65,7 +65,7 @@ data class IndexedLibraryPage(val offset: Int, val page: MediaPage)
 class ShyniClient(
     val server: String,
     token: String? = null,
-    httpClient: OkHttpClient = OkHttpClient(),
+    httpClient: OkHttpClient = MediaHttpTransport.newBuilder().build(),
     val deviceId: String = UUID.randomUUID().toString(),
 ) : TvPairingApi {
     private val completionScopeOwner = Any()
@@ -2820,9 +2820,9 @@ class ShyniClient(
     }
 
     /** Available source files supplied by Shyni; this never changes account transcode policy. */
-    suspend fun versions(item: MediaItem): List<MediaVersion> = withContext(Dispatchers.Default) {
+    suspend fun versions(item: MediaItem, expectedToken: String? = null): List<MediaVersion> = withContext(Dispatchers.Default) {
         val response = try {
-            request("/playback/versions", decisionBody(item), spoiler = item.isSpoiler)
+            request("/playback/versions", decisionBody(item), spoiler = item.isSpoiler, expectedToken = expectedToken)
         } catch (error: ApiException) {
             val knownFile = knownEpisodeFile(item)
             if (!error.isEpisodeIdentityFailure() || knownFile == null) throw error

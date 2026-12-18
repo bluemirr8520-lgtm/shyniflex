@@ -39,6 +39,18 @@ import org.junit.runner.RunWith
 /** Isolated preferences and a transport interceptor keep every request off real servers. */
 @RunWith(AndroidJUnit4::class)
 class PlaybackResolutionFlowTest {
+    @Test fun unseenMovieUsesTheDetailReadAndStartsAtZeroWithoutHistory() =
+        withFixture(singleResolution = true, unseen = true) {
+            main { model.openItem(movie) }
+            await { model.state.value.versions.isNotEmpty() && !model.state.value.busy }
+            assertTrue(decisions.isEmpty())
+            main { model.play(movie) }
+            await { model.state.value.playback != null }
+            assertEquals(0L, model.state.value.playback?.resumeMs)
+            assertEquals(listOf(90), decisions)
+            assertEquals(1, versions.get())
+        }
+
     @Test fun playingWhileDetailVersionsAreLoadingReusesTheOriginalRequest() =
         withFixture(singleResolution = true, delayedVersions = true) {
             openDelayedDetail()
@@ -179,13 +191,13 @@ class PlaybackResolutionFlowTest {
     }
 
     private fun withFixture(singleResolution: Boolean = false, delayedVersions: Boolean = false,
-        privateMovie: Boolean = false, block: suspend Fixture.() -> Unit) = runBlocking {
-        val fixture = Fixture(singleResolution, delayedVersions, privateMovie)
-        try { fixture.block(); assertTrue(fixture.unexpected.isEmpty()) }
+        privateMovie: Boolean = false, unseen: Boolean = false, block: suspend Fixture.() -> Unit) = runBlocking {
+        val fixture = Fixture(singleResolution, delayedVersions, privateMovie, unseen)
+        try { fixture.block(); assertTrue("Unexpected requests: " + fixture.unexpected, fixture.unexpected.isEmpty()) }
         finally { fixture.close() }
     }
 
-    private class Fixture(singleResolution: Boolean, delayedVersions: Boolean, privateMovie: Boolean) {
+    private class Fixture(singleResolution: Boolean, delayedVersions: Boolean, privateMovie: Boolean, unseen: Boolean) {
         private val instrumentation = InstrumentationRegistry.getInstrumentation()
         private val application = FixtureApplication(ApplicationProvider.getApplicationContext<Application>())
         private val store = ViewModelStore()
@@ -195,7 +207,7 @@ class PlaybackResolutionFlowTest {
         val finishedVersions = AtomicInteger()
         val decisions = CopyOnWriteArrayList<Int>()
         val unexpected = CopyOnWriteArrayList<String>()
-        val movie = MediaItem(23, 8, "합성 영화", "movie", viewItemId = 501, resumeMs = 42_000,
+        val movie = MediaItem(23, 8, "합성 영화", "movie", viewItemId = 501, resumeMs = if (unseen) 0 else 42_000,
             durationMs = 120_000, isSpoiler = privateMovie)
         private val transport = OkHttpClient.Builder().dns(object : Dns {
             override fun lookup(hostname: String): List<InetAddress> = throw IOException("Fixture must never use DNS")
@@ -222,9 +234,12 @@ class PlaybackResolutionFlowTest {
                         "view_item_id":501,"decision":"direct_play"}"""
                 }
                 "/stream-ticket/90", "/stream-ticket/91" -> """{"ticket":"synthetic-ticket"}"""
-                "/playback/progress" -> """{"items":[{"metadata_item_id":23,"position_ms":42000,"duration_ms":120000}]}"""
+                "/playback/progress" -> if (unseen) """{"items":[]}""" else
+                    """{"items":[{"metadata_item_id":23,"position_ms":42000,"duration_ms":120000}]}"""
                 "/libraries/8/movies/23" -> """{"id":23,"title":"합성 영화","type":"movie",
                     "view_item_id":501,"duration_ms":120000,"spoiler_enabled":$privateMovie,"cast":[]}"""
+                // Returning Home also polls the current lock state independently of Play.
+                "/spoiler/client/status" -> """{"enabled":false,"unlocked":false}"""
                 "/spoiler/client/unlock" -> """{"token":"spc_resolution-fixture","expires_in":1800}"""
                 "/spoiler/client/lock" -> """{"ok":true}"""
                 else -> {

@@ -8,8 +8,10 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
-/** A pending catalog read, never a playback grant or a completed-result cache. */
+/** Identity of a catalog read, never a playback grant. */
 internal data class PlaybackVersionsOwner(
     private val client: ShyniClient,
     private val server: String,
@@ -72,5 +74,67 @@ internal class PlaybackVersionsHandoff(private val scope: CoroutineScope) {
         pending = null
         work.transferred = true
         return work
+    }
+}
+
+/**
+ * One speculative catalog read for the focused Continue card. Confined to the
+ * ViewModel's main dispatcher. Neither resume progress nor a ticket is cached.
+ */
+internal class ContinueVersionsPrefetch(
+    private val scope: CoroutineScope,
+    private val debounceMs: Long = 300,
+    private val lifetimeMs: Long = 8_000,
+    private val clockMs: () -> Long = { System.nanoTime() / 1_000_000 },
+) {
+    private class Entry(val owner: PlaybackVersionsOwner, val isCurrent: () -> Boolean) {
+        var timer: Job? = null
+        var pending: PlaybackVersionsHandoff.Pending? = null
+        var startedAt = 0L
+    }
+    private var entry: Entry? = null
+
+    fun select(owner: PlaybackVersionsOwner, isCurrent: () -> Boolean, canStart: () -> Boolean,
+        request: suspend () -> List<MediaVersion>) {
+        if (entry?.owner == owner) return
+        clear()
+        val selected = Entry(owner, isCurrent)
+        entry = selected
+        selected.timer = scope.launch {
+            delay(debounceMs)
+            if (entry !== selected) return@launch
+            if (!isCurrent() || !canStart()) {
+                entry = null
+                return@launch
+            }
+            // A sibling job can outlive the expiry timer once playback owns the read.
+            val result = scope.async(start = CoroutineStart.LAZY) { request() }
+            selected.startedAt = clockMs()
+            selected.pending = PlaybackVersionsHandoff.Pending(owner, result)
+            result.start()
+            delay(lifetimeMs)
+            if (entry === selected) clear()
+        }
+    }
+
+    fun take(owner: PlaybackVersionsOwner): PlaybackVersionsHandoff.Pending? {
+        val selected = entry ?: return null
+        entry = null
+        selected.timer?.cancel()
+        // Never wait for a focus delay. An immediate tap uses the normal playback request.
+        val work = selected.pending ?: return null
+        if (owner != selected.owner || work.result.isCancelled ||
+            clockMs() - selected.startedAt !in 0L until lifetimeMs || !selected.isCurrent()) {
+            work.cancel()
+            return null
+        }
+        return work
+    }
+
+    fun clear() {
+        val previous = entry ?: return
+        entry = null
+        previous.timer?.cancel()
+        previous.pending?.cancel()
     }
 }
