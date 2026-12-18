@@ -40,6 +40,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -55,7 +56,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
-import androidx.compose.ui.graphics.RectangleShape
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
@@ -137,24 +138,30 @@ internal fun GlobalSearchContent(
             focusRequested = true
         }
     }
-    LazyVerticalGrid(if (television) GridCells.Adaptive(152.dp) else GridCells.Adaptive(345.dp), state = grid,
+    LazyVerticalGrid(if (television) GridCells.Adaptive(124.dp) else GridCells.Adaptive(345.dp), state = grid,
         modifier = modifier.fillMaxSize().testTag("global-search"),
-        contentPadding = if (television) PaddingValues(16.dp) else PaddingValues(start = 16.dp, top = 8.dp, end = 16.dp, bottom = 24.dp),
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        contentPadding = if (television) PaddingValues(start = 36.dp, top = 8.dp, end = 36.dp, bottom = 24.dp)
+            else PaddingValues(start = 16.dp, top = 8.dp, end = 16.dp, bottom = 24.dp),
+        horizontalArrangement = Arrangement.spacedBy(if (television) 12.dp else 6.dp),
         verticalArrangement = Arrangement.spacedBy(if (television) 14.dp else 10.dp)) {
         item(span = { GridItemSpan(maxLineSpan) }, key = "search-input") {
             if (!television) {
                 PlezySearchField(text, { text = it }, "제목 검색", !busy || searchHydrating, "global-search",
                     onClear = { text = ""; inputFocus.requestFocus(); keyboard?.show() },
                     onSearch = ::submit, modifier = Modifier.fillMaxWidth(), focus = inputFocus)
-            } else Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp),
+            } else Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp),
                 verticalAlignment = Alignment.CenterVertically) {
                 OutlinedTextField(text, { text = it }, label = { Text("제목 검색") }, singleLine = true,
-                    shape = RectangleShape, modifier = Modifier.weight(1f).focusRequester(inputFocus)
-                        .tvOnlyFocus().testTag("global-search-input"),
+                    leadingIcon = { Icon(Icons.Rounded.Search, null, Modifier.size(22.dp)) },
+                    shape = CircleShape,
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedContainerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                        unfocusedContainerColor = MaterialTheme.colorScheme.surfaceContainer,
+                        unfocusedBorderColor = Color.Transparent),
+                    modifier = Modifier.weight(1f).focusRequester(inputFocus).testTag("global-search-input"),
                     keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
                     keyboardActions = KeyboardActions(onSearch = { submit() }))
-                TvAction("검색", Modifier.widthIn(min = 64.dp).testTag("global-search-submit"),
+                PlezyTvAction("검색", Modifier.widthIn(min = 82.dp).testTag("global-search-submit"), primary = true,
                     enabled = (!busy || searchHydrating) && text.isNotBlank(), onClick = ::submit)
             }
         }
@@ -200,20 +207,26 @@ internal fun GlobalSearchContent(
                 .testTag("global-search-result-$identity")
             if (!television) {
                 PlezySearchResult(item, knownLibraries[item.libraryId to item.isSpoiler], identity, interaction, artwork)
-            } else Column(interaction.padding(3.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Box(Modifier.fillMaxWidth().aspectRatio(2f / 3f).background(MaterialTheme.colorScheme.surfaceContainer)) {
+            } else Column(interaction.padding(4.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                Box(Modifier.fillMaxWidth().aspectRatio(2f / 3f).clip(RoundedCornerShape(8.dp))
+                    .background(MaterialTheme.colorScheme.surfaceContainer)) {
                     artwork(item, Modifier.fillMaxSize())
-                    if (item.watched) Text("보았음", Modifier.align(Alignment.TopEnd)
-                        .background(MaterialTheme.colorScheme.surface).padding(4.dp),
-                        color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.labelSmall)
+                    if (item.watched) WatchedBadge(Modifier.align(Alignment.TopEnd).padding(4.dp), compact = true)
                 }
-                Text(item.title, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold,
+                Text(item.title, fontSize = 14.sp, lineHeight = 18.sp, fontWeight = FontWeight.SemiBold,
                     minLines = 1, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                if (item.type == "episode") Text(episodeLabel(item), style = MaterialTheme.typography.labelSmall,
+                if (item.type == "episode") Text(episodeLabel(item), fontSize = 12.sp, lineHeight = 15.sp,
                     maxLines = 1, overflow = TextOverflow.Ellipsis, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                Text(knownLibraries.getValue(item.libraryId to item.isSpoiler).title,
-                    Modifier.testTag("global-search-library-$identity"), style = MaterialTheme.typography.labelSmall,
-                    maxLines = 1, overflow = TextOverflow.Ellipsis, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                    if (item.type != "episode" && item.year != null)
+                        Text(item.year.toString(), fontSize = 12.sp, lineHeight = 15.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    knownLibraries[item.libraryId to item.isSpoiler]?.let { library ->
+                        Text(library.title, Modifier.testTag("global-search-library-$identity"),
+                            fontSize = 12.sp, lineHeight = 15.sp, maxLines = 1,
+                            overflow = TextOverflow.Ellipsis, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
             }
         }
     }

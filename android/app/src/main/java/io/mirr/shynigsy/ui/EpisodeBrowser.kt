@@ -31,6 +31,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -50,14 +51,15 @@ internal fun CompactEpisodeRow(
     artwork: @Composable (MediaItem, Modifier) -> Unit,
     modifier: Modifier = Modifier,
     onWatchedChange: ((MediaItem, Boolean) -> Unit)? = null,
+    television: Boolean = false,
 ) {
     var focused by remember { mutableStateOf(false) }
-    val shape = RoundedCornerShape(4.dp)
+    val shape = RoundedCornerShape(if (television) 8.dp else 4.dp)
     val accent = MaterialTheme.colorScheme.primary
     val progress = if (!item.watched && item.resumeMs > 0 && item.durationMs > 0)
         (item.resumeMs.toDouble() / item.durationMs).coerceIn(0.0, 1.0).toFloat() else null
     val canChange = canChangeWatchState(item)
-    Row(modifier.fillMaxWidth().heightIn(min = 100.dp)
+    Row(modifier.fillMaxWidth().heightIn(min = if (television) 92.dp else 100.dp)
         .onFocusChanged { focused = it.hasFocus }
         .onPreviewKeyEvent { event ->
             if (!busy && canChange && event.nativeKeyEvent.keyCode == KeyEvent.KEYCODE_MENU) {
@@ -66,15 +68,20 @@ internal fun CompactEpisodeRow(
             } else false
         }
         .clip(shape)
-        .background(if (focused) accent.copy(alpha = .12f) else MaterialTheme.colorScheme.surfaceContainer)
+        .background(when {
+            focused && television -> MaterialTheme.colorScheme.surfaceContainerHigh
+            focused -> accent.copy(alpha = .12f)
+            else -> MaterialTheme.colorScheme.surfaceContainer
+        })
         .border(2.dp, if (focused) accent else Color.Transparent, shape)
         .combinedClickable(enabled = !busy, onClick = { onOpen(item) },
             onLongClickLabel = "시청 상태 변경",
             onLongClick = if (canChange) ({ onWatchOptions(item) }) else null)
         .testTag("compact-episode-${compactMediaIdentity(item)}")
-        .padding(10.dp), horizontalArrangement = Arrangement.spacedBy(16.dp),
+        .padding(10.dp), horizontalArrangement = Arrangement.spacedBy(if (television) 12.dp else 16.dp),
         verticalAlignment = Alignment.CenterVertically) {
-        Box(Modifier.width(100.dp).aspectRatio(16f / 9f).clip(shape)
+        val imageWidth = if (television) minOf(120.dp, LocalConfiguration.current.screenWidthDp.dp * .125f) else 100.dp
+        Box(Modifier.width(imageWidth).aspectRatio(16f / 9f).clip(shape)
             .testTag("compact-episode-art-${compactMediaIdentity(item)}")) {
             artwork(item, Modifier.fillMaxSize())
             if (item.watched) WatchedBadge(Modifier.align(Alignment.TopEnd).padding(2.dp)
@@ -83,7 +90,7 @@ internal fun CompactEpisodeRow(
                 modifier = Modifier.fillMaxWidth().height(3.dp).align(Alignment.BottomCenter))
         }
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-            Text(item.title, fontSize = 18.sp, lineHeight = 22.sp, fontWeight = FontWeight.SemiBold,
+            Text(item.title, fontSize = if (television) 16.sp else 18.sp, lineHeight = 22.sp, fontWeight = FontWeight.SemiBold,
                 maxLines = 2, overflow = TextOverflow.Ellipsis)
             val metadata = listOfNotNull(episodeLabel(item),
                 item.durationMs.takeIf { it > 0 }?.let(::timeLabel)).joinToString(" · ")

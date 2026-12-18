@@ -51,21 +51,22 @@ internal fun CinemaHomeHeader(
     onSearch: () -> Unit,
     modifier: Modifier = Modifier,
     television: Boolean = LocalContext.current.isTelevision(),
+    appName: String = "SHYNIFLEX",
 ) {
     val style = LocalCinemaStyle.current
     val foreground = when (style) {
-        CinemaStyle.CINEMA -> Color(0xFFF4E8D1)
+        CinemaStyle.CINEMA -> Color.White
         CinemaStyle.OTT -> Color.White
         CinemaStyle.LOUNGE -> MaterialTheme.colorScheme.onBackground
     }
-    Row(modifier.fillMaxWidth().padding(horizontal = if (compact) 12.dp else 24.dp, vertical = 4.dp)
+    Row(modifier.fillMaxWidth().padding(horizontal = if (compact) 12.dp else 32.dp, vertical = 4.dp)
         .testTag("cinema-home-header"), verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(if (compact) 2.dp else 8.dp)) {
-        Text("SHYNIFLEX", Modifier.weight(1f).padding(start = 4.dp),
-            color = foreground, fontSize = if (compact) 13.sp else 14.sp,
-            letterSpacing = if (style == CinemaStyle.OTT) .6.sp else if (compact) 2.sp else 3.sp,
-            fontFamily = if (style == CinemaStyle.OTT) FontFamily.SansSerif else FontFamily.Serif,
-            fontWeight = if (style == CinemaStyle.OTT) FontWeight.Bold else FontWeight.Medium,
+        Text(appName, Modifier.weight(1f).padding(start = 4.dp),
+            color = foreground, fontSize = if (compact) 13.sp else 17.sp,
+            letterSpacing = if (style == CinemaStyle.LOUNGE) 2.sp else .6.sp,
+            fontFamily = if (style == CinemaStyle.LOUNGE) FontFamily.Serif else FontFamily.SansSerif,
+            fontWeight = FontWeight.ExtraBold,
             maxLines = 1, overflow = TextOverflow.Ellipsis)
         // Device type owns navigation. A wide phone/tablet still keeps every action at the bottom.
         if (television) {

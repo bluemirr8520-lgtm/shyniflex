@@ -347,7 +347,7 @@ fun ShyniApp(
                         }
                         }
                         if (tv) TvSidebarDrawer(screenKey = screenKey, sidebar = sidebar) {
-                            Box(Modifier.fillMaxSize().padding(horizontal = 32.dp, vertical = 27.dp)) { content() }
+                            content()
                         }
                         else MobilePullToRefresh(screenKey = screenKey, busy = state.busy,
                             onRefresh = viewModel::refresh) { content() }

@@ -3,7 +3,9 @@ package io.mirr.shynigsy.ui
 import android.content.res.Configuration
 import androidx.compose.foundation.layout.Row
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.ui.input.InputMode
+import androidx.compose.ui.input.InputModeManager
+import androidx.compose.ui.platform.LocalInputModeManager
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.getValue
@@ -98,8 +100,10 @@ class TvNavigationTest {
         var refreshes = 0
         var searches = 0
         var chosenLibrary: Int? = null
+        val content = FocusRequester()
+        lateinit var input: InputModeManager
         compose.setContent {
-            val content = remember { FocusRequester() }
+            input = LocalInputModeManager.current
             var searching by remember { mutableStateOf(false) }
             MaterialTheme {
                 Row {
@@ -110,8 +114,9 @@ class TvNavigationTest {
                     TvAction("작품", Modifier.focusRequester(content)) {}
                 }
             }
-            LaunchedEffect(Unit) { content.requestFocus() }
         }
+        compose.runOnIdle { assertTrue(input.requestInputMode(InputMode.Keyboard)) }
+        compose.runOnIdle { assertTrue(content.requestFocus()) }
         compose.onNodeWithText("작품").performKeyInput { pressKey(Key.DirectionLeft) }
         compose.onNodeWithText("홈").assertIsFocused()
         compose.onNodeWithText("홈").performKeyInput { pressKey(Key.DirectionDown) }
@@ -136,16 +141,19 @@ class TvNavigationTest {
     @Test fun directionAndConfirmMoveAndActivateOnlyFocusedAction() {
         var firstClicks = 0
         var secondClicks = 0
+        val first = FocusRequester()
+        lateinit var input: InputModeManager
         compose.setContent {
-            val first = remember { FocusRequester() }
+            input = LocalInputModeManager.current
             MaterialTheme {
                 Row {
                     TvAction("첫 번째", Modifier.focusRequester(first)) { firstClicks++ }
                     TvAction("두 번째") { secondClicks++ }
                 }
             }
-            LaunchedEffect(Unit) { first.requestFocus() }
         }
+        compose.runOnIdle { assertTrue(input.requestInputMode(InputMode.Keyboard)) }
+        compose.runOnIdle { assertTrue(first.requestFocus()) }
         compose.onNodeWithText("첫 번째").assertIsFocused()
         compose.onNodeWithText("첫 번째").performKeyInput { pressKey(Key.DirectionRight) }
         compose.onNodeWithText("두 번째").assertIsFocused()

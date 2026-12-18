@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
@@ -20,6 +21,13 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.List
+import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Replay
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -34,10 +42,12 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.input.InputMode
@@ -212,38 +222,45 @@ internal fun CompactDetailContent(
         focusRequested = if (hasOverviewAction && restoredIndex <= 0) overviewFocus.requestFocus() else focus.requestFocus()
     }
 
-    Row(modifier.fillMaxSize().testTag("compact-detail").padding(horizontal = 16.dp),
-        horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+    val panePadding = if (television) PaddingValues(top = 12.dp, bottom = 24.dp) else PaddingValues(vertical = 16.dp)
+    DetailPanes(item, television, backdropArtwork, modifier.fillMaxSize().testTag("compact-detail")) {
         Column(Modifier.weight(1f).fillMaxHeight().testTag("detail-overview-pane")
-            .verticalScroll(rememberScrollState()).padding(vertical = 16.dp),
+            .verticalScroll(rememberScrollState()).padding(panePadding),
             verticalArrangement = Arrangement.spacedBy(12.dp)) {
             if (!television && onBack != null) TvAction("뒤로", onClick = onBack)
             val surface = MaterialTheme.colorScheme.surface
-            Box(Modifier.fillMaxWidth().background(surface)) {
-                if (item.backdrop != null) {
+            Box(Modifier.fillMaxWidth().then(if (television) Modifier else Modifier.background(surface))) {
+                if (!television && item.backdrop != null) {
                     backdropArtwork(item, Modifier.matchParentSize())
                     Box(Modifier.matchParentSize().background(Brush.horizontalGradient(
                         0f to surface, 0.55f to surface.copy(alpha = .94f), 1f to surface.copy(alpha = .42f))))
                 }
-                Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Column(Modifier.fillMaxWidth().padding(if (television) 0.dp else 16.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Box(Modifier.width(if (item.type == "episode") 140.dp else 116.dp)
+                        val artWidth = if (item.type == "episode") 140.dp else 116.dp
+                        Box(Modifier.width(if (television) minOf(artWidth,
+                            LocalConfiguration.current.screenWidthDp.dp * .15f) else artWidth)
                             .aspectRatio(if (item.type == "episode") 16f / 9f else 2f / 3f)
+                            .then(if (television) Modifier.clip(RoundedCornerShape(8.dp)) else Modifier)
                             .testTag("compact-detail-art")) {
                             artwork(item, Modifier.fillMaxSize())
                             if (item.watched) WatchedBadge(Modifier.align(Alignment.TopEnd).padding(2.dp)
                                 .testTag("compact-detail-watched-${compactMediaIdentity(item)}"), compact = true)
                         }
                         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            Text(item.title, fontSize = 26.sp, lineHeight = 30.sp, fontWeight = FontWeight.Bold,
+                            Text(item.title, fontSize = if (television && item.title.length < 16) 29.sp else 26.sp,
+                                lineHeight = if (television) 34.sp else 30.sp, fontWeight = FontWeight.Bold,
                                 maxLines = 2, overflow = TextOverflow.Ellipsis, modifier = Modifier.testTag("compact-detail-title"))
                             val metadata = if (item.playable) continueHeroMetadata(item) else listOfNotNull(
                                 if (item.type == "season") item.seasonNumber?.let { "시즌 $it" } ?: "시즌" else "시리즈",
                                 item.year?.toString(), children.size.takeIf { it > 0 }?.let { "${it}회차" },
                             ).joinToString(" · ")
-                            if (metadata.isNotBlank()) Text(metadata, fontSize = 16.sp,
+                            if (metadata.isNotBlank()) Text(metadata, fontSize = if (television) 13.sp else 16.sp,
                                 color = MaterialTheme.colorScheme.onSurface,
-                                modifier = Modifier.testTag("compact-detail-metadata"))
+                                modifier = Modifier.testTag("compact-detail-metadata").then(if (television)
+                                    Modifier.background(MaterialTheme.colorScheme.surfaceContainer, CircleShape)
+                                        .padding(horizontal = 11.dp, vertical = 5.dp) else Modifier))
                             if (!item.watched && item.resumeMs > 0) Text("${timeLabel(item.resumeMs)}까지 시청",
                                 fontSize = 15.sp, color = MaterialTheme.colorScheme.primary)
                         }
@@ -259,9 +276,9 @@ internal fun CompactDetailContent(
                                 }
                             }
                         }
-                        if (hasOverviewAction) TvAction("회차 보기", Modifier.focusRequester(overviewFocus)
+                        if (hasOverviewAction) DetailPaneAction("회차 보기", Modifier.focusRequester(overviewFocus)
                             .testTag("compact-detail-episodes-jump").onFocusChanged { if (it.hasFocus) focusedDiscovery = null },
-                            enabled = !busy) {
+                            enabled = !busy, primary = true, icon = Icons.AutoMirrored.Rounded.List) {
                             jumpScope.launch {
                                 list.scrollToItem(firstEpisodeIndex + childKeys.indexOf(restoredChild).coerceAtLeast(0))
                                 if (television) {
@@ -293,16 +310,16 @@ internal fun CompactDetailContent(
             }
         }
         LazyColumn(Modifier.weight(1f).fillMaxHeight().testTag("detail-actions-pane"), state = list,
-            contentPadding = PaddingValues(vertical = 16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            contentPadding = panePadding, verticalArrangement = Arrangement.spacedBy(12.dp)) {
             if (seasons.isNotEmpty()) item(key = "seasons") {
                 LazyRow(state = seasonList, horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.testTag("compact-seasons")) {
                     items(seasons, key = ::compactMediaIdentity) { season ->
-                        TvAction(season.title, modifier = Modifier
+                        DetailPaneAction(season.title, modifier = Modifier
                             .then(if (!item.playable && children.isEmpty() && season == selectedSeason) Modifier.focusRequester(focus) else Modifier)
                             .testTag("compact-season-${compactMediaIdentity(season)}")
                             .onFocusChanged { if (it.hasFocus) focusedDiscovery = null }
                             .semantics { selected = season.id == detail.selectedSeasonId },
-                            enabled = !busy) { onSelectSeason(season) }
+                            selected = season.id == detail.selectedSeasonId, enabled = !busy) { onSelectSeason(season) }
                     }
                 }
             }
@@ -315,17 +332,20 @@ internal fun CompactDetailContent(
                     val canStartOver = item.resumeMs > 0 && !item.watched
                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            if (canStartOver) TvAction("처음부터 보기",
-                                Modifier.weight(1f).testTag("compact-detail-restart"), enabled = !busy) { onPlay(item, true) }
-                            TvAction(if (item.watched) "다시 재생" else if (item.resumeMs > 0) "이어보기" else "재생",
+                            if (canStartOver) DetailPaneAction("처음부터 보기",
+                                Modifier.weight(1f).testTag("compact-detail-restart"), enabled = !busy,
+                                icon = Icons.Rounded.Replay) { onPlay(item, true) }
+                            DetailPaneAction(if (item.watched) "다시 재생" else if (item.resumeMs > 0) "이어보기" else "재생",
                                 modifier = Modifier.weight(1f).focusRequester(focus).testTag("compact-detail-play")
                                     .onFocusChanged { if (it.hasFocus) focusedDiscovery = null },
-                                enabled = !busy) { onPlay(item, item.watched) }
-                            if (!canStartOver && canChangeWatchState(item)) TvAction("시청 상태", Modifier.weight(1f).testTag("compact-detail-watch"),
-                                enabled = !busy) { onWatchOptions(item) }
+                                enabled = !busy, primary = true, icon = Icons.Rounded.PlayArrow) { onPlay(item, item.watched) }
+                            if (!canStartOver && canChangeWatchState(item)) DetailPaneAction("시청 상태",
+                                Modifier.weight(1f).testTag("compact-detail-watch"),
+                                enabled = !busy, icon = Icons.Rounded.Check) { onWatchOptions(item) }
                         }
-                        if (canStartOver && canChangeWatchState(item)) TvAction("시청 상태",
-                            Modifier.fillMaxWidth().testTag("compact-detail-watch"), enabled = !busy) { onWatchOptions(item) }
+                        if (canStartOver && canChangeWatchState(item)) DetailPaneAction("시청 상태",
+                            Modifier.fillMaxWidth().testTag("compact-detail-watch"),
+                            enabled = !busy, icon = Icons.Rounded.Check) { onWatchOptions(item) }
                     }
                 }
                 if (hasResolutionChoice) item(key = "resolution") {
@@ -336,16 +356,60 @@ internal fun CompactDetailContent(
                     CompactEpisodeRow(child, busy, onOpenItem, onWatchOptions, artwork,
                         modifier = Modifier.then(if (compactMediaIdentity(child) == restoredChild) Modifier.focusRequester(focus) else Modifier)
                             .onFocusChanged { if (it.hasFocus) { focusedChildKey = compactMediaIdentity(child); focusedDiscovery = null } },
-                        onWatchedChange = onWatchedChange)
+                        onWatchedChange = onWatchedChange, television = television)
                 }
                 if (children.isEmpty()) item(key = "episode-status") {
                     Text(if (busy) "회차를 불러오는 중입니다" else "표시할 회차가 없습니다", fontSize = 12.sp,
                         modifier = Modifier.testTag(if (busy) "compact-episodes-loading" else "compact-episodes-empty"))
                 }
             }
-            if (item.playable && fileInformation != null) item(key = "file-information") { fileInformation() }
+            if (item.playable && fileInformation != null) item(key = "file-information") {
+                if (television) Box(Modifier.fillMaxWidth().background(
+                    MaterialTheme.colorScheme.surface.copy(alpha = .93f), RoundedCornerShape(12.dp)).padding(14.dp)) {
+                    fileInformation()
+                } else fileInformation()
+            }
         }
     }
+}
+
+@Composable
+private fun DetailPanes(
+    item: MediaItem,
+    television: Boolean,
+    backdrop: @Composable (MediaItem, Modifier) -> Unit,
+    modifier: Modifier,
+    content: @Composable RowScope.() -> Unit,
+) {
+    if (!television) {
+        Row(modifier.padding(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(16.dp), content = content)
+        return
+    }
+    val background = MaterialTheme.colorScheme.background
+    Box(modifier.background(background)) {
+        // Keep the image fixed while the cast and episode columns scroll independently.
+        if (item.backdrop != null) {
+            backdrop(item, Modifier.matchParentSize())
+            Box(Modifier.matchParentSize().background(Brush.horizontalGradient(
+                0f to background.copy(alpha = .95f), .44f to background.copy(alpha = .76f),
+                1f to background.copy(alpha = .26f)))
+                .background(Brush.verticalGradient(
+                    0f to background.copy(alpha = .12f), .48f to background.copy(alpha = .64f), 1f to background)))
+        }
+        val compact = LocalConfiguration.current.screenWidthDp < 640
+        Row(Modifier.fillMaxSize().padding(horizontal = if (compact) 16.dp else 36.dp),
+            horizontalArrangement = Arrangement.spacedBy(if (compact) 12.dp else 24.dp), content = content)
+    }
+}
+
+@Composable
+private fun DetailPaneAction(
+    label: String, modifier: Modifier, enabled: Boolean, selected: Boolean? = null,
+    primary: Boolean = false, icon: ImageVector? = null, onClick: () -> Unit,
+) {
+    if (LocalContext.current.isTelevision()) {
+        PlezyTvAction(label, modifier, enabled, selected, primary, icon, onClick)
+    } else TvAction(label, modifier, enabled, onClick)
 }
 
 @Composable

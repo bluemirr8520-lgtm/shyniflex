@@ -15,7 +15,6 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.key
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawWithCache
@@ -37,7 +36,6 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.sp
-import io.mirr.shynigsy.AppViewModel
 import io.mirr.shynigsy.R
 import io.mirr.shynigsy.data.MediaItem
 import coil3.compose.AsyncImage
@@ -49,7 +47,7 @@ internal val ContinueBackdropSlideFraction = SemanticsPropertyKey<Float>("Contin
 @Composable
 internal fun CinemaHomeBackdrop(
     hero: MediaItem?,
-    model: AppViewModel,
+    artwork: @Composable (MediaItem) -> Unit,
     heroHeight: Dp,
     wide: Boolean,
     modifier: Modifier = Modifier,
@@ -79,15 +77,15 @@ internal fun CinemaHomeBackdrop(
                 Box(Modifier.fillMaxSize().graphicsLayer {
                     translationX = -currentMotion.fraction.value * size.width * direction
                 }.testTag("cinema-backdrop-slide-from")) {
-                    CinemaBackdropArtwork(requireNotNull(from), model)
+                    artwork(requireNotNull(from))
                 }
                 if (to != null) Box(Modifier.fillMaxSize().graphicsLayer {
                     translationX = (1f - currentMotion.fraction.value) * size.width * direction
                 }.testTag("cinema-backdrop-slide-to")) {
-                    CinemaBackdropArtwork(to, model)
+                    artwork(to)
                 }
             }
-        } else if (hero != null) CinemaBackdropArtwork(hero, model)
+        } else if (hero != null) artwork(hero)
         if (style == CinemaStyle.LOUNGE) {
             // The lounge uses the user's page color behind text, including dark custom palettes.
             // No cached bitmap tint or offscreen blur is needed when switching styles.
@@ -116,16 +114,6 @@ internal fun CinemaHomeBackdrop(
         Box(Modifier.fillMaxWidth().height(128.dp).background(Brush.verticalGradient(
             listOf(Color.Black.copy(alpha = .72f), Color.Transparent))))
         }
-    }
-}
-
-/** Both moving layers reuse the ordinary account-scoped artwork loader and image proportions. */
-@Composable
-private fun CinemaBackdropArtwork(item: MediaItem, model: AppViewModel) {
-    if ((item.backdrop ?: item.poster).isNullOrBlank()) return
-    key(item.libraryId, item.id, item.type, item.viewItemId, item.isSpoiler, item.backdrop ?: item.poster) {
-        Poster(item, model, Modifier.fillMaxSize().testTag("cinema-hero-art-${item.libraryId}-${item.id}"),
-            transparentBackground = true, imageUrl = item.backdrop ?: item.poster, imageAlignment = Alignment.CenterEnd)
     }
 }
 

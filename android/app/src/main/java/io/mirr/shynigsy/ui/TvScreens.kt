@@ -4,26 +4,16 @@ import android.view.KeyEvent
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.combinedClickable
-import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.focusable
-import androidx.compose.foundation.hoverable
-import androidx.compose.foundation.gestures.awaitEachGesture
-import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.interaction.MutableInteractionSource
-import androidx.compose.foundation.interaction.collectIsHoveredAsState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.gestures.animateScrollBy
-import androidx.compose.foundation.gestures.BringIntoViewSpec
-import androidx.compose.foundation.gestures.LocalBringIntoViewSpec
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.LazyRow
-import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
@@ -58,9 +48,6 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.input.key.onPreviewKeyEvent
-import androidx.compose.ui.input.pointer.PointerEventPass
-import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
@@ -69,7 +56,6 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.Dp
@@ -88,9 +74,10 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 internal fun Modifier.tvFocus(): Modifier = composed {
     var focused by remember { mutableStateOf(false) }
     val accent = MaterialTheme.colorScheme.primary
+    val shape = if (LocalContext.current.isTelevision()) RoundedCornerShape(8.dp) else RectangleShape
     this.onFocusChanged { focused = it.hasFocus }
-        .border(2.dp, if (focused) accent else Color.Transparent, RectangleShape)
-        .background(if (focused) accent.copy(alpha = .14f) else Color.Transparent, RectangleShape)
+        .border(2.dp, if (focused) accent else Color.Transparent, shape)
+        .background(if (focused) accent.copy(alpha = .14f) else Color.Transparent, shape)
 }
 
 internal fun Modifier.tvOnlyFocus(): Modifier = composed {
@@ -108,7 +95,7 @@ internal fun TvAction(label: String, modifier: Modifier = Modifier, enabled: Boo
 
 @Composable
 internal fun TvHeader(title: String?, onHome: (() -> Unit)? = null) {
-    Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
+    Row(Modifier.fillMaxWidth().padding(start = 36.dp, end = 36.dp, top = 18.dp, bottom = 6.dp),
         verticalAlignment = Alignment.CenterVertically) {
         Text(title ?: "shyniflex", Modifier.weight(1f), style = MaterialTheme.typography.titleLarge,
             fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -225,224 +212,42 @@ internal fun TvSidebar(onLibraries: () -> Unit, onRefresh: () -> Unit, onLogout:
 private fun TvSidebarItem(label: String, icon: ImageVector, selected: Boolean, onClick: () -> Unit, modifier: Modifier = Modifier) {
     var focused by remember { mutableStateOf(false) }
     val interaction = remember { MutableInteractionSource() }
-    val highlighted = selected || focused
-    val accent = MaterialTheme.colorScheme.primary
-    val foreground = cinemaReadableColor(if (highlighted) accent else MaterialTheme.colorScheme.onSurfaceVariant,
-        MaterialTheme.colorScheme.background)
+    val colors = MaterialTheme.colorScheme
+    val foreground = when {
+        focused -> colors.onSurface
+        selected -> colors.primary
+        else -> colors.onSurfaceVariant
+    }
     Surface(modifier = modifier.fillMaxWidth().heightIn(min = 48.dp)
         .semantics { this.selected = selected }
         .onFocusChanged { focused = it.isFocused }
         .clickable(interactionSource = interaction, indication = null, role = Role.Button, onClick = onClick),
-        shape = RectangleShape,
-        color = Color.Transparent) {
-        Row(Modifier.padding(horizontal = 8.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Box(Modifier.width(2.dp).height(if (focused) 24.dp else 18.dp)
-                .background(if (highlighted) accent else Color.Transparent))
-            Icon(icon, null, Modifier.size(24.dp), tint = foreground)
+        shape = RoundedCornerShape(14.dp),
+        color = if (focused) colors.onSurface.copy(alpha = .15f) else Color.Transparent) {
+        Row(Modifier.padding(horizontal = 10.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            Icon(icon, null, Modifier.size(22.dp), tint = foreground)
             Text(label, modifier = Modifier.weight(1f), color = foreground, style = MaterialTheme.typography.bodyMedium,
-                fontWeight = if (focused) FontWeight.Bold else FontWeight.Normal,
+                fontWeight = if (focused || selected) FontWeight.Bold else FontWeight.Normal,
                 maxLines = 2, overflow = TextOverflow.Ellipsis)
         }
     }
 }
 
-@OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class, androidx.compose.ui.ExperimentalComposeUiApi::class)
 @Composable
 internal fun TvHome(state: AppState, model: AppViewModel, onWatchOptions: (MediaItem) -> Unit,
     onAppearance: () -> Unit = {}, onSearch: () -> Unit = {}) {
-    val modelIsTelevision = LocalContext.current.isTelevision()
-    val controlsBusy = state.busy && !state.homeLoading
-    val style = LocalCinemaStyle.current
-    val continuing = remember(state.continueItems, state.spoilerUnlocked) {
-        state.continueItems.filter { state.spoilerUnlocked || !it.isSpoiler }
-    }
-    val recent = remember(state.recentItems, state.spoilerUnlocked) {
-        state.recentItems.filter { state.spoilerUnlocked || !it.isSpoiler }
-    }
-    val libraries = remember(state.libraries, state.spoilerUnlocked) {
-        state.libraries.filter { state.spoilerUnlocked || !it.isSpoiler }
-    }
-    val recentByLibrary = remember(recent) { recent.groupBy { it.libraryId } }
-    var selectedKey by rememberSaveable { mutableStateOf("") }
-    var selectedShelf by rememberSaveable { mutableStateOf("continue") }
-    // Background rotation owns a separate key; it never changes the focused card or its restore target.
-    var heroKey by rememberSaveable { mutableStateOf("") }
-    val continueKeys = continuing.map(::tvMediaKey)
-    val continueRow = rememberLazyListState()
-    val mobileBackdrop = remember { MobileContinueBackdropState() }
-    var heroVisible by remember { mutableStateOf(false) }
-    var heroResumeFocused by remember { mutableStateOf(false) }
-    var touchingContinue by remember { mutableStateOf(false) }
-    var interactionRevision by remember { mutableIntStateOf(0) }
-    val continueInteraction = remember { MutableInteractionSource() }
-    val hoveringContinue by continueInteraction.collectIsHoveredAsState()
-    val heroItem = continuing.firstOrNull { tvMediaKey(it) == heroKey } ?: continuing.firstOrNull()
-    val hero = state.continueDetails?.takeIf { heroItem != null && tvMediaKey(it) == tvMediaKey(heroItem) } ?: heroItem
-    fun selectMobilePoster(key: String) {
-        if (continuing.none { tvMediaKey(it) == key }) return
-        selectedKey = key
-        heroKey = key
-        selectedShelf = "continue"
-        interactionRevision++
-    }
-    ObserveMobileContinueShelf(continueRow, continueKeys, enabled = !modelIsTelevision && !controlsBusy,
-        onBrowse = ::selectMobilePoster,
-        onSettled = { key -> continuing.firstOrNull { tvMediaKey(it) == key }?.let(model::selectContinueItem) },
-        backdrop = mobileBackdrop)
-    LaunchedEffect(continueKeys) {
-        if (heroKey !in continueKeys) heroKey = continueKeys.firstOrNull().orEmpty()
-        if (continueKeys.isEmpty()) heroResumeFocused = false
-    }
-    rememberContinueBackdropRotation(keys = continueKeys, selectedKey = heroItem?.let(::tvMediaKey).orEmpty(),
-        enabled = heroVisible && !controlsBusy && !hoveringContinue && !touchingContinue && !heroResumeFocused &&
-            !continueRow.isScrollInProgress,
-        interactionRevision = interactionRevision,
-        onAdvance = { heroKey = it })
-    val shelfFocus = remember { FocusRequester() }
-    val restoreShelf = selectedShelf.takeIf { key ->
-        if (key == "continue") continuing.isNotEmpty()
-        else libraries.any { "recent-${it.id}" == key && recentByLibrary[it.id].orEmpty().isNotEmpty() }
-    } ?: if (continuing.isNotEmpty()) "continue" else libraries.firstOrNull { recentByLibrary[it.id].orEmpty().isNotEmpty() }
-        ?.let { "recent-${it.id}" }
-    val fallbackFocusSession = remember { TvHomeFocusSession(mutableStateOf(false)) }
-    val focusSession = LocalTvHomeFocusSession.current ?: fallbackFocusSession
-    var focusRequested by remember { mutableStateOf(false) }
-    var shelfAttached by remember(restoreShelf) { mutableStateOf(false) }
-    LaunchedEffect(restoreShelf, shelfAttached, focusSession.interacted.value, focusSession.drawerOpen.value) {
-        if (shouldFocusInitialHomeShelf(modelIsTelevision, shelfAttached, focusRequested,
-                focusSession.interacted.value, focusSession.drawerOpen.value)) {
-            withFrameNanos { }
-            // A key press or drawer opening while awaiting a frame wins over the late response.
-            if (shouldFocusInitialHomeShelf(modelIsTelevision, shelfAttached, focusRequested,
-                    focusSession.interacted.value, focusSession.drawerOpen.value)) {
-                if (runCatching { shelfFocus.requestFocus(FocusDirection.Enter) }.getOrDefault(false)) focusRequested = true
-            }
-        }
-    }
-    BoxWithConstraints(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background).testTag("tv-home")
-        .onPreviewKeyEvent { event ->
-            if (event.nativeKeyEvent.action == KeyEvent.ACTION_DOWN) focusSession.interacted.value = true
-            false
-        }) {
-        val compact = maxWidth < 600.dp
-        val homeCardWidth = when (style) {
-            CinemaStyle.CINEMA -> if (compact) ((maxWidth - 60.dp) / 2.6f).coerceIn(108.dp, 148.dp)
-                else (maxWidth * .14f).coerceIn(118.dp, 142.dp)
-            CinemaStyle.OTT -> if (compact) ((maxWidth - 60.dp) / 2.3f).coerceIn(120.dp, 164.dp)
-                else (maxWidth * .16f).coerceIn(134.dp, 160.dp)
-            CinemaStyle.LOUNGE -> if (compact) ((maxWidth - 72.dp) / 2.5f).coerceIn(110.dp, 150.dp)
-                else (maxWidth * .135f).coerceIn(116.dp, 140.dp)
-        }
-        val shelfHeight = homeCardWidth * 1.5f + 88.dp
-        val headerHeight = 56.dp
-        val baseHeroHeight = when (style) {
-            CinemaStyle.CINEMA -> if (compact) (maxHeight * .50f).coerceIn(310.dp, 392.dp)
-                else (maxHeight - shelfHeight).coerceIn(260.dp, 390.dp)
-            CinemaStyle.OTT -> if (compact) (maxHeight * .55f).coerceIn(334.dp, 424.dp)
-                else (maxHeight - shelfHeight + 24.dp).coerceIn(284.dp, 420.dp)
-            CinemaStyle.LOUNGE -> if (compact) (maxHeight * .56f).coerceIn(348.dp, 432.dp)
-                else (maxHeight - shelfHeight + 16.dp).coerceIn(292.dp, 416.dp)
-        }
-        val heroHeight = baseHeroHeight + 180.dp * (LocalDensity.current.fontScale - 1f).coerceAtLeast(0f)
-        val scroll = rememberLazyListState()
-        val homeScope = rememberCoroutineScope()
-        // TV's default focus pivot scrolls an already visible poster upward and clips its hero.
-        val reveal = remember { object : BringIntoViewSpec {
-            override fun calculateScrollDistance(offset: Float, size: Float, containerSize: Float): Float = when {
-                offset < 0f -> offset
-                offset + size > containerSize -> offset + size - containerSize
-                else -> 0f
-            }
-        } }
-        CompositionLocalProvider(LocalBringIntoViewSpec provides reveal) {
-        LazyColumn(Modifier.fillMaxSize(), state = scroll, contentPadding = PaddingValues(bottom = 24.dp),
-            verticalArrangement = Arrangement.spacedBy(if (style == CinemaStyle.LOUNGE) 32.dp else if (style == CinemaStyle.OTT) 24.dp else 20.dp)) {
-            item(key = "continue") {
-                // The backdrop belongs only to this section; other shelves keep a plain background.
-                Box(Modifier.fillMaxWidth().testTag("tv-continue-section").hoverable(continueInteraction)
-                    .pointerInput(Unit) {
-                        awaitEachGesture {
-                            awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
-                            touchingContinue = true
-                            try {
-                                do {
-                                    val event = awaitPointerEvent(PointerEventPass.Initial)
-                                } while (event.changes.any { it.pressed })
-                            }
-                            finally { touchingContinue = false; interactionRevision++ }
-                        }
-                    }) {
-                    CinemaHomeBackdrop(hero, model, heroHeight, wide = !compact, modifier = Modifier.matchParentSize(),
-                        motion = mobileBackdrop.takeUnless { modelIsTelevision || controlsBusy }, motionItems = continuing)
-                    Column(Modifier.fillMaxWidth().padding(bottom = 12.dp)) {
-                        Column(Modifier.fillMaxWidth().height(heroHeight)
-                            .onGloballyPositioned { heroVisible = isContinueBackdropVisible(it) }
-                            .testTag("tv-continue-hero")) {
-                            CinemaHomeHeader(compact, onAppearance, onSearch,
-                                Modifier.fillMaxWidth().height(headerHeight))
-                            if (hero != null && heroItem != null) {
-                                CinemaHomeHeroContent(hero = hero, source = heroItem, compact = compact,
-                                    busy = controlsBusy, onResume = model::playContinue,
-                                    onResumeFocus = { heroResumeFocused = it }, modifier = Modifier.fillMaxSize(),
-                                    onDetails = model::openItem)
-                            } else CinemaHomeWelcome(compact, onSearch, Modifier.fillMaxSize())
-                        }
-                        if (continuing.isNotEmpty()) TvShelf("계속 시청", continuing, model, onWatchOptions,
-                            state = continueRow,
-                            modifier = Modifier.testTag("home-continue-row").then(
-                                if (restoreShelf == "continue") Modifier.focusRequester(shelfFocus)
-                                    .onGloballyPositioned { shelfAttached = true } else Modifier),
-                            titleColor = cinemaHeroForeground,
-                            cinematic = true, cardWidth = homeCardWidth,
-                            highlightKey = if (!modelIsTelevision) heroItem?.let(::tvMediaKey).orEmpty() else "",
-                            restoreKey = selectedKey, onSelect = {
-                                selectedKey = tvMediaKey(it); heroKey = tvMediaKey(it); interactionRevision++
-                                selectedShelf = "continue"; model.selectContinueItem(it)
-                                if (scroll.firstVisibleItemIndex != 0 || scroll.firstVisibleItemScrollOffset != 0) {
-                                    homeScope.launch { scroll.animateScrollToItem(0) }
-                                }
-                            }, onClick = {
-                                if (!modelIsTelevision) selectMobilePoster(tvMediaKey(it))
-                                model.playContinue(it)
-                            })
-                        else Column(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.background)
-                            .padding(24.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Text("계속 시청", style = MaterialTheme.typography.titleMedium)
-                            Text(when {
-                                state.continueLoading -> "이어보기를 불러오는 중입니다"
-                                state.continueError != null -> "이어보기를 불러오지 못했습니다"
-                                else -> "이어볼 영상이 없습니다"
-                            })
-                            if (state.continueError != null) TvAction("다시 시도", onClick = model::refresh)
-                        }
-                    }
-                }
-            }
-            libraries.forEach { library ->
-                val media = recentByLibrary[library.id].orEmpty()
-                val status = state.recentLibraryStatus[library.id]
-                    ?: if (state.recentLoading) RecentLibraryStatus.LOADING else RecentLibraryStatus.ERROR
-                item(key = "recent-${library.id}") {
-                    if (media.isEmpty()) HomeRecentLibraryStatus(library.title, status,
-                        onRetry = { model.retryRecentLibrary(library.id) },
-                        modifier = Modifier.testTag("home-recent-status-${library.id}"))
-                    else Column {
-                        TvShelf("최근 추가된 작품 · ${library.title}", media, model, onWatchOptions,
-                            modifier = if (restoreShelf == "recent-${library.id}") Modifier.focusRequester(shelfFocus)
-                                .onGloballyPositioned { shelfAttached = true } else Modifier,
-                            restoreKey = selectedKey,
-                            cinematic = true, cardWidth = homeCardWidth,
-                            onSelect = { selectedKey = tvMediaKey(it); selectedShelf = "recent-${library.id}" }, onClick = model::openItem)
-                        if (status == RecentLibraryStatus.ERROR) HomeRecentLibraryRetry(
-                            onRetry = { model.retryRecentLibrary(library.id) })
-                    }
-                }
-            }
-            state.error?.let { message -> item { Text(message, color = MaterialTheme.colorScheme.error) } }
-        }
-        }
-    }
+    PlezyTvHome(state, "SHYNIFLEX", model::playContinue, model::openItem, model::selectContinueItem,
+        model::selectLibrary, onWatchOptions, model::refresh, model::retryRecentLibrary, onAppearance, onSearch,
+        artwork = { item, url, modifier, hero ->
+            Poster(item, model, modifier, imageUrl = url, transparentBackground = hero,
+                imageAlignment = if (hero) Alignment.CenterEnd else Alignment.Center)
+        }, remainingCount = { item ->
+            produceState<Int?>(null, item, state.seriesCountRevision) {
+                kotlinx.coroutines.delay(350)
+                value = model.seriesUnwatchedCount(item)
+            }.value
+        })
 }
 
 @Composable
@@ -461,43 +266,9 @@ internal fun TvHomeClock(modifier: Modifier = Modifier, foreground: Color? = nul
 }
 
 @Composable
-private fun TvShelf(title: String, media: List<MediaItem>, model: AppViewModel,
-    onWatchOptions: (MediaItem) -> Unit, modifier: Modifier = Modifier,
-    onSelect: (MediaItem) -> Unit, onClick: (MediaItem) -> Unit, wide: Boolean = false, restoreKey: String = "",
-    titleColor: Color = MaterialTheme.colorScheme.onSurface, cinematic: Boolean = false, cardWidth: Dp? = null,
-    state: LazyListState = rememberLazyListState(), highlightKey: String = "") {
-    val style = LocalCinemaStyle.current
-    val sidePadding = if (cinematic && style == CinemaStyle.LOUNGE) 32.dp else 24.dp
-    val fallback = remember { FocusRequester() }
-    val hasRestoreKey = remember(media, restoreKey) { media.any { tvMediaKey(it) == restoreKey } }
-    Column(verticalArrangement = Arrangement.spacedBy(if (cinematic && style == CinemaStyle.LOUNGE) 14.dp else if (cinematic) 10.dp else 4.dp)) {
-        Text(title, Modifier.padding(horizontal = sidePadding), color = titleColor,
-            style = MaterialTheme.typography.titleMedium,
-            fontFamily = if (cinematic && style == CinemaStyle.LOUNGE) FontFamily.Serif else FontFamily.SansSerif,
-            fontWeight = if (cinematic && style == CinemaStyle.LOUNGE) FontWeight.Medium else FontWeight.Bold)
-        LazyRow(modifier.focusRestorer(fallback).focusGroup(), state = state,
-            contentPadding = PaddingValues(horizontal = sidePadding, vertical = 4.dp),
-            horizontalArrangement = Arrangement.spacedBy(if (cinematic && style == CinemaStyle.LOUNGE) 18.dp else if (cinematic) 12.dp else 6.dp)) {
-            items(media, key = ::tvMediaKey) { item ->
-                TvMediaCard(item, model, Modifier.width(cardWidth ?: if (wide) 200.dp else 114.dp)
-                    .then(if (tvMediaKey(item) == restoreKey || (!hasRestoreKey && item == media.first())) Modifier.focusRequester(fallback) else Modifier),
-                    wide = wide, cinematic = cinematic, selected = tvMediaKey(item) == highlightKey,
-                    onSelect = { onSelect(item) }, onClick = { onClick(item) },
-                    onWatchOptions = { onWatchOptions(item) })
-            }
-        }
-    }
-}
-
-@Composable
-internal fun TvMediaCard(item: MediaItem, model: AppViewModel, modifier: Modifier = Modifier,
-    wide: Boolean = false, onSelect: () -> Unit = {}, onClick: () -> Unit, onWatchOptions: () -> Unit,
-    cinematic: Boolean = false, selected: Boolean = false) {
-    val style = LocalCinemaStyle.current
-    var focused by remember { mutableStateOf(false) }
-    val highlighted = focused || selected
-    val cardInteraction = remember { MutableInteractionSource() }
-    val artworkUrl = if (wide) item.thumbnail ?: item.backdrop ?: item.poster else item.poster
+private fun TvMediaCard(item: MediaItem, model: AppViewModel, modifier: Modifier = Modifier,
+    onSelect: () -> Unit, onClick: () -> Unit, onWatchOptions: () -> Unit) {
+    val artworkUrl = item.poster ?: item.thumbnail ?: item.backdrop
     val artworkSettled = remember(item.libraryId, item.id, item.type, item.viewItemId, artworkUrl, item.isSpoiler) {
         kotlinx.coroutines.CompletableDeferred<Unit>().apply { if (artworkUrl.isNullOrBlank()) complete(Unit) }
     }
@@ -509,55 +280,10 @@ internal fun TvMediaCard(item: MediaItem, model: AppViewModel, modifier: Modifie
             value = model.seriesUnwatchedCount(item)
         }
     }
-    val focusModifier = if (cinematic) modifier else modifier.tvFocus()
-    Column(focusModifier.semantics { this.selected = highlighted }
-        .onFocusChanged { focused = it.isFocused; if (it.isFocused) onSelect() }
-        .onPreviewKeyEvent { event ->
-            if (event.nativeKeyEvent.keyCode == KeyEvent.KEYCODE_MENU && canChangeWatchState(item)) {
-                if (event.nativeKeyEvent.action == KeyEvent.ACTION_UP) onWatchOptions()
-                true
-            } else false
-        }
-        .combinedClickable(interactionSource = cardInteraction,
-            indication = if (cinematic) null else LocalIndication.current,
-            onClick = onClick, onLongClickLabel = "시청 상태 변경",
-            onLongClick = if (canChangeWatchState(item)) onWatchOptions else null)
-        .padding(if (cinematic) 0.dp else 3.dp).testTag("tv-media-${item.libraryId}-${item.id}"),
-        verticalArrangement = Arrangement.spacedBy(if (cinematic && style == CinemaStyle.LOUNGE) 7.dp else if (cinematic) 5.dp else 2.dp)) {
-        val shape = RoundedCornerShape(if (!cinematic) 0.dp else when (style) {
-            CinemaStyle.CINEMA -> 6.dp; CinemaStyle.OTT -> 10.dp; CinemaStyle.LOUNGE -> 4.dp
-        })
-        val progress = continuePlaybackProgress(item.durationMs, item.resumeMs)
-        Box(Modifier.fillMaxWidth().aspectRatio(if (wide) 16f / 9f else 2f / 3f)
-            .then(if (cinematic) Modifier.border(if (highlighted) 2.dp else 1.dp,
-                if (highlighted) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface.copy(alpha = .12f), shape)
-                .clip(shape) else Modifier)) {
-            Poster(item, model, Modifier.fillMaxSize(), imageUrl = artworkUrl,
-                onArtworkSettled = { artworkSettled.complete(Unit) })
-            if (focused && !cinematic) Surface(Modifier.align(Alignment.Center).size(46.dp),
-                color = MaterialTheme.colorScheme.primary, shape = RoundedCornerShape(23.dp),
-                border = androidx.compose.foundation.BorderStroke(2.dp, MaterialTheme.colorScheme.onPrimary)) {
-                Icon(cinemaIcon(CinemaGlyph.Play), "이어보기 재생", Modifier.padding(9.dp), tint = MaterialTheme.colorScheme.onPrimary)
-            }
-            if (item.watched && (remaining == null || remaining == 0)) Text("보았음", Modifier.align(Alignment.TopEnd).background(MaterialTheme.colorScheme.surface.copy(alpha = .94f)).padding(6.dp),
-                color = MaterialTheme.colorScheme.primary)
-            UnwatchedCountBadge(remaining, Modifier.align(Alignment.TopEnd).padding(2.dp))
-            if (!cinematic && !item.watched && progress != null) LinearProgressIndicator(
-                progress = { progress.fraction }, color = MaterialTheme.colorScheme.primary,
-                trackColor = MaterialTheme.colorScheme.onSurface.copy(alpha = .22f),
-                modifier = Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(if (cinematic) 3.dp else 4.dp))
-        }
-        if (cinematic && !item.watched && progress != null) LinearProgressIndicator(
-            progress = { progress.fraction }, color = MaterialTheme.colorScheme.primary,
-            trackColor = MaterialTheme.colorScheme.onSurface.copy(alpha = .18f),
-            modifier = Modifier.fillMaxWidth().height(3.dp))
-        Text(item.showTitle ?: item.title, style = MaterialTheme.typography.labelLarge,
-            fontFamily = if (cinematic && style == CinemaStyle.LOUNGE) FontFamily.Serif else FontFamily.SansSerif,
-            fontWeight = if (cinematic && style == CinemaStyle.OTT) FontWeight.Bold else FontWeight.Medium,
-            minLines = 1, maxLines = 1, overflow = TextOverflow.Ellipsis)
-        if (item.localResumeOnly || item.type == "episode" || (cinematic && item.resumeMs > 0)) Text(
-            if (cinematic || item.localResumeOnly) continueEpisodeCaption(item) else episodeLabel(item), style = MaterialTheme.typography.labelSmall,
-            maxLines = 1, overflow = TextOverflow.Ellipsis, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    PlezyTvCatalogCard(item, modifier, remaining = remaining, onSelect = onSelect,
+        onClick = onClick, onWatchOptions = onWatchOptions) {
+        Poster(item, model, Modifier.fillMaxSize(), imageUrl = artworkUrl,
+            onArtworkSettled = { artworkSettled.complete(Unit) })
     }
 }
 
@@ -577,6 +303,7 @@ internal fun UnwatchedCountBadge(count: Int?, modifier: Modifier = Modifier) {
 @Composable
 internal fun TvLibrary(state: AppState, model: AppViewModel, onWatchOptions: (MediaItem) -> Unit) {
     val library = state.library ?: return
+    if (library.isSpoiler && !state.spoilerUnlocked) return
     var focusedKey by rememberSaveable { mutableStateOf<String?>(null) }
     val initialFocus = remember { FocusRequester() }
     var focusRequested by remember { mutableStateOf(false) }
@@ -590,6 +317,7 @@ internal fun TvLibrary(state: AppState, model: AppViewModel, onWatchOptions: (Me
     val scope = rememberCoroutineScope()
     fun changeOptions(change: () -> Unit) {
         focusedKey = null
+        focusRequested = false
         scope.launch { grid.scrollToItem(0) }
         change()
     }
@@ -618,22 +346,21 @@ internal fun TvLibrary(state: AppState, model: AppViewModel, onWatchOptions: (Me
             focusRequested = runCatching { initialFocus.requestFocus() }.getOrDefault(false)
         }
     }
-    Row(Modifier.fillMaxSize()) {
-        LazyVerticalGrid(GridCells.Adaptive(if (modelIsTelevision) 152.dp else 114.dp), Modifier.weight(1f).fillMaxHeight().testTag("tv-library"),
-            state = grid,
-            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 16.dp),
-            horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(18.dp)) {
+    Row(Modifier.fillMaxSize().padding(horizontal = 36.dp)) {
+        LazyVerticalGrid(GridCells.Adaptive(124.dp), Modifier.weight(1f).fillMaxHeight().testTag("tv-library"),
+            state = grid, contentPadding = PaddingValues(top = 8.dp, end = 12.dp, bottom = 28.dp),
+            horizontalArrangement = Arrangement.spacedBy(12.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+            item(span = { GridItemSpan(maxLineSpan) }) {
+                PlezyTvSortTabs(state.libraryContentType, state.librarySort, state.busy,
+                    state.total, if (visibleItems.isEmpty()) 0 else state.libraryStartOffset) {
+                    changeOptions { model.setLibraryOptions(sort = it) }
+                }
+            }
             item(span = { GridItemSpan(maxLineSpan) }) {
                 PlexLibraryToolbar(library, state.librarySort, state.libraryContentType, state.busy, state.spoilerUnlocked,
                     onSort = { changeOptions { model.setLibraryOptions(sort = it) } },
                     onContentType = { changeOptions { model.setLibraryOptions(contentType = it) } },
                     firstControlModifier = if (restoreKey == null) Modifier.focusRequester(initialFocus) else Modifier)
-            }
-            item(span = { GridItemSpan(maxLineSpan) }) {
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                    Text(if (state.libraryStartOffset > 0 && visibleItems.isNotEmpty()) "총 ${state.total}개 · ${state.libraryStartOffset + 1}번째부터" else "${state.total}개",
-                        style = MaterialTheme.typography.titleMedium)
-                }
             }
             if (state.error != null) item(span = { GridItemSpan(maxLineSpan) }) { Text(state.error, color = MaterialTheme.colorScheme.error) }
             if (state.items.isEmpty()) item(span = { GridItemSpan(maxLineSpan) }) {
@@ -653,7 +380,7 @@ internal fun TvLibrary(state: AppState, model: AppViewModel, onWatchOptions: (Me
             LibraryTitleIndexRail(
                 state.libraryIndex.takeIf { !library.isSpoiler || state.spoilerUnlocked }, state.busy,
                 model::jumpLibraryIndex, model::retryLibraryIndex,
-                modifier = Modifier.width(if (modelIsTelevision) 44.dp else 40.dp), contentFocusRequester = initialFocus)
+                modifier = Modifier.width(44.dp).padding(bottom = 20.dp), contentFocusRequester = initialFocus)
         }
     }
 }
