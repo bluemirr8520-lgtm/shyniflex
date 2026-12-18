@@ -47,7 +47,8 @@ internal class UpdateHttpTransport(private val http: OkHttpClient, browserTimeou
         } catch (error: IOException) {
             last = error
         }
-        if (last is AssetHttpFailure && last.status in 500..599) {
+        if ((last is AssetHttpFailure && last.status in 500..599) ||
+            (asset.apiUrl == null && last !is AssetHttpFailure && last !is javax.net.ssl.SSLException)) {
             try {
                 // The original URL has already been checked against the release.
                 // Add only a fixed cache-buster, not a URL from an untrusted manifest.

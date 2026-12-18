@@ -170,7 +170,8 @@ class StartupUpdateFlowTest {
     private fun fixture(noUpdate: Boolean = false, holdCheck: Boolean = false, holdDownload: Boolean = false,
         failCheck: Boolean = false, block: Fixture.() -> Unit) {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
-        assertEquals("Update fixtures must not use the signed account app", "io.mirr.shyniflex.spoilerqa", context.packageName)
+        assertTrue("Update fixtures must not use the signed account app", context.packageName in setOf(
+            "io.mirr.shyniflex.spoilerqa", "io.mirr.shyniflex.renewed.spoilerqa"))
         val application = object : Application() { init { attachBaseContext(context.applicationContext) } }
         val source = FakeUpdateSource(context, noUpdate, holdCheck, holdDownload, failCheck)
         val store = ViewModelStore()

@@ -577,10 +577,44 @@ class CreditsPlaybackTest {
             fixture.assertHealthy()
         }
 
+    @Test fun exoFreshEpisodeBackSavesPartialProgress() = verifyPartialExit("exo")
+
+    @Test fun mpvFreshEpisodeBackSavesPartialProgress() = verifyPartialExit("mpv")
+
+    private fun verifyPartialExit(engine: String) = withFixture(engine = engine, startMs = 0) { fixture, scenario ->
+        waitFor(scenario, "The real decoder must play from the beginning", 12_000) {
+            val active = player(it)
+            active.volume = 0f
+            active.isPlaying && field<Boolean>(it, "playbackFirstFrameReported") && active.currentPosition >= 2_200
+        }
+        scenario.onActivity {
+            assertEquals(0L, spec(it).resumeMs)
+            assertEquals(engine == "exo", player(it) is ExoPlayer)
+            assertEquals(engine == "mpv", player(it) is MpvPlayer)
+            video(it).hideController()
+            it.onBackPressedDispatcher.onBackPressed()
+        }
+        waitUntil("Back must close playback", 10_000) { scenario.state == Lifecycle.State.DESTROYED }
+        waitUntil("Partial stop must reach the mock server") {
+            fixture.requests().any { it.path == "/playback/progress" && it.method == "POST" &&
+                it.body.optString("state") == "stopped" }
+        }
+        val stop = fixture.requests().last { it.path == "/playback/progress" &&
+            it.body.optString("state") == "stopped" }.body
+        assertEquals(ITEM, stop.getInt("metadata_item_id"))
+        assertEquals(PART, stop.getInt("part_id"))
+        assertEquals(VIEW, stop.getInt("library_view_id"))
+        assertEquals(VIEW_ITEM, stop.getInt("view_item_id"))
+        assertTrue(stop.getLong("position_ms") in 2_000L..5_699L)
+        assertFalse(stop.optBoolean("completion_eligible"))
+        assertEquals(0, fixture.count("/continue-watching/$ITEM/watch-state"))
+        fixture.assertHealthy()
+    }
+
     private fun withFixture(includeNextEpisode: Boolean = true, denyNextDecision: Boolean = false,
         includeThirdEpisode: Boolean = false,
         continuous: Boolean = false, nextDecisionDelayMs: Long = 0, shaderId: String? = null,
-        engine: String = "mpv",
+        engine: String = "mpv", startMs: Long = 500,
         test: (Fixture, ActivityScenario<NativePlayerActivity>) -> Unit) {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val context = instrumentation.targetContext
@@ -612,7 +646,7 @@ class CreditsPlaybackTest {
                     showTitle = "합성 시리즈", playbackPartId = PART)
                 val initial = PlaybackSpec(item.title, "${fixture.origin}/stream/$PART?ticket=$TICKET",
                     itemId = ITEM, libraryId = VIEW, partId = PART, viewItemId = VIEW_ITEM,
-                    resumeMs = 500, durationMs = 6_000, sessionId = "synthetic-credits-session",
+                    resumeMs = startMs, durationMs = 6_000, sessionId = "synthetic-credits-session",
                     progressToken = CONTEXT, sourceItem = item)
                 val intent = Intent(context, NativePlayerActivity::class.java)
                     .putExtra("server", fixture.origin).putExtra("spec", initial.toJson())

@@ -88,7 +88,6 @@ class MainActivity : ComponentActivity() {
         }
         model = ViewModelProvider(this)[AppViewModel::class.java]
         updates = ViewModelProvider(this)[UpdateViewModel::class.java]
-        updates.checkOnStartup()
         consumeTvLoginIntent(intent)
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.RESUMED) {
@@ -104,6 +103,13 @@ class MainActivity : ComponentActivity() {
         }
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.RESUMED) {
+                launch {
+                    updates.checkWhileResumed {
+                        val app = model.state.value
+                        !playbackInFlight.value && app.playback == null && (!app.busy || app.homeLoading) &&
+                            !app.spoilerBusy && PlaybackCompletionSignals.progressWriters.value == 0
+                    }
+                }
                 combine(updates.state, model.state, playbackInFlight, PlaybackCompletionSignals.progressWriters) { update, app, playing, writers ->
                     update.automaticInstallPending && writers == 0 && !playing && app.playback == null &&
                         (!app.busy || app.homeLoading) && !app.spoilerBusy

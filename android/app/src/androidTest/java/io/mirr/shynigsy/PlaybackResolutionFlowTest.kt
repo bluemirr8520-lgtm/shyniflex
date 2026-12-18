@@ -19,6 +19,7 @@ import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -197,7 +198,7 @@ class PlaybackResolutionFlowTest {
         finally { fixture.close() }
     }
 
-    private class Fixture(singleResolution: Boolean, delayedVersions: Boolean, privateMovie: Boolean, unseen: Boolean) {
+    internal class Fixture(singleResolution: Boolean, delayedVersions: Boolean, privateMovie: Boolean, unseen: Boolean) {
         private val instrumentation = InstrumentationRegistry.getInstrumentation()
         private val application = FixtureApplication(ApplicationProvider.getApplicationContext<Application>())
         private val store = ViewModelStore()
@@ -206,6 +207,8 @@ class PlaybackResolutionFlowTest {
         val cancelledVersions = AtomicInteger()
         val finishedVersions = AtomicInteger()
         val decisions = CopyOnWriteArrayList<Int>()
+        val savedProgress = AtomicReference<JSONObject?>()
+        val continueReads = AtomicInteger()
         val unexpected = CopyOnWriteArrayList<String>()
         val movie = MediaItem(23, 8, "합성 영화", "movie", viewItemId = 501, resumeMs = if (unseen) 0 else 42_000,
             durationMs = 120_000, isSpoiler = privateMovie)
@@ -234,8 +237,23 @@ class PlaybackResolutionFlowTest {
                         "view_item_id":501,"decision":"direct_play"}"""
                 }
                 "/stream-ticket/90", "/stream-ticket/91" -> """{"ticket":"synthetic-ticket"}"""
-                "/playback/progress" -> if (unseen) """{"items":[]}""" else
-                    """{"items":[{"metadata_item_id":23,"position_ms":42000,"duration_ms":120000}]}"""
+                "/playback/progress" -> when {
+                    request.method == "POST" -> {
+                        val buffer = Buffer()
+                        request.body!!.writeTo(buffer)
+                        savedProgress.set(JSONObject(buffer.readUtf8()))
+                        """{"ok":true}"""
+                    }
+                    savedProgress.get() != null -> """{"items":[${savedProgress.get()}]}"""
+                    unseen -> """{"items":[]}"""
+                    else -> """{"items":[{"metadata_item_id":23,"position_ms":42000,"duration_ms":120000}]}"""
+                }
+                "/continue-watching" -> {
+                    continueReads.incrementAndGet()
+                    val row = savedProgress.get()?.let { JSONObject(it.toString())
+                        .put("title", movie.title).put("item_type", movie.type).put("watched", false) }
+                    if (row == null) """{"items":[]}""" else """{"items":[$row]}"""
+                }
                 "/libraries/8/movies/23" -> """{"id":23,"title":"합성 영화","type":"movie",
                     "view_item_id":501,"duration_ms":120000,"spoiler_enabled":$privateMovie,"cast":[]}"""
                 // Returning Home also polls the current lock state independently of Play.

@@ -28,7 +28,8 @@ $taskAssetName = if ($taskPackageName.EndsWith('.debug')) { 'shyniflex-tv.apk' }
 $taskHash = (Get-FileHash -LiteralPath $taskApk -Algorithm SHA256).Hash.ToLowerInvariant()
 $taskSourceHash = (Get-FileHash -LiteralPath $taskSource -Algorithm SHA256).Hash.ToLowerInvariant()
 $taskManifest = @{ schema = 1; packages = @{ $taskPackageName = @{ versionCode = $taskVersionCode;
-    versionName = $taskVersionName; asset = $taskAssetName; sha256 = $taskHash } } }
+    versionName = $taskVersionName; asset = $taskAssetName; sha256 = $taskHash;
+    channel = 'stable'; size = (Get-Item -LiteralPath $taskApk).Length } } }
 $taskManifestText = $taskManifest | ConvertTo-Json -Depth 8
 $taskToken = $env:GH_TOKEN
 try {

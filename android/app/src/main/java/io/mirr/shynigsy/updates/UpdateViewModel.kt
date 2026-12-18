@@ -1,13 +1,16 @@
 package io.mirr.shynigsy.updates
 
 import android.app.Application
+import android.os.SystemClock
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -25,14 +28,25 @@ internal class UpdateViewModel @JvmOverloads constructor(application: Applicatio
     val state = mutable.asStateFlow()
     private var job: Job? = null
     private var ready: Pair<UpdateCandidate, File>? = null
-    private var startupChecked = false
+    private val schedule = AutomaticUpdateSchedule()
     private var automaticInstallAllowed = false
     private var installSequence = 0L
 
-    /** One check for this app launch; Activity recreation and installer returns reuse this ViewModel. */
+    /** Owned by repeatOnLifecycle(RESUMED). No retry timer survives a background transition. */
+    suspend fun checkWhileResumed(canStart: () -> Boolean) {
+        val resumedAt = SystemClock.elapsedRealtime()
+        delay(800L) // Allow playback and account restoration to claim the foreground first.
+        state.collectLatest { snapshot ->
+            val wait = schedule.waitMs(snapshot, SystemClock.elapsedRealtime(), resumedAt) ?: return@collectLatest
+            delay(wait)
+            while (!canStart()) delay(2_000L)
+            checkOnStartup()
+        }
+    }
+
     fun checkOnStartup() {
-        if (startupChecked) return
-        startupChecked = true
+        val now = SystemClock.elapsedRealtime()
+        if (schedule.waitMs(mutable.value, now, now) != 0L) return
         checkForUpdate(manual = false, installAutomatically = true)
     }
 
@@ -55,6 +69,7 @@ internal class UpdateViewModel @JvmOverloads constructor(application: Applicatio
             try {
                 val candidate = service.latest(current)
                 if (candidate == null) {
+                    schedule.finished(SystemClock.elapsedRealtime(), success = true)
                     mutable.update { it.copy(phase = UpdatePhase.CURRENT, message = "최신 버전을 사용 중입니다") }
                 } else {
                     mutable.update { it.copy(phase = UpdatePhase.DOWNLOADING, version = candidate.versionName,
@@ -62,6 +77,7 @@ internal class UpdateViewModel @JvmOverloads constructor(application: Applicatio
                             else "새 버전을 내려받고 있습니다") }
                     val file = service.download(candidate) { percent -> mutable.update { it.copy(percent = percent) } }
                     ready = candidate to file
+                    schedule.finished(SystemClock.elapsedRealtime(), success = true)
                     mutable.value = UpdateState(UpdatePhase.READY, mutable.value.visible, 100, candidate.versionName,
                         if (candidate.incompleteScan) "일부 릴리스를 확인하지 못했습니다. 찾은 새 버전을 설치할 수 있습니다."
                         else "새 버전이 준비되었습니다. 설치하면 계정과 설정이 유지됩니다.",
@@ -69,8 +85,9 @@ internal class UpdateViewModel @JvmOverloads constructor(application: Applicatio
                 }
             } catch (cancel: CancellationException) { throw cancel }
             catch (_: Exception) {
+                schedule.finished(SystemClock.elapsedRealtime(), success = false)
                 mutable.update { it.copy(phase = UpdatePhase.ERROR,
-                    message = "업데이트를 확인하지 못했습니다. 연결을 확인하고 다시 시도해 주세요.") }
+                    message = updateFailureMessage(it.phase)) }
             }
         }
     }
@@ -84,8 +101,13 @@ internal class UpdateViewModel @JvmOverloads constructor(application: Applicatio
     /** Consume before opening Android settings/installer so returning or cancelling cannot loop. */
     fun beginInstall(automatic: Boolean): Long? {
         val snapshot = mutable.value
-        if (snapshot.phase != UpdatePhase.READY || ready?.second?.isFile != true ||
+        if (snapshot.phase != UpdatePhase.READY ||
             (automatic && !snapshot.automaticInstallPending)) return null
+        // Android may reclaim cacheDir while the installer or the player is open.
+        if (ready?.second?.isFile != true) {
+            archiveUnavailable()
+            return null
+        }
         automaticInstallAllowed = false
         val attempt = ++installSequence
         mutable.value = snapshot.copy(phase = UpdatePhase.INSTALLING, visible = true,
@@ -115,13 +137,28 @@ internal class UpdateViewModel @JvmOverloads constructor(application: Applicatio
             visible = true, automaticInstallPending = false, message = message) }
     }
 
-    suspend fun verifiedFile(): File? = withContext(Dispatchers.IO) {
-        val (candidate, file) = ready ?: return@withContext null
-        try { service.verify(file, candidate); file }
-        catch (_: Exception) {
-            ready = null; file.delete()
-            mutable.value = UpdateState(UpdatePhase.ERROR, true, message = "설치 파일을 다시 받아야 합니다. 다시 확인해 주세요.")
-            null
+    private fun archiveUnavailable() {
+        ready = null
+        automaticInstallAllowed = false
+        schedule.finished(SystemClock.elapsedRealtime(), success = false)
+        mutable.value = UpdateState(UpdatePhase.ERROR, true, message = "설치 파일을 다시 받아야 합니다. 다시 확인해 주세요.")
+    }
+
+    suspend fun verifiedFile(): File? = withContext(Dispatchers.Main.immediate) {
+        val pending = ready
+        if (pending == null) {
+            if (mutable.value.phase == UpdatePhase.INSTALLING) archiveUnavailable()
+            return@withContext null
         }
+        val (candidate, file) = pending
+        val valid = withContext(Dispatchers.IO) {
+            try { service.verify(file, candidate); true }
+            catch (cancel: CancellationException) { throw cancel }
+            catch (_: Exception) { file.delete(); false }
+        }
+        // Invalidate the cached reference and the UI together, even after rotation.
+        if (pending !== ready) return@withContext null
+        if (!valid) archiveUnavailable()
+        file.takeIf { valid }
     }
 }
