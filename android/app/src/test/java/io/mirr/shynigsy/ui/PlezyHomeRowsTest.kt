@@ -6,13 +6,10 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class PlezyHomeRowsTest {
-    @Test fun mobileCinemaResetMatchesTheInitialPaletteAndPreservesTvDefaults() {
-        assertEquals(0xFF0D0F11.toInt(), CinemaStyle.CINEMA.defaultBackground(television = false))
-        for (style in CinemaStyle.entries) {
-            assertEquals(style.defaultBackgroundArgb, style.defaultBackground(television = true))
-            if (style != CinemaStyle.CINEMA)
-                assertEquals(style.defaultBackgroundArgb, style.defaultBackground(television = false))
-        }
+    @Test fun cinemaUsesTheSameResetPaletteForTvAndMobileAndPreservesOtherStyles() {
+        assertEquals(0xFF0D0F11.toInt(), CinemaStyle.CINEMA.plezyBackground)
+        assertEquals(CinemaStyle.OTT.defaultBackgroundArgb, CinemaStyle.OTT.plezyBackground)
+        assertEquals(CinemaStyle.LOUNGE.defaultBackgroundArgb, CinemaStyle.LOUNGE.plezyBackground)
     }
 
     private val drama = Library(3, "드라마", "show")

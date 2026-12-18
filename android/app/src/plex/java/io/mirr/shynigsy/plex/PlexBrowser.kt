@@ -102,7 +102,7 @@ private fun PlexSessionBrowser(appName: String, model: PlexBrowseModel, play: (M
             if (!home && !mobileDetail && !television) {
                 PlezyBrowseHeader(title, model::back, if (search) null else ({ menu = BrowserMenu.LIBRARIES }), model::reload)
             } else if (!home && !mobileDetail) {
-                Row(Modifier.fillMaxWidth().statusBarsPadding().padding(horizontal = 8.dp),
+                Row(Modifier.fillMaxWidth().statusBarsPadding().padding(start = 28.dp, end = 36.dp, top = 16.dp),
                     verticalAlignment = Alignment.CenterVertically) {
                     IconButton(onClick = model::back, modifier = Modifier.tvOnlyFocus()) {
                         Icon(Icons.AutoMirrored.Rounded.ArrowBack, "뒤로")

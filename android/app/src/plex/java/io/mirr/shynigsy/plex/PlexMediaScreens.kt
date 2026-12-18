@@ -36,16 +36,12 @@ internal fun PlexCinemaHome(appName: String, home: PlexPage.Home, model: PlexBro
     val state = AppState(libraries = libraries, continueItems = home.ongoing, recentItems = home.recent,
         busy = model.busy, error = model.error, continueLoading = home.continueLoading,
         continueError = home.continueError, recentLibraryStatus = home.recentLibraryStatus)
-    CinemaHome(state, appName, onResume = { play(it, false) }, onOpen = model::openItem,
-        onSelectContinue = model::selectContinueItem, retryContinue = model::retryContinue,
+    PlezyTvHome(state, appName, onResume = { play(it, false) }, onOpen = model::openItem,
+        onSelect = model::selectContinueItem, onLibrary = model::openLibrary, onWatch = onWatch,
+        retryContinue = model::retryContinue,
         retryRecent = { id -> libraries.firstOrNull { it.id == id }?.let(model::retryRecentLibrary) },
         onAppearance = onAppearance, onSearch = model::openSearch,
-        backdrop = { item -> PlexArtwork(item.backdrop ?: item.poster, model,
-            Modifier.fillMaxSize(), backdrop = true) },
-        card = { item, modifier, selected, select, open ->
-            CinemaMediaCard(item, modifier, onSelect = select, onClick = open, onWatchOptions = { onWatch(item) },
-                cinematic = true, selected = selected) { PlexArtwork(item.poster ?: item.thumbnail, model, Modifier.fillMaxSize()) }
-        })
+        artwork = { _, url, modifier, hero -> PlexArtwork(url, model, modifier, backdrop = hero) })
 }
 
 @Composable
@@ -61,7 +57,7 @@ internal fun PlexCatalog(shelf: PlexPage.Shelf, model: PlexBrowseModel, play: (M
     }
     key(indexScope) {
         val initial = remember { FocusRequester() }
-        Row(Modifier.fillMaxSize()) {
+        Row(Modifier.fillMaxSize().padding(horizontal = if (tv) 36.dp else 0.dp)) {
             key(dataset) {
                 val grid = rememberLazyGridState()
                 var focused by rememberSaveable { mutableStateOf<Int?>(null) }
@@ -78,24 +74,27 @@ internal fun PlexCatalog(shelf: PlexPage.Shelf, model: PlexBrowseModel, play: (M
                 }
                 LibraryAutoLoad(grid, dataset, shelf.nextOffset, shelf.items.size, shelf.total, model.busy,
                     model.error != null, model::loadMore)
-                LazyVerticalGrid(GridCells.Adaptive(if (tv) 152.dp else 114.dp), state = grid,
-                    contentPadding = PaddingValues(16.dp), horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalArrangement = Arrangement.spacedBy(18.dp), modifier = Modifier.weight(1f).fillMaxHeight().testTag("tv-library")) {
+                LazyVerticalGrid(GridCells.Adaptive(if (tv) 124.dp else 114.dp), state = grid,
+                    contentPadding = if (tv) PaddingValues(top = 8.dp, end = 12.dp, bottom = 28.dp) else PaddingValues(16.dp),
+                    horizontalArrangement = Arrangement.spacedBy(if (tv) 12.dp else 6.dp),
+                    verticalArrangement = Arrangement.spacedBy(if (tv) 14.dp else 18.dp),
+                    modifier = Modifier.weight(1f).fillMaxHeight().testTag("tv-library")) {
+                    // Keep exactly two leading slots for LibraryAutoLoad, even when a hub is present.
                     item(span = { GridItemSpan(maxLineSpan) }) {
                         Column {
-                            // Keep this inside the existing first header: grid pagination keeps its two-header geometry.
                             if (continuing.isNotEmpty()) PlexLibraryContinueRow(continuing, model, play, onWatch,
                                 initialFocus = initial.takeIf { focusContinue })
-                            PlexLibraryToolbar(shelf.library, shelf.sort, shelf.contentType, model.busy, false,
-                                onSort = { model.setLibraryOptions(sort = it) },
-                                onContentType = { model.setLibraryOptions(contentType = it) },
-                                firstControlModifier = if (!focusContinue && target == null) Modifier.focusRequester(initial) else Modifier)
-                            CatalogFilters(shelf, model)
+                            if (tv) PlezyTvSortTabs(shelf.contentType, shelf.sort, model.busy, shelf.total, shelf.startOffset) {
+                                model.setLibraryOptions(sort = it)
+                            } else Text(if (shelf.startOffset > 0) "총 ${shelf.total}개 · ${shelf.startOffset + 1}번째부터" else "${shelf.total}개",
+                                style = MaterialTheme.typography.titleMedium)
                         }
                     }
                     item(span = { GridItemSpan(maxLineSpan) }) {
-                        Text(if (shelf.startOffset > 0) "총 ${shelf.total}개 · ${shelf.startOffset + 1}번째부터" else "${shelf.total}개",
-                            style = MaterialTheme.typography.titleMedium)
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            CatalogFilters(shelf, model,
+                                firstControlModifier = if (!focusContinue && target == null) Modifier.focusRequester(initial) else Modifier)
+                        }
                     }
                     if (shelf.personSearchIncomplete) item(span = { GridItemSpan(maxLineSpan) }) {
                         Column {
@@ -111,8 +110,12 @@ internal fun PlexCatalog(shelf: PlexPage.Shelf, model: PlexBrowseModel, play: (M
                         Text(if (model.busy) "작품을 불러오는 중입니다" else "표시할 작품이 없습니다")
                     }
                     items(shelf.items, key = ::tvMediaKey) { item ->
-                        CinemaMediaCard(item, modifier = if (target == item.id) Modifier.focusRequester(initial) else Modifier,
-                            onSelect = { focused = item.id }, onClick = { model.openItem(item) }, onWatchOptions = { onWatch(item) }) {
+                        val card = if (target == item.id) Modifier.focusRequester(initial) else Modifier
+                        if (tv) PlezyTvCatalogCard(item, modifier = card, onSelect = { focused = item.id },
+                            onClick = { model.openItem(item) }, onWatchOptions = { onWatch(item) }) {
+                            PlexArtwork(item.poster ?: item.thumbnail ?: item.backdrop, model, Modifier.fillMaxSize())
+                        } else CinemaMediaCard(item, modifier = card, onSelect = { focused = item.id },
+                            onClick = { model.openItem(item) }, onWatchOptions = { onWatch(item) }) {
                             PlexArtwork(item.poster ?: item.thumbnail, model, Modifier.fillMaxSize())
                         }
                     }
@@ -120,7 +123,8 @@ internal fun PlexCatalog(shelf: PlexPage.Shelf, model: PlexBrowseModel, play: (M
                 }
             }
             LibraryTitleIndexRail(model.libraryIndex, model.busy, model::jumpLibraryIndex, model::retryLibraryIndex,
-                modifier = Modifier.width(if (tv) 44.dp else 40.dp).fillMaxHeight(), contentFocusRequester = initial)
+                modifier = Modifier.width(if (tv) 44.dp else 40.dp).fillMaxHeight()
+                    .padding(bottom = if (tv) 20.dp else 0.dp), contentFocusRequester = initial)
         }
     }
 }
@@ -131,19 +135,27 @@ private fun PlexLibraryContinueRow(items: List<MediaItem>, model: PlexBrowseMode
     val tv = LocalContext.current.isTelevision()
     Column(Modifier.fillMaxWidth().padding(bottom = 14.dp).testTag("plex-library-continue"),
         verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Text("이어보기", style = MaterialTheme.typography.titleMedium)
-        LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            if (tv) CinemaIcon(CinemaGlyph.Play, null, Modifier.size(20.dp))
+            Text("이어보기", style = if (tv) MaterialTheme.typography.titleLarge else MaterialTheme.typography.titleMedium)
+        }
+        LazyRow(horizontalArrangement = Arrangement.spacedBy(if (tv) 12.dp else 10.dp)) {
             rowItems(items, key = { "${it.libraryId}:${it.id}" }) { item ->
                 Column(Modifier.width(if (tv) 208.dp else 180.dp)
                     .testTag("plex-library-continue-${item.libraryId}-${item.id}")) {
-                    CinemaMediaCard(item, modifier = if (item.id == items.first().id && initialFocus != null)
-                        Modifier.focusRequester(initialFocus) else Modifier,
-                        wide = true, onClick = { play(item, false) },
-                        onWatchOptions = { onWatch(item) }) {
-                        PlexArtwork(item.thumbnail ?: item.poster, model, Modifier.fillMaxSize())
+                    val card = if (item.id == items.first().id && initialFocus != null)
+                        Modifier.focusRequester(initialFocus) else Modifier
+                    if (tv) PlezyTvCatalogCard(item, modifier = card, wide = true,
+                        onClick = { play(item, false) }, onWatchOptions = { onWatch(item) }) {
+                        PlexArtwork(item.thumbnail ?: item.backdrop ?: item.poster, model, Modifier.fillMaxSize())
+                    } else {
+                        CinemaMediaCard(item, modifier = card, wide = true,
+                            onClick = { play(item, false) }, onWatchOptions = { onWatch(item) }) {
+                            PlexArtwork(item.thumbnail ?: item.poster, model, Modifier.fillMaxSize())
+                        }
+                        if (item.resumeMs > 0) Text("${timeLabel(item.resumeMs)}까지 시청",
+                            style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
-                    if (item.resumeMs > 0) Text("${timeLabel(item.resumeMs)}까지 시청",
-                        style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
             }
         }
@@ -152,7 +164,7 @@ private fun PlexLibraryContinueRow(items: List<MediaItem>, model: PlexBrowseMode
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun CatalogFilters(shelf: PlexPage.Shelf, model: PlexBrowseModel) {
+private fun CatalogFilters(shelf: PlexPage.Shelf, model: PlexBrowseModel, firstControlModifier: Modifier) {
     var selectingWatch by remember { mutableStateOf(false) }
     var searching by rememberSaveable { mutableStateOf(shelf.query.isNotBlank()) }
     var query by rememberSaveable { mutableStateOf(shelf.query) }
@@ -160,16 +172,22 @@ private fun CatalogFilters(shelf: PlexPage.Shelf, model: PlexBrowseModel) {
     val searchLabel = if (shelf.contentType in setOf(LibraryContentType.MOVIES, LibraryContentType.SHOWS))
         "제목·인물 이름 검색" else "제목 검색"
     val submit = { keyboard?.hide(); model.setLibraryOptions(query = query.trim()) }
-    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-        TvAction("시청 상태 · ${shelf.watchFilter.label} ▾", enabled = !model.busy) { selectingWatch = true }
-        TvAction(searchLabel, enabled = !model.busy) { searching = !searching }
-        if (shelf.query.isNotBlank()) TvAction("검색 지우기") { model.setLibraryOptions(query = "") }
+    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        PlexLibraryToolbar(shelf.library, shelf.sort, shelf.contentType, model.busy, false,
+            onSort = { model.setLibraryOptions(sort = it) },
+            onContentType = { model.setLibraryOptions(contentType = it) },
+            firstControlModifier = firstControlModifier)
+        LibraryToolbarAction("시청 상태 · ${shelf.watchFilter.label} ▾", enabled = !model.busy,
+            selected = shelf.watchFilter != LibraryWatchFilter.ALL) { selectingWatch = true }
+        LibraryToolbarAction(searchLabel, enabled = !model.busy, selected = searching,
+            icon = cinemaIcon(CinemaGlyph.Search)) { searching = !searching }
+        if (shelf.query.isNotBlank()) LibraryToolbarAction("검색 지우기") { model.setLibraryOptions(query = "") }
     }
     if (searching) Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
         OutlinedTextField(query, { query = it }, Modifier.weight(1f).tvOnlyFocus(), label = { Text(searchLabel) },
             singleLine = true, keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
             keyboardActions = KeyboardActions(onSearch = { submit() }))
-        TvAction("검색", enabled = !model.busy, onClick = submit)
+        LibraryToolbarAction("검색", enabled = !model.busy, onClick = submit)
     }
     if (selectingWatch) AlertDialog(onDismissRequest = { selectingWatch = false }, title = { Text("시청 상태") },
         text = { Column {

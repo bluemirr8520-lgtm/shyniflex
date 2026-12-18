@@ -15,7 +15,6 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.key
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawWithCache
@@ -37,7 +36,6 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.sp
-import io.mirr.shynigsy.AppViewModel
 import io.mirr.shynigsy.R
 import io.mirr.shynigsy.data.MediaItem
 import coil3.compose.AsyncImage
@@ -116,16 +114,6 @@ internal fun CinemaHomeBackdrop(
         Box(Modifier.fillMaxWidth().height(128.dp).background(Brush.verticalGradient(
             listOf(Color.Black.copy(alpha = .72f), Color.Transparent))))
         }
-    }
-}
-
-/** Both moving layers reuse the ordinary account-scoped artwork loader and image proportions. */
-@Composable
-internal fun CinemaBackdropArtwork(item: MediaItem, model: AppViewModel) {
-    if ((item.backdrop ?: item.poster).isNullOrBlank()) return
-    key(item.libraryId, item.id, item.type, item.viewItemId, item.isSpoiler, item.backdrop ?: item.poster) {
-        Poster(item, model, Modifier.fillMaxSize().testTag("cinema-hero-art-${item.libraryId}-${item.id}"),
-            transparentBackground = true, imageUrl = item.backdrop ?: item.poster, imageAlignment = Alignment.CenterEnd)
     }
 }
 

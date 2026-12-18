@@ -166,7 +166,7 @@ internal fun CinemaAppearanceSettings(initialBackground: Int, onDismiss: () -> U
                         if (chosen) CinemaIcon(CinemaGlyph.Check, "선택됨", Modifier.size(18.dp))
                     }
                 }
-                CompactMenuAction(onClick = { hex = colorHex(selectedStyle.defaultBackground(television)) },
+                CompactMenuAction(onClick = { hex = colorHex(selectedStyle.plezyBackground) },
                     modifier = Modifier.fillMaxWidth().focusRequester(resetFocus)
                         .focusProperties { if (television) { up = styleFocus.last(); down = presetFocus.first() } }
                         .testTag("cinema-style-reset")) { Text("${selectedStyle.label} 기본색 복원") }

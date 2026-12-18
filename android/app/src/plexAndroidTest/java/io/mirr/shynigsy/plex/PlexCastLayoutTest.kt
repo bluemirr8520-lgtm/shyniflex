@@ -115,7 +115,8 @@ class PlexCastLayoutTest {
 
     private fun checkTestPackage() {
         check(InstrumentationRegistry.getInstrumentation().targetContext.packageName in setOf(
-            "io.mirr.shyniflex.plex.debug", "io.mirr.shyniflex.plex.renewed.debug"))
+            "io.mirr.shyniflex.plex.debug", "io.mirr.shyniflex.plex.renewed.debug",
+            "io.mirr.shyniflex.plex.renewed.tvqa"))
     }
 
     private fun assertWrappedCast() {

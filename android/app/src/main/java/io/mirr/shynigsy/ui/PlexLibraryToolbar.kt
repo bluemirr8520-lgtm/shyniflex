@@ -8,6 +8,9 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.Sort
+import androidx.compose.material.icons.rounded.Category
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -20,6 +23,8 @@ import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
@@ -28,6 +33,17 @@ import io.mirr.shynigsy.data.Library
 import io.mirr.shynigsy.data.LibraryContentType
 import io.mirr.shynigsy.data.LibrarySort
 import io.mirr.shynigsy.data.LibrarySortField
+import io.mirr.shynigsy.isTelevision
+
+@Composable
+internal fun LibraryToolbarAction(
+    label: String, modifier: Modifier = Modifier, enabled: Boolean = true,
+    selected: Boolean = false, icon: ImageVector? = null, onClick: () -> Unit,
+) {
+    if (LocalContext.current.isTelevision()) {
+        PlezyTvAction(label, modifier, enabled, selected, icon = icon, onClick = onClick)
+    } else TvAction(label, modifier, enabled, onClick)
+}
 
 /** Display type and sort share the same compact controls on touch and TV. */
 @Composable
@@ -50,8 +66,10 @@ internal fun PlexLibraryToolbar(
     }
     FlowRow(modifier.testTag("library-toolbar"), horizontalArrangement = Arrangement.spacedBy(6.dp),
         verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            TvAction("${contentType.label} ▾", firstControlModifier.testTag("library-type"), enabled = !busy) { menu = LibraryMenu.TYPE }
-            TvAction("${sort.field.label} ▾", Modifier.testTag("library-sort"), enabled = !busy) { menu = LibraryMenu.SORT }
+        LibraryToolbarAction("${contentType.label} ▾", firstControlModifier.testTag("library-type"),
+            enabled = !busy, icon = Icons.Rounded.Category) { menu = LibraryMenu.TYPE }
+        LibraryToolbarAction("${sort.field.label} ▾", Modifier.testTag("library-sort"),
+            enabled = !busy, icon = Icons.AutoMirrored.Rounded.Sort) { menu = LibraryMenu.SORT }
     }
     when (menu) {
         LibraryMenu.TYPE -> LibraryOptionsDialog("표시 종류",

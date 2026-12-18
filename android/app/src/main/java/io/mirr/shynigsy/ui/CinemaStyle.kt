@@ -19,10 +19,10 @@ internal enum class CinemaStyle(
     }
 }
 
-internal val MobileCinemaBackground = 0xFF0D0F11.toInt()
+internal val PlezyCinemaBackground = 0xFF0D0F11.toInt()
 
-internal fun CinemaStyle.defaultBackground(television: Boolean): Int =
-    if (this == CinemaStyle.CINEMA && !television) MobileCinemaBackground else defaultBackgroundArgb
+internal val CinemaStyle.plezyBackground: Int
+    get() = if (this == CinemaStyle.CINEMA) PlezyCinemaBackground else defaultBackgroundArgb
 
 internal val LocalCinemaStyle = staticCompositionLocalOf { CinemaStyle.CINEMA }
 

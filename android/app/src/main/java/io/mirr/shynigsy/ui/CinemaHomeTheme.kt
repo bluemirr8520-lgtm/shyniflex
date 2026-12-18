@@ -21,7 +21,6 @@ import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.LocalContext
 import androidx.core.view.WindowCompat
-import io.mirr.shynigsy.isTelevision
 
 internal const val DEFAULT_CINEMA_BACKGROUND = 0xFF211914.toInt()
 
@@ -118,15 +117,14 @@ internal fun CinemaAppearanceTheme(content: @Composable () -> Unit) {
         preferences.preferences.registerOnSharedPreferenceChangeListener(listener)
         onDispose { preferences.preferences.unregisterOnSharedPreferenceChangeListener(listener) }
     }
-    val mobile = !context.isTelevision()
-    val current = remember(appearance, mobile) {
-        if (mobile && !preferences.hasSavedBackground(CinemaStyle.CINEMA))
-            appearance.copy(backgrounds = appearance.backgrounds + (CinemaStyle.CINEMA to MobileCinemaBackground))
+    val current = remember(appearance) {
+        if (!preferences.hasSavedBackground(CinemaStyle.CINEMA))
+            appearance.copy(backgrounds = appearance.backgrounds + (CinemaStyle.CINEMA to CinemaStyle.CINEMA.plezyBackground))
         else appearance
     }
-    val colors = remember(current, mobile) {
+    val colors = remember(current) {
         val base = cinemaColorScheme(Color(current.backgroundArgb), current.style)
-        if (mobile && current.backgroundArgb == MobileCinemaBackground)
+        if (current.backgroundArgb == PlezyCinemaBackground)
             darkColorScheme(primary = Color(0xFFF5F5F5), onPrimary = Color(0xFF101114),
                 primaryContainer = Color(0xFF292B30), onPrimaryContainer = Color.White,
                 secondary = Color(0xFFE3E4E8), onSecondary = Color(0xFF101114),
