@@ -105,6 +105,10 @@ data class MpvPlaybackProfile(
 
         // Capabilities do not change while this process is alive. Query once, without
         // using MediaCodec's software components as evidence of hardware acceleration.
+        internal fun preloadDecoderCapabilities() {
+            hardwareMimeTypes
+        }
+
         private val hardwareMimeTypes: Set<String> by lazy {
             runCatching {
                 MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos

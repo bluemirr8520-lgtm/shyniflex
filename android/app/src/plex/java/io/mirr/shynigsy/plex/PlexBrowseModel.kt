@@ -124,6 +124,7 @@ internal class PlexBrowseModel(application: Application) : AndroidViewModel(appl
         reconnect()
         viewModelScope.launch {
             PlaybackCompletionSignals.changes.collect {
+                discardPlaybackHint()
                 ongoingSync.invalidate()
                 catalogSync.invalidate()
             }
@@ -177,6 +178,7 @@ internal class PlexBrowseModel(application: Application) : AndroidViewModel(appl
         ongoingSync.reset()
         catalogSync.reset()
         savedServer = active.server
+        discardPlaybackHint()
         client = active
         artworkSession = UUID.randomUUID().toString()
         history.clear()
@@ -185,6 +187,7 @@ internal class PlexBrowseModel(application: Application) : AndroidViewModel(appl
 
     fun switchServer() {
         if (home == null || busy) return
+        discardPlaybackHint()
         dismissLibraryIndex()
         stopVisibleSync()
         error = null
@@ -206,7 +209,7 @@ internal class PlexBrowseModel(application: Application) : AndroidViewModel(appl
         ongoingRequest?.cancel()
         recentRequest?.cancel()
         playbackRefresh?.cancel()
-        heroRequest?.cancel()
+        discardPlaybackHint()
         home = null
         client = null
         artworkSession = ""
@@ -235,8 +238,6 @@ internal class PlexBrowseModel(application: Application) : AndroidViewModel(appl
         libraryOrderScope = PlaybackCompletionSignals.scope(active.server, active.headers.getValue("X-Plex-Token"))
         launchedItem = null
         playbackRefresh?.cancel()
-        heroRequest?.cancel()
-        selectedHeroId = null
         val initial = PlexPage.Home(libraries)
         home = initial
         page = initial
@@ -255,6 +256,7 @@ internal class PlexBrowseModel(application: Application) : AndroidViewModel(appl
 
     fun goHome() {
         val current = home ?: return
+        discardPlaybackHint()
         dismissLibraryIndex()
         stopVisibleSync()
         cancelRequest()
@@ -305,6 +307,7 @@ internal class PlexBrowseModel(application: Application) : AndroidViewModel(appl
 
     fun back() {
         if (history.isEmpty()) return
+        discardPlaybackHint()
         dismissLibraryIndex()
         stopVisibleSync()
         cancelRequest()
@@ -317,6 +320,7 @@ internal class PlexBrowseModel(application: Application) : AndroidViewModel(appl
     }
 
     fun playerReturned(returned: MediaItem?) {
+        discardPlaybackHint()
         val active = client ?: return
         val launched = launchedItem ?: (page as? PlexPage.Detail)?.item?.takeIf { it.playable } ?: return
         launchedItem = null
@@ -498,7 +502,7 @@ internal class PlexBrowseModel(application: Application) : AndroidViewModel(appl
                 fun currentDetail(): PlexPage.Detail? = (page as? PlexPage.Detail)?.takeIf {
                     revision == requestRevision && active === client && detailRequestMatches(current, it)
                 }
-                val info = active.itemInfo(current.item)
+                val info = active.selectedItemInfo(current.item)
                 currentCoroutineContext().ensureActive()
                 if (currentDetail() == null) return@runRequest
                 val details = current.copy(item = info.item, versions = info.versions, cast = info.cast, files = info.files,
@@ -646,19 +650,31 @@ internal class PlexBrowseModel(application: Application) : AndroidViewModel(appl
 
     fun retryContinue() = refreshOngoing()
 
+    fun discardPlaybackHint() {
+        heroRequest?.cancel()
+        heroRequest = null
+        selectedHeroId = null
+        client?.playbackHint?.invalidate()
+    }
+
     fun selectContinueItem(item: MediaItem) {
         val active = client ?: return
-        val row = home?.ongoing?.firstOrNull { it.id == item.id } ?: return
+        val row = (page as? PlexPage.Home)?.ongoing?.firstOrNull { samePlexContinueItem(it, item) } ?: return
         if (selectedHeroId == row.id) return
+        discardPlaybackHint()
         selectedHeroId = row.id
-        heroRequest?.cancel()
-        if (row.summary.isNotBlank() && row.backdrop != null) return
+        val needsArtwork = row.summary.isBlank() || row.backdrop == null
         heroRequest = viewModelScope.launch {
-            delay(200)
-            val detail = try { active.detail(row) } catch (cancel: CancellationException) {
+            delay(if (needsArtwork) 200L else 350L)
+            if (busy || client !== active || selectedHeroId != row.id || page !is PlexPage.Home) return@launch
+            // Reuse existing artwork reads on any network. Speculative reads are
+            // metadata only and limited to the one card the user settled on.
+            if (!needsArtwork && (!row.playable || row.isSpoiler ||
+                !io.mirr.shynigsy.player.fastOriginalNetwork(getApplication(), conversion = false))) return@launch
+            val detail = try { active.selectedItemInfo(row).item } catch (cancel: CancellationException) {
                 throw cancel
             } catch (_: Exception) { return@launch }
-            if (client === active && selectedHeroId == row.id) updateHome { current ->
+            if (needsArtwork && client === active && selectedHeroId == row.id) updateHome { current ->
                 current.copy(ongoing = current.ongoing.map {
                     if (it.id != row.id) it else it.copy(summary = detail.summary.ifBlank { it.summary },
                         backdrop = detail.backdrop ?: it.backdrop, poster = detail.poster ?: it.poster)
@@ -670,8 +686,7 @@ internal class PlexBrowseModel(application: Application) : AndroidViewModel(appl
     private fun refreshOngoing() {
         val active = client ?: return
         ongoingRequest?.cancel()
-        selectedHeroId = null
-        heroRequest?.cancel()
+        discardPlaybackHint()
         updateHome { it.copy(continueLoading = true, continueError = null) }
         ongoingRequest = viewModelScope.launch {
             // Some PMS versions do not provide the continue-watching hub.
@@ -755,6 +770,7 @@ internal class PlexBrowseModel(application: Application) : AndroidViewModel(appl
                                     current.copy(item = item.await(), children = children.await(), seasons = seasons.await())
                                 }
                                 if (client === active && page === current) {
+                                    active.playbackHint.invalidate()
                                     page = latest
                                     updateCachedItems(listOf(latest.item) + latest.children + latest.seasons)
                                 }
@@ -922,6 +938,7 @@ internal class PlexBrowseModel(application: Application) : AndroidViewModel(appl
 
     private fun runRequest(blocking: Boolean = true, interruptibleShelfRead: Boolean = false,
         action: suspend () -> Unit) {
+        discardPlaybackHint()
         prepareLibraryIndex()
         stopVisibleSync()
         cancelRequest()

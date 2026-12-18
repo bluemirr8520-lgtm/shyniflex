@@ -59,6 +59,7 @@ class PlexClient(server: String, token: String, deviceId: String) {
     internal val personSearchCache = PlexPersonSearchCache()
     internal val actorChoiceCache = PlexActorChoiceCache()
     internal val collectionUpdateMutex = Mutex()
+    internal val playbackHint = PlexPlaybackHint()
     @Volatile internal var excludedSearchSections: Set<Int> = emptySet()
         private set
 
@@ -408,8 +409,14 @@ class PlexClient(server: String, token: String, deviceId: String) {
             seasonNumber = seasonNumber ?: listed.seasonNumber, episodeNumber = episodeNumber ?: listed.episodeNumber)
     }
 
-    suspend fun itemInfo(item: MediaItem): PlexItemInfo {
-        val row = metadata(item.id)
+    suspend fun itemInfo(item: MediaItem): PlexItemInfo = itemInfo(item, metadata(item.id))
+
+    internal suspend fun selectedItemInfo(item: MediaItem): PlexItemInfo = playbackHint.capture(item) {
+        val row = metadata(item.id, playbackPreparation = true)
+        itemInfo(item, row) to row
+    }
+
+    private suspend fun itemInfo(item: MediaItem, row: JSONObject): PlexItemInfo {
         return withContext(Dispatchers.Default) {
             val resolved = playbackVersions(row.rows("Media"))
             val updated = mediaItem(row, item.libraryId, resolved)?.withListedEpisodeContext(item)
@@ -544,8 +551,9 @@ class PlexClient(server: String, token: String, deviceId: String) {
 
     /** One fresh authenticated snapshot belongs only to this start, including its data-saving decision. */
     internal suspend fun preparePlayback(item: MediaItem, selectedPartId: Int?, fromStart: Boolean,
-        network: () -> PlaybackNetwork, requireCurrent: () -> Unit = {}): PlaybackSpec {
-        val row = metadata(item.id, playbackPreparation = true)
+        network: () -> PlaybackNetwork, previous: PlaybackSpec? = null, requireCurrent: () -> Unit = {}): PlaybackSpec {
+        val row = playbackHint.take(item, selectedPartId, requireCurrent)
+            ?: metadata(item.id, playbackPreparation = true)
         requireCurrent()
         val (original, resolved) = withContext(Dispatchers.Default) {
             val resolved = playbackVersions(row.rows("Media"))
@@ -554,7 +562,7 @@ class PlexClient(server: String, token: String, deviceId: String) {
         }
         requireCurrent()
         val prepared = original.copy(resumeMs = if (fromStart) 0L else original.resumeMs)
-        return applyPlaybackNetworkQuality(prepared, network()) { source, height, position ->
+        return applyPlaybackNetworkQuality(prepared, network(), previous) { source, height, position ->
             requireCurrent()
             convertPlaybackFromMetadata(source, height, position, source.selectedAudioStreamIndex, null, row,
                 resolved, requireCurrent)
@@ -893,7 +901,7 @@ class PlexClient(server: String, token: String, deviceId: String) {
     }
 
     private companion object {
-        val http = OkHttpClient.Builder().followRedirects(false).followSslRedirects(false)
+        val http = MediaHttpTransport.newBuilder()
             .dispatcher(okhttp3.Dispatcher().apply { maxRequestsPerHost = 2 })
             .callTimeout(30, TimeUnit.SECONDS).build()
         // Keep five slots per origin: two browsing, two preparation, one progress.

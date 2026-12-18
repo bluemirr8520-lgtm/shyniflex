@@ -11,6 +11,17 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class ExoPlaybackBufferingTest {
+    @Test fun directStreamingCanStartAtHalfASecondWithoutReducingRecoveryOrReadAhead() {
+        val control = exoPlaybackLoadControl(fastOriginal = true).also { it.onPrepared(PlayerId.UNSET) }
+        assertFalse(control.shouldStartPlayback(parameters(499_999)))
+        assertTrue(control.shouldStartPlayback(parameters(500_000)))
+        assertFalse(control.shouldStartPlayback(parameters(999_998, speed = 2f)))
+        assertTrue(control.shouldStartPlayback(parameters(1_000_000, speed = 2f)))
+        assertFalse(control.shouldStartPlayback(parameters(1_999_999, rebuffering = true)))
+        assertTrue(control.shouldStartPlayback(parameters(2_000_000, rebuffering = true)))
+        assertTrue(control.shouldContinueLoading(parameters(49_999_999)))
+    }
+
     @Test fun startsAt750MillisecondsWithoutWaitingForTheOldOneSecondThreshold() {
         val control = prepared()
         assertFalse(control.shouldStartPlayback(parameters(749_999)))

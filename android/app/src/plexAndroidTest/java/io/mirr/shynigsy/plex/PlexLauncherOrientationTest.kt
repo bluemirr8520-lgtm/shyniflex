@@ -35,7 +35,7 @@ import java.util.concurrent.atomic.AtomicReference
 /** Covers the real Plex launcher and ActivityResult callback, beyond the shared isolated helper host. */
 @RunWith(AndroidJUnit4::class)
 class PlexLauncherOrientationTest {
-    @Test fun actualLauncherPlayAndBackKeepFirstPortraitFrameThenRestoreRotationPolicy() {
+    @Test fun actualLauncherPlayAndBackKeepPortraitAfterTheOldDeadline() {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val context = instrumentation.targetContext
         assertEquals("Use only the isolated Plex QA app", "io.mirr.shyniflex.plex.renewed.spoilerqa", context.packageName)
@@ -127,14 +127,17 @@ class PlexLauncherOrientationTest {
                     assertEquals(Surface.ROTATION_0, frame.first)
                     assertEquals(Configuration.ORIENTATION_PORTRAIT, frame.second)
                     assertEquals(ActivityInfo.SCREEN_ORIENTATION_PORTRAIT, frame.third)
-                    waitFor("Actual launcher restores automatic policy and permits the new physical direction") {
-                        var ready = false
-                        scenario.onActivity {
-                            @Suppress("DEPRECATION")
-                            val rotation = it.windowManager.defaultDisplay.rotation
-                            ready = it.requestedOrientation == ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED && rotation == Surface.ROTATION_90
-                        }
-                        ready
+                    // Keep the simulated phone sideways past the former two-second release.
+                    assertTrue(instrumentation.uiAutomation.setRotation(UiAutomation.ROTATION_FREEZE_90))
+                    Thread.sleep(2_600)
+                    scenario.onActivity {
+                        assertEquals(ActivityInfo.SCREEN_ORIENTATION_PORTRAIT, it.requestedOrientation)
+                        assertEquals(Configuration.ORIENTATION_PORTRAIT, it.resources.configuration.orientation)
+                    }
+                    scenario.recreate()
+                    scenario.onActivity {
+                        assertEquals(ActivityInfo.SCREEN_ORIENTATION_PORTRAIT, it.requestedOrientation)
+                        assertEquals(Configuration.ORIENTATION_PORTRAIT, it.resources.configuration.orientation)
                     }
                 }
             } finally {

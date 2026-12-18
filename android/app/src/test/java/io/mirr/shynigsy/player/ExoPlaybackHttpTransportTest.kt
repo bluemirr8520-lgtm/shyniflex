@@ -31,6 +31,26 @@ class ExoPlaybackHttpTransportTest {
         }
     }
 
+    @Test fun firstRangeCanReuseTheMetadataSocketWithoutInheritingCredentialsOrDispatcher() {
+        server().use { server ->
+            val api = io.mirr.shynigsy.data.MediaHttpTransport.newBuilder()
+                .addInterceptor { chain ->
+                    chain.proceed(chain.request().newBuilder().header("Authorization", "synthetic").build())
+                }.build()
+            assertNotSame(api.dispatcher, ExoPlaybackHttpTransport.client.dispatcher)
+            server.enqueue(MockResponse().setHeader("Set-Cookie", "opaque=secret; Path=/").setBody("{}"))
+            server.enqueue(MockResponse().setResponseCode(206).setBody("abc"))
+            api.newCall(Request.Builder().url(server.address("/metadata")).build()).execute().use { it.body?.string() }
+            assertEquals(206, fetch(server.address("/media"), mapOf("Range" to "bytes=0-2")))
+            assertEquals("synthetic", requireNotNull(server.takeRequest(2, TimeUnit.SECONDS)).getHeader("Authorization"))
+            val video = requireNotNull(server.takeRequest(2, TimeUnit.SECONDS))
+            assertEquals(1, video.sequenceNumber)
+            assertEquals("bytes=0-2", video.getHeader("Range"))
+            assertNull(video.getHeader("Authorization"))
+            assertNull(video.getHeader("Cookie"))
+        }
+    }
+
     @Test fun sharedTransportContainsNoAccountStateAndKeepsExistingTimeouts() {
         val client = ExoPlaybackHttpTransport.client
         assertSame(client, ExoPlaybackHttpTransport.client)

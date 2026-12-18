@@ -21,7 +21,22 @@ internal data class PlaybackReturnOrientationState(
 )
 
 /** Only the browsing Activity is pinned; the separate player keeps its landscape sensor policy. */
-internal class PlaybackReturnOrientation(private val activity: Activity) {
+internal class PlaybackReturnOrientation(
+    private val activity: Activity,
+    private val smallestWidthDp: () -> Int = { activity.resources.configuration.smallestScreenWidthDp },
+) {
+    private fun phonePortrait() = portraitAfterPlayback(smallestWidthDp(), activity.isTelevision(),
+        activity.isInMultiWindowMode, activity.isInPictureInPictureMode)
+
+    private fun pinPhone(pending: Boolean) {
+        stopListening()
+        val original = state?.originalRequest ?: activity.requestedOrientation
+        state = PlaybackReturnOrientationState(original, ActivityInfo.SCREEN_ORIENTATION_PORTRAIT,
+            Surface.ROTATION_0, pending)
+        if (activity.requestedOrientation != ActivityInfo.SCREEN_ORIENTATION_PORTRAIT)
+            activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+    }
+
     private var state: PlaybackReturnOrientationState? = null
     private var resumed = false
     private var destroyed = false
@@ -88,16 +103,16 @@ internal class PlaybackReturnOrientation(private val activity: Activity) {
             activity.requestedOrientation = original
             return
         }
-        state = PlaybackReturnOrientationState(original, fixed, rotation, saved.getBoolean("pending"))
-        activity.requestedOrientation = fixed
+        val pending = saved.getBoolean("pending")
+        state = PlaybackReturnOrientationState(original, fixed, rotation, pending)
+        if (phonePortrait()) pinPhone(pending) else activity.requestedOrientation = fixed
     }
 
     fun save(outState: Bundle) {
         outState.remove(STATE_KEY)
         val current = state ?: return
         // onSaveInstanceState can precede isChangingConfigurations becoming true.
-        // Keep the original policy with every saved hold; a restored returned hold
-        // is bounded by the same first-draw timeout, including a stale background save.
+        // Preserve the original request through recreation, including a return to portrait.
         outState.putBundle(STATE_KEY, Bundle().apply {
             putInt("version", 1)
             putInt("original", current.originalRequest)
@@ -108,7 +123,9 @@ internal class PlaybackReturnOrientation(private val activity: Activity) {
     }
 
     fun beforePlayback() {
-        if (destroyed || !canHoldDirection()) return
+        if (destroyed) return
+        if (phonePortrait()) return pinPhone(pending = true)
+        if (!canHoldDirection()) return
         stopListening()
         // Starting another film before the physical device catches up must not lose
         // the original automatic-rotation policy behind our temporary fixed request.
@@ -128,6 +145,9 @@ internal class PlaybackReturnOrientation(private val activity: Activity) {
     }
 
     fun playbackReturned() {
+        if (destroyed) return
+        // A recreated launcher can receive the result even without a saved hold.
+        if (phonePortrait()) return pinPhone(pending = false)
         val current = state ?: return
         if (!current.playbackPending) return
         state = current.copy(playbackPending = false)
@@ -161,8 +181,9 @@ internal class PlaybackReturnOrientation(private val activity: Activity) {
 
     fun onStop(changingConfigurations: Boolean) {
         // The stop caused by launching the player must retain the parent's direction.
-        // Leaving browsing after return ends this temporary lock for the next app visit.
-        if (!changingConfigurations && state?.playbackPending == false) release()
+        // A phone's portrait request belongs to this browsing Activity, including
+        // short background visits. It does not affect the player or other apps.
+        if (!changingConfigurations && state?.playbackPending == false && !phonePortrait()) release()
     }
 
     fun onDestroy() {
@@ -173,11 +194,13 @@ internal class PlaybackReturnOrientation(private val activity: Activity) {
 
     fun launchFailed() { release() }
 
-    private fun canHoldDirection(): Boolean = !activity.isTelevision() && !activity.isInMultiWindowMode &&
-        !activity.isInPictureInPictureMode && sensor.canDetectOrientation()
+    private fun canHoldDirection(): Boolean = phonePortrait() || (!activity.isTelevision() &&
+        !activity.isInMultiWindowMode && !activity.isInPictureInPictureMode && sensor.canDetectOrientation())
 
     private fun startListening() {
         if (destroyed || !resumed || state?.playbackPending != false || listening) return
+        // Do not arm the tablet's pose or two-second release timer on phones.
+        if (phonePortrait()) return pinPhone(pending = false)
         if (!canHoldDirection()) { release(); return }
         poseGate.reset()
         releaseGate.reset()

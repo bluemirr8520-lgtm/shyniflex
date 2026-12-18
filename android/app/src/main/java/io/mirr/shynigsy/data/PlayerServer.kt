@@ -11,6 +11,13 @@ internal abstract class PlayerServer(val server: String, val token: String) {
     open fun onPlaybackSourceChanged(spec: PlaybackSpec?) = Unit
     abstract suspend fun playback(item: MediaItem): PlaybackSpec
     open suspend fun playbackFromStart(item: MediaItem): PlaybackSpec = playback(item).copy(resumeMs = 0)
+    open suspend fun prepareContinuousEpisode(item: MediaItem, previous: PlaybackSpec,
+        network: () -> PlaybackNetwork): PlaybackSpec {
+        val next = playbackFromStart(item).copy(navigationQuery = previous.navigationQuery)
+        return applyPlaybackNetworkQuality(next, network(), previous) { source, height, position ->
+            convertPlayback(source, height, position)
+        }
+    }
     abstract suspend fun playbackNeighbors(spec: PlaybackSpec): PlaybackNeighbors
     open suspend fun continuousPlaybackNeighbors(spec: PlaybackSpec): PlaybackNeighbors = playbackNeighbors(spec)
     abstract suspend fun renewPlayback(spec: PlaybackSpec, positionMs: Long, audioStreamIndex: Int?): PlaybackSpec
@@ -71,6 +78,10 @@ internal class PlexPlayerServer(server: String, token: String, deviceId: String)
     }
     override suspend fun playback(item: MediaItem) = plex.playback(item)
     override suspend fun playbackFromStart(item: MediaItem) = plex.playback(item, fromStart = true)
+    // Resolve the first part and any conversion from the same fresh metadata response.
+    override suspend fun prepareContinuousEpisode(item: MediaItem, previous: PlaybackSpec,
+        network: () -> PlaybackNetwork) = plex.preparePlayback(item, null, true, network, previous)
+            .copy(navigationQuery = previous.navigationQuery)
     override suspend fun playbackNeighbors(spec: PlaybackSpec) = plex.neighbors(spec)
     override suspend fun continuousPlaybackNeighbors(spec: PlaybackSpec) = plex.neighbors(spec, includePrevious = false)
     override suspend fun convertPlayback(spec: PlaybackSpec, height: Int?, positionMs: Long,

@@ -41,7 +41,12 @@ import java.util.concurrent.atomic.AtomicReference
 class PlexIndividualFilePlaybackTest {
     @get:Rule val screen = createEmptyComposeRule()
 
-    @Test fun sameResolutionCd2AndCd1OpenIndividuallyAndSelectionSurvivesReturnAndReload() {
+    @Test fun sameResolutionCd2AndCd1OpenIndividuallyAndSelectionSurvivesReturnAndReload() =
+        startFreshFiles("mpv")
+
+    @Test fun freshExoFilesStartAtZeroAndRetainTheSelectedPart() = startFreshFiles("exo")
+
+    private fun startFreshFiles(engine: String) {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val context = instrumentation.targetContext
         check(context.packageName.endsWith(".debug") || context.packageName.endsWith(".spoilerqa"))
@@ -83,7 +88,7 @@ class PlexIndividualFilePlaybackTest {
             server.start(InetAddress.getByName("127.0.0.1"), 0)
             val address = server.url("/").toString().trimEnd('/')
             try {
-                preferences.edit().putString("playback_engine", "mpv").putFloat("playback_speed", 1f)
+                preferences.edit().putString("playback_engine", engine).putFloat("playback_speed", 1f)
                     .remove("picture_settings_v1").putBoolean("picture_smooth_playback_migrated_v1", true)
                     .putBoolean("continuous_playback", false).putBoolean("audio_passthrough", false).commit()
                 ActivityScenario.launch(PlexMainActivity::class.java).use { scenario ->
@@ -104,7 +109,9 @@ class PlexIndividualFilePlaybackTest {
                         scenario.onActivity { assertEquals(partId,
                             (ViewModelProvider(it)[PlexBrowseModel::class.java].page as PlexPage.Detail).selectedPartId) }
                         opened.clear()
-                        screen.onNodeWithTag("compact-detail-play").performScrollTo().performClick()
+                        val button = screen.onNodeWithTag("compact-detail-play").performScrollTo()
+                        val clickAt = android.os.SystemClock.elapsedRealtime()
+                        button.performClick()
                         waitFor("The selected CD$partId must decode a real video frame") {
                             var ready = false
                             instrumentation.runOnMainSync {
@@ -119,6 +126,10 @@ class PlexIndividualFilePlaybackTest {
                                         val spec = NativePlayerActivity::class.java.getDeclaredField("spec")
                                             .apply { isAccessible = true }.get(activity) as PlaybackSpec
                                         assertEquals(partId, spec.partId)
+                                        assertEquals(0L, spec.resumeMs)
+                                        assertEquals(engine == "exo", active is androidx.media3.exoplayer.ExoPlayer)
+                                        android.util.Log.i("PlexStartTest", "engine=$engine part=$partId clickToObservedMs=" +
+                                            (android.os.SystemClock.elapsedRealtime() - clickAt))
                                         assertTrue(spec.url.contains("/library/parts/$partId/clip.mp4"))
                                     }
                                     active?.playerError?.let { throw AssertionError("Selected file failed to play", it) }

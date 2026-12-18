@@ -7,6 +7,16 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class PlaybackReturnOrientationPolicyTest {
+    @Test fun onlyFullScreenPhonesKeepPortraitAfterPlayback() {
+        assertTrue(portraitAfterPlayback(360, false, false, false))
+        assertTrue(portraitAfterPlayback(599, false, false, false))
+        assertFalse(portraitAfterPlayback(600, false, false, false))
+        assertFalse(portraitAfterPlayback(0, false, false, false))
+        assertFalse(portraitAfterPlayback(411, true, false, false))
+        assertFalse(portraitAfterPlayback(411, false, true, false))
+        assertFalse(portraitAfterPlayback(411, false, false, true))
+    }
+
     @Test fun naturallyPortraitDisplaysRetainAllFourDirections() {
         assertEquals(ActivityInfo.SCREEN_ORIENTATION_PORTRAIT,
             fixedPlaybackReturnOrientation(Configuration.ORIENTATION_PORTRAIT, Surface.ROTATION_0))

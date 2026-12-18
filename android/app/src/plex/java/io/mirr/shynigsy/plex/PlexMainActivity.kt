@@ -136,6 +136,7 @@ class PlexMainActivity : ComponentActivity() {
 
     override fun onStop() {
         playbackOrientation.onStop(isChangingConfigurations)
+        if (::model.isInitialized) model.discardPlaybackHint()
         super.onStop()
     }
 
@@ -146,6 +147,7 @@ class PlexMainActivity : ComponentActivity() {
 
     private fun play(item: MediaItem, fromStart: Boolean) {
         if (preparingPlayback || playbackInFlight.value) return
+        io.mirr.shynigsy.player.warmSelectedEngine(lifecycleScope, applicationContext)
         lifecycleScope.launch {
             val playback = try {
                 preparingPlayback = true

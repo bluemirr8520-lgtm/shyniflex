@@ -66,6 +66,34 @@ class PlexPlayerServerTest {
         }
     }
 
+    @Test fun continuousPlaybackUsesOneMetadataReadAndKeepsManualQuality() = runBlocking {
+        val metadata = """{"MediaContainer":{"Metadata":[{"ratingKey":"8","librarySectionID":3,
+            "type":"episode","title":"Next episode","duration":100000,"viewOffset":75000,
+            "Media":[{"id":70,"container":"mkv","videoCodec":"h264","audioCodec":"aac",
+            "width":1920,"height":1080,"Part":[{"id":82,"key":"/library/parts/82/next.mkv",
+            "duration":100000,"Stream":[{"id":21,"index":1,"streamType":2,"codec":"aac","selected":true}]}]}]}]}}"""
+        val decision = """{"MediaContainer":{"generalDecisionCode":1001,"transcodeDecisionCode":1001}}"""
+        val item = MediaItem(8, 3, "Next episode", "episode")
+        val previous = spec.copy(navigationQuery = "series")
+        for ((source, expected) in listOf(previous to 480, previous.copy(qualitySelectionExplicit = true) to null,
+            previous.copy(qualitySelectionExplicit = true, conversionHeight = 720) to 720)) {
+            MockWebServer().use { server ->
+                server.enqueue(MockResponse().setBody(metadata))
+                server.enqueue(MockResponse().setBody(decision))
+                val client: PlayerServer = PlexPlayerServer(server.url("/").toString(), "sample-token", "test-player")
+                val next = client.prepareContinuousEpisode(item, source) { PlaybackNetwork.CELLULAR }
+                assertEquals(0L, next.resumeMs)
+                assertEquals(expected, next.conversionHeight)
+                assertEquals(source.qualitySelectionExplicit, next.qualitySelectionExplicit)
+                assertEquals("series", next.navigationQuery)
+                assertEquals(if (expected == null) 1 else 2, server.requestCount)
+                assertEquals("/library/metadata/8", server.takeRequest().requestUrl!!.encodedPath)
+                if (expected != null) assertEquals("/video/:/transcode/universal/decision",
+                    server.takeRequest().requestUrl!!.encodedPath)
+            }
+        }
+    }
+
     @Test fun nextEpisodeStartsAtItsFirstFileWhileNormalPlaybackUsesTheResumedFile() = runBlocking {
         MockWebServer().use { server ->
             val metadata = """{"MediaContainer":{"Metadata":[{"ratingKey":"7","librarySectionID":3,
