@@ -35,6 +35,28 @@ internal class GitHubUpdates(private val context: Context) : UpdateSource {
     private val folder = File(context.cacheDir, "updates").apply { mkdirs() }
 
     override suspend fun latest(installed: Long): UpdateCandidate? = withContext(Dispatchers.IO) {
+        // Test builds have no signed update channel. Never scan all historical releases for them.
+        val pkg = context.packageName
+        if (pkg in publicUpdatePackages) {
+            try {
+                val feed = manifestTransport.response(PUBLIC_RELEASE_FEED, "application/atom+xml").use {
+                    require(it.isSuccessful)
+                    limitedBody(it, 512 * 1024)
+                }
+                return@withContext publicUpdateCandidate(feed, pkg, installed) { url ->
+                    coroutineContext.ensureActive()
+                    manifestTransport.response(url, "application/octet-stream").use {
+                        require(it.isSuccessful)
+                        JSONObject(limitedBody(it, 256 * 1024))
+                    }
+                }
+            } catch (cancel: kotlinx.coroutines.CancellationException) {
+                throw cancel
+            } catch (_: Exception) {
+                // A feed can omit older tags, and older manifests have no stable channel or size.
+                coroutineContext.ensureActive()
+            }
+        } else if (pkg !in legacyUpdatePackages) return@withContext null
         val api = "https://api.github.com/repos/$UPDATE_REPOSITORY"
         val packageName = context.packageName
         val abis = Build.SUPPORTED_ABIS.toList()
@@ -96,7 +118,7 @@ internal class GitHubUpdates(private val context: Context) : UpdateSource {
                         if (percent != lastProgress) { progress(percent); lastProgress = percent }
                     }
                 } }
-                require(received == candidate.asset.size)
+                if (received < candidate.asset.size) throw java.io.EOFException("Incomplete APK download")
             }
             verifyUpdateArchive(context, temporary, candidate)
             check(temporary.renameTo(destination))

@@ -3,12 +3,16 @@ package io.mirr.shynigsy.plex
 import android.content.Context
 import android.content.SharedPreferences
 import android.os.SystemClock
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.hasAnyAncestor
+import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.media3.common.Player
 import androidx.media3.ui.PlayerView
@@ -23,6 +27,10 @@ import io.mirr.shynigsy.data.MediaItem
 import io.mirr.shynigsy.data.PlaybackSpec
 import io.mirr.shynigsy.data.SessionStore
 import io.mirr.shynigsy.player.NativePlayerActivity
+import io.mirr.shynigsy.player.PlaybackCompletionSignals
+import io.mirr.shynigsy.updates.UpdateCandidate
+import io.mirr.shynigsy.updates.UpdateSource
+import io.mirr.shynigsy.updates.UpdateViewModel
 import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
@@ -33,7 +41,10 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import java.net.InetAddress
+import java.io.File
 import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
 /** The actual Plex detail controls must open each selected physical file, not the first same-resolution Part. */
@@ -45,6 +56,167 @@ class PlexIndividualFilePlaybackTest {
         startFreshFiles("mpv")
 
     @Test fun freshExoFilesStartAtZeroAndRetainTheSelectedPart() = startFreshFiles("exo")
+
+    /** The only way into the synthetic hub is a real stopped timeline with a partial time. */
+    @Test fun freshPlaybackRegistersContinueWatchingAndResumesAfterRelaunch() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val context = instrumentation.targetContext
+        check(context.packageName.endsWith(".debug") || context.packageName.endsWith(".spoilerqa"))
+        val sessions = SessionStore(context)
+        assertNull("Requires an unused test account store", sessions.loadLast())
+        assertNull("No linked Plex account may be active", PlexAccountStore(context).load())
+        val preferences = context.getSharedPreferences("gsy_settings", Context.MODE_PRIVATE)
+        val saved = HashMap(preferences.all)
+        val clip = instrumentation.context.assets.open("media3/gesture-av.mp4").use { it.readBytes() }
+        val stopped = AtomicLong()
+        val hubReads = AtomicInteger()
+        val marked = AtomicInteger()
+        val opened = AtomicInteger()
+        val native = AtomicReference<NativePlayerActivity?>()
+        val monitor = ActivityLifecycleMonitorRegistry.getInstance()
+        val offline = object : UpdateSource {
+            override suspend fun latest(installed: Long): UpdateCandidate? = null
+            override suspend fun download(candidate: UpdateCandidate, progress: (Int) -> Unit): File = error("No update")
+            override fun verify(file: File, candidate: UpdateCandidate) = error("No update")
+        }
+        val callback = ActivityLifecycleCallback { activity, stage ->
+            if (activity is PlexMainActivity && stage == Stage.PRE_ON_CREATE) {
+                // Supply the fake before the launcher's startup check can contact GitHub.
+                ViewModelProvider(activity.viewModelStore, object : ViewModelProvider.Factory {
+                    @Suppress("UNCHECKED_CAST")
+                    override fun <T : ViewModel> create(modelClass: Class<T>): T =
+                        UpdateViewModel(activity.application, offline) as T
+                })[UpdateViewModel::class.java]
+            }
+            if (activity is NativePlayerActivity) {
+                if (stage == Stage.RESUMED) native.set(activity)
+                if (stage == Stage.DESTROYED) native.compareAndSet(activity, null)
+            }
+        }
+        fun playThenBack(expected: Long, scenario: ActivityScenario<PlexMainActivity>) {
+            waitFor("Expected the synthetic video to decode from $expected") {
+                var played = false
+                instrumentation.runOnMainSync {
+                    val activity = native.get() ?: return@runOnMainSync
+                    val player = activity.findViewById<PlayerView>(R.id.media_player_view)?.player ?: return@runOnMainSync
+                    player.volume = 0f
+                    player.playerError?.let { throw AssertionError("Synthetic video failed", it) }
+                    if (player.isPlaying && player.videoSize.width > 0 &&
+                        player.currentPosition >= expected + (if (expected == 0L) 1_600L else 150L)) {
+                        val spec = NativePlayerActivity::class.java.getDeclaredField("spec")
+                            .apply { isAccessible = true }.get(activity) as PlaybackSpec
+                        assertEquals(51, spec.itemId)
+                        assertEquals(71, spec.partId)
+                        assertEquals(expected, spec.resumeMs)
+                        played = true
+                        activity.onBackPressedDispatcher.onBackPressed()
+                    }
+                }
+                played
+            }
+            waitFor("Back should flush progress and return to the real browser") {
+                scenario.state == Lifecycle.State.RESUMED && native.get() == null &&
+                    PlaybackCompletionSignals.progressWriters.value == 0 && stopped.get() > 0
+            }
+        }
+        MockWebServer().use { server ->
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    val url = requireNotNull(request.requestUrl)
+                    if (request.getHeader("X-Plex-Token") != TOKEN && url.queryParameter("X-Plex-Token") != TOKEN)
+                        return MockResponse().setResponseCode(401)
+                    val offset = stopped.get()
+                    val row = """{"ratingKey":"51","librarySectionID":"1","type":"movie","title":"Fixture",
+                        "duration":6000,"viewOffset":$offset,"Media":[{"id":61,"container":"mp4","videoCodec":"h264",
+                        "audioCodec":"aac","Part":[{"id":71,"key":"/library/parts/71/clip.mp4","duration":6000}]}]}"""
+                    val data = when (url.encodedPath) {
+                        "/library/sections" -> """{"Directory":[{"key":"1","type":"movie","title":"Fixture movies"}]}"""
+                        "/library/metadata/51" -> """{"Metadata":[$row]}"""
+                        "/hubs/continueWatching" -> {
+                            hubReads.incrementAndGet()
+                            if (offset == 0L) """{"Metadata":[]}""" else """{"Metadata":[$row]}"""
+                        }
+                        "/library/parts/71/clip.mp4", "/video/:/transcode/universal/start.mkv" -> {
+                            opened.incrementAndGet()
+                            return video(clip, request)
+                        }
+                        "/video/:/transcode/universal/decision" -> """{"generalDecisionCode":1001,"transcodeDecisionCode":1001}"""
+                        "/:/scrobble" -> { marked.incrementAndGet(); "{}" }
+                        "/:/timeline" -> {
+                            val time = url.queryParameter("time")?.toLongOrNull() ?: 0L
+                            val duration = url.queryParameter("duration")?.toLongOrNull() ?: 0L
+                            if (url.queryParameter("ratingKey") == "51" && url.queryParameter("state") == "stopped" &&
+                                url.queryParameter("key") == "/library/metadata/51" && time in 1 until duration &&
+                                time * 100 < duration * 95) stopped.set(time)
+                            "{}"
+                        }
+                        else -> """{"Metadata":[]}"""
+                    }
+                    return MockResponse().setHeader("Content-Type", "application/json")
+                        .setBody("""{"MediaContainer":$data}""")
+                }
+            }
+            server.start(InetAddress.getByName("127.0.0.1"), 0)
+            val address = server.url("/").toString().trimEnd('/')
+            monitor.addLifecycleCallback(callback)
+            try {
+                preferences.edit().putString("playback_engine", "exo").putFloat("playback_speed", 1f)
+                    .putBoolean("continuous_playback", false).putBoolean("audio_passthrough", false).commit()
+                sessions.save(address, TOKEN, "Fixture")
+                ActivityScenario.launch(PlexMainActivity::class.java).use { scenario ->
+                    waitFor("The fresh account must have an empty hub") {
+                        var ready = false
+                        scenario.onActivity {
+                            val model = ViewModelProvider(it)[PlexBrowseModel::class.java]
+                            val home = model.page as? PlexPage.Home
+                            ready = home != null && !model.busy && !home.continueLoading && home.ongoing.isEmpty() &&
+                                home.continueError == null && hubReads.get() > 0
+                        }
+                        ready
+                    }
+                    scenario.onActivity { ViewModelProvider(it)[PlexBrowseModel::class.java]
+                        .openItem(MediaItem(51, 1, "Fixture", "movie", durationMs = 6_000)) }
+                    waitFor("The movie must load before Play") {
+                        var ready = false
+                        scenario.onActivity {
+                            val model = ViewModelProvider(it)[PlexBrowseModel::class.java]
+                            ready = !model.busy && (model.page as? PlexPage.Detail)?.item?.playbackPartId == 71
+                        }
+                        ready
+                    }
+                    screen.onNodeWithTag("compact-detail-play").performScrollTo().performClick()
+                    playThenBack(0L, scenario)
+                }
+                val offset = stopped.get()
+                assertTrue("The stopped timeline must reflect real playback", offset in 1_000L..5_699L)
+                assertEquals(0, marked.get())
+                val priorReads = hubReads.get()
+                val priorOpens = opened.get()
+                ActivityScenario.launch(PlexMainActivity::class.java).use { scenario ->
+                    waitFor("A new launch must fetch the server's partial position") {
+                        var ready = false
+                        scenario.onActivity {
+                            val model = ViewModelProvider(it)[PlexBrowseModel::class.java]
+                            val item = (model.page as? PlexPage.Home)?.ongoing?.singleOrNull()
+                            ready = !model.busy && item?.id == 51 && !item.watched && item.resumeMs == offset &&
+                                hubReads.get() > priorReads
+                        }
+                        ready
+                    }
+                    val tile = hasTestTag("tv-media-1-51") and hasAnyAncestor(hasTestTag("home-continue-row"))
+                    screen.onNode(tile).performScrollTo().assertIsDisplayed().performClick()
+                    playThenBack(offset, scenario)
+                    assertTrue("Resume must reopen the actual video", opened.get() > priorOpens)
+                    assertEquals(0, marked.get())
+                }
+            } finally {
+                monitor.removeLifecycleCallback(callback)
+                instrumentation.runOnMainSync { native.get()?.let { if (!it.isFinishing && !it.isDestroyed) it.finish() } }
+                sessions.clear(address)
+                restore(preferences, saved)
+            }
+        }
+    }
 
     private fun startFreshFiles(engine: String) {
         val instrumentation = InstrumentationRegistry.getInstrumentation()

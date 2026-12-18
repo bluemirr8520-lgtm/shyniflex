@@ -87,7 +87,6 @@ class PlexMainActivity : ComponentActivity() {
         installFlow = ActivityUpdateInstaller(this, updates, { installPermission.launch(it) }, { updateInstaller.launch(it) }) {
             preparingPlayback || playbackInFlight.value
         }
-        updates.checkOnStartup()
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.RESUMED) {
                 try {
@@ -100,6 +99,12 @@ class PlexMainActivity : ComponentActivity() {
         }
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.RESUMED) {
+                launch {
+                    updates.checkWhileResumed {
+                        !preparingPlayback && !playbackInFlight.value && !model.busy && !link.linking &&
+                            PlaybackCompletionSignals.progressWriters.value == 0
+                    }
+                }
                 val browsing = snapshotFlow { !model.busy && !link.linking }
                 combine(updates.state, browsing, playbackInFlight, PlaybackCompletionSignals.progressWriters) { state, idle, playing, writers ->
                     state.automaticInstallPending && idle && !playing && writers == 0
