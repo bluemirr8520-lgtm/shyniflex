@@ -10,9 +10,11 @@ import org.json.JSONObject
 internal data class PictureSettings(val brightness: Int = 0, val contrast: Int = 0, val saturation: Int = 0,
     val libraryShaderId: String? = null, val redTone: Int = 0, val darkNoise: Int = 0,
     val balanced: Boolean = false, val shaderRealtime: Boolean = true,
-    val deviceColor: DeviceColorCalibration = DeviceColorCalibration(), val colorMatching: Boolean = false) {
+    val deviceColor: DeviceColorCalibration = DeviceColorCalibration(), val colorMatching: Boolean = false,
+    val sharpness: Int = 0) {
     fun normalized() = copy(brightness = brightness.coerceIn(-50, 50),
-        contrast = contrast.coerceIn(-50, 50), saturation = saturation.coerceIn(-100, 100),
+        contrast = contrast.coerceIn(CONTRAST_RANGE), sharpness = sharpness.coerceIn(SHARPNESS_RANGE),
+        saturation = saturation.coerceIn(-100, 100),
         redTone = redTone.coerceIn(RED_TONE_RANGE), darkNoise = darkNoise.coerceIn(0, 2),
         libraryShaderId = libraryShaderId?.takeIf(::validLibraryShaderId),
         balanced = false, deviceColor = deviceColor.normalized())
@@ -21,12 +23,14 @@ internal data class PictureSettings(val brightness: Int = 0, val contrast: Int =
         deviceColor = DeviceColorCalibration(), colorMatching = false)
     val hasBuiltInEffects: Boolean get() = brightness != 0 || contrast != 0 || saturation != 0 ||
         !deviceColor.isNeutral || colorMatching
-    /** Noise alone does not require the color-correction or library-shader MPV fallback. */
+    /** Spatial adjustments alone do not require the color-correction or library-shader MPV fallback. */
     val requiresExoPictureHandling: Boolean get() = hasBuiltInEffects || libraryShaderId != null
-    val hasSpatialEffects: Boolean get() = darkNoise != 0
+    val hasSpatialEffects: Boolean get() = darkNoise != 0 || sharpness != 0
     val isNeutral: Boolean get() = !hasBuiltInEffects && libraryShaderId == null && !hasSpatialEffects
 }
 
+internal val CONTRAST_RANGE = -50..50
+internal val SHARPNESS_RANGE = 0..50
 internal val RED_TONE_RANGE = -30..30
 internal val defaultAndroidPicture = PictureSettings()
 
@@ -45,18 +49,18 @@ internal fun builtInPicturePresets(): List<PicturePreset> = listOf(
     PicturePreset("builtin_bright", "밝게", PictureSettings(12, -5, 0)),
     PicturePreset("builtin_cinema", "시네마", PictureSettings(-3, 10, -5)),
     PicturePreset("builtin_vivid", "선명하게", PictureSettings(0, 12, 18)),
-    PicturePreset("builtin_soft", "부드럽게", PictureSettings(2, -10, -8)),
+    PicturePreset("builtin_soft", "부드럽게", PictureSettings(2, -8, -8)),
 )
 
-/** App-authored three-axis approximations inspired by LG's mode descriptions, not LG calibration or algorithms. */
+/** App-authored picture adjustments inspired by LG's mode descriptions, not LG calibration or algorithms. */
 internal fun lgInspiredPicturePresets(): List<PicturePreset> = listOf(
     PicturePreset("lg_standard", "표준", PictureSettings()),
-    PicturePreset("lg_vivid", "선명한 영상", PictureSettings(3, 10, 12)),
-    PicturePreset("lg_cinema", "영화", PictureSettings(-2, 4, -3)),
-    PicturePreset("lg_sports", "스포츠", PictureSettings(2, 6, 8)),
-    PicturePreset("lg_game", "게임", PictureSettings(0, 3, 2)),
-    PicturePreset("lg_bright_room", "밝은 공간", PictureSettings(8, 2, 2)),
-    PicturePreset("lg_dark_room", "어두운 공간", PictureSettings(-3, -2, -2)),
+    PicturePreset("lg_vivid", "선명한 영상", PictureSettings(3, 10, 12, sharpness = 18)),
+    PicturePreset("lg_cinema", "영화", PictureSettings(-2, 5, -3, sharpness = 5)),
+    PicturePreset("lg_sports", "스포츠", PictureSettings(2, 6, 8, sharpness = 12)),
+    PicturePreset("lg_game", "게임", PictureSettings(0, 3, 2, sharpness = 8)),
+    PicturePreset("lg_bright_room", "밝은 공간", PictureSettings(8, 2, 2, sharpness = 6)),
+    PicturePreset("lg_dark_room", "어두운 공간", PictureSettings(-3, -2, -2, sharpness = 2)),
     // Neutral color processing is intentional; certified FILMMAKER MODE also controls features outside this app.
     PicturePreset("lg_filmmaker", "필름메이커", PictureSettings()),
 )
@@ -154,10 +158,12 @@ internal fun decodePicturePresets(value: String?): List<PicturePreset> {
 }
 
 private fun PictureSettings.toJson() = JSONObject().put("brightness", brightness)
-    .put("contrast", contrast).put("saturation", saturation).put("redTone", redTone).put("balanced", false)
+    .put("contrast", contrast).put("sharpness", sharpness).put("saturation", saturation).put("redTone", redTone).put("balanced", false)
 // Ignore the retired flag in current settings and presets without discarding their manual values.
 private fun JSONObject.toPictureSettings() = PictureSettings(strictInt("brightness"),
-    strictInt("contrast"), strictInt("saturation"), redTone = if (has("redTone")) strictInt("redTone") else 0).normalized()
+    strictInt("contrast"), strictInt("saturation"),
+    sharpness = if (has("sharpness")) strictInt("sharpness") else 0,
+    redTone = if (has("redTone")) strictInt("redTone") else 0).normalized()
 private fun JSONObject.strictInt(key: String): Int {
     val number = get(key) as? Number ?: error("integer")
     val value = number.toLong()

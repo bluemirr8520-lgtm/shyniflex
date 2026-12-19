@@ -13,10 +13,11 @@ import androidx.media3.effect.GlShaderProgram
 
 /** One live-updatable five-tap SDR pass. HDR uses a pure copy shader. */
 @UnstableApi
-internal class ExoDarkNoiseEffect(initialLevel: Int, initialBalanced: Boolean = false) : GlEffect {
-    @Volatile private var settings = SpatialPicture(initialLevel.coerceIn(0, 2), initialBalanced)
+internal class ExoDarkNoiseEffect(initial: PictureSettings) : GlEffect {
+    @Volatile var settings = initial.spatialPicture()
+        private set
 
-    fun update(value: Int, balanced: Boolean = false) { settings = SpatialPicture(value.coerceIn(0, 2), balanced) }
+    fun update(value: PictureSettings) { settings = value.spatialPicture() }
 
     override fun isNoOp(inputWidth: Int, inputHeight: Int): Boolean = false
 
@@ -24,7 +25,10 @@ internal class ExoDarkNoiseEffect(initialLevel: Int, initialBalanced: Boolean = 
         ExoDarkNoiseProgram(useHdr) { settings }
 }
 
-internal data class SpatialPicture(val noise: Int, val balanced: Boolean = false)
+internal data class SpatialPicture(val noise: Int, val balanced: Boolean = false, val sharpness: Int = 0)
+
+private fun PictureSettings.spatialPicture() =
+    SpatialPicture(darkNoise.coerceIn(0, 2), sharpness = sharpness.coerceIn(SHARPNESS_RANGE))
 
 /** Media3 invokes all methods on its GL thread, with the output framebuffer focused. */
 @UnstableApi
@@ -38,13 +42,12 @@ internal class ExoDarkNoiseProgram(private val useHdr: Boolean, private val sett
     } catch (error: GlUtil.GlException) {
         throw VideoFrameProcessingException(error)
     }
-    private var width = 0
-    private var height = 0
+    private val pixelStep = FloatArray(2)
 
     override fun configure(inputWidth: Int, inputHeight: Int): Size {
         require(inputWidth > 0 && inputHeight > 0)
-        width = inputWidth
-        height = inputHeight
+        pixelStep[0] = 1f / inputWidth
+        pixelStep[1] = 1f / inputHeight
         return Size(inputWidth, inputHeight)
     }
 
@@ -52,15 +55,16 @@ internal class ExoDarkNoiseProgram(private val useHdr: Boolean, private val sett
         try {
             program.use()
             program.setSamplerTexIdUniform("uTexSampler", inputTexId, 0)
-            val value = settings()
             if (!useHdr) {
-                program.setFloatsUniform("uPixelStep", floatArrayOf(1f / width, 1f / height))
+                val value = settings()
+                program.setFloatsUniform("uPixelStep", pixelStep)
                 program.setFloatUniform("uStrength", when (value.noise.coerceIn(0, 2)) {
                     1 -> 0.40f
                     2 -> 0.70f
                     else -> 0f
-            })
-            program.setFloatUniform("uBalanced", if (value.balanced) 1f else 0f)
+                })
+                program.setFloatUniform("uBalanced", if (value.balanced) 1f else 0f)
+                program.setFloatUniform("uSharpness", value.sharpness.toFloat() / SHARPNESS_RANGE.last)
             }
             program.bindAttributesAndUniforms()
             GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
@@ -104,21 +108,23 @@ uniform highp sampler2D uTexSampler;
 uniform vec2 uPixelStep;
 uniform float uStrength;
 uniform float uBalanced;
+uniform float uSharpness;
 varying highp vec2 vTexSamplingCoord;
 $BALANCED_SDR_GLSL
+$SHARPNESS_GLSL
 vec4 weightedNeighbor(vec3 value, float center) {
     float weight = 1.0 - smoothstep(0.015, 0.09, abs(balancedLuma(value) - center));
     return vec4(value * weight, weight);
 }
 void main() {
     vec4 c = texture2D(uTexSampler, vTexSamplingCoord);
-    if (uStrength <= 0.0 && uBalanced <= 0.0) {
+    if (uStrength <= 0.0 && uBalanced <= 0.0 && uSharpness <= 0.0) {
         gl_FragColor = c;
         return;
     }
     float y = balancedLuma(c.rgb);
     float dark = 1.0 - smoothstep(0.10, 0.38, y);
-    if (uBalanced <= 0.0 && dark <= 0.0) {
+    if (uBalanced <= 0.0 && uSharpness <= 0.0 && dark <= 0.0) {
         gl_FragColor = c;
         return;
     }
@@ -126,10 +132,14 @@ void main() {
     vec3 right = texture2D(uTexSampler, vTexSamplingCoord + vec2(uPixelStep.x, 0.0)).rgb;
     vec3 up = texture2D(uTexSampler, vTexSamplingCoord - vec2(0.0, uPixelStep.y)).rgb;
     vec3 down = texture2D(uTexSampler, vTexSamplingCoord + vec2(0.0, uPixelStep.y)).rgb;
-    vec4 sum = vec4(c.rgb * 2.0, 2.0) + weightedNeighbor(left, y) + weightedNeighbor(right, y)
-        + weightedNeighbor(up, y) + weightedNeighbor(down, y);
-    vec3 result = mix(c.rgb, sum.rgb / sum.a, dark * uStrength);
+    vec3 result = c.rgb;
+    if (uStrength > 0.0) {
+        vec4 sum = vec4(c.rgb * 2.0, 2.0) + weightedNeighbor(left, y) + weightedNeighbor(right, y)
+            + weightedNeighbor(up, y) + weightedNeighbor(down, y);
+        result = mix(c.rgb, sum.rgb / sum.a, dark * uStrength);
+    }
     if (uBalanced > 0.0) result = balancedSdr(result, left, right, up, down);
+    if (uSharpness > 0.0) result = sharpenSdr(result, left, right, up, down, uSharpness);
     gl_FragColor = vec4(result, c.a);
 }
 """

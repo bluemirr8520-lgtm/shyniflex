@@ -47,7 +47,7 @@ internal class PictureSettingsDialog(
     private var pageShownAt = Long.MAX_VALUE
     private var generation = 0
     private var dismissed = false
-    private var libraryBack: (() -> Unit)? = null
+    private var pageBack: (() -> Unit)? = null
     private val shaderCatalog by lazy { BundledShaderCatalog.from(context) }
     private var realtimeShader = false
     private var realtimeLabel: TextView? = null
@@ -75,8 +75,8 @@ internal class PictureSettingsDialog(
 
     init {
         dialog.setOnKeyListener { _, code, event ->
-            if (code == KeyEvent.KEYCODE_BACK && libraryBack != null) {
-                if (event.action == KeyEvent.ACTION_UP && !event.isCanceled) libraryBack?.invoke()
+            if (code == KeyEvent.KEYCODE_BACK && pageBack != null) {
+                if (event.action == KeyEvent.ACTION_UP && !event.isCanceled) pageBack?.invoke()
                 return@setOnKeyListener true
             }
             // The opening settings button may still have a confirm release/repeat in flight.
@@ -113,7 +113,7 @@ internal class PictureSettingsDialog(
 
     private fun beginPage(title: String? = null, note: String? = null) {
         hideKeyboard()
-        libraryBack = null
+        pageBack = null
         generation++
         pageShownAt = SystemClock.uptimeMillis()
         content.removeAllViews()
@@ -133,13 +133,7 @@ internal class PictureSettingsDialog(
 
     private fun showControls(focusTag: String = "picture-brightness") {
         value = current().normalized()
-        beginPage("영상 화면 설정", "밝기·대비·채도를 조절하고 셰이더를 선택합니다." +
-            if (television) "\n좌우로 조절 · 위아래로 이동" else "\n설정은 기기에 자동 저장합니다.")
-        supportLabel = text("", 12f, secondary = true).apply {
-            tag = "picture-support-note"; setPadding(dp(4), 0, dp(4), dp(8))
-            content.addView(this, matchWrap())
-        }
-        refreshSupportNote()
+        beginPage("영상 보정", if (television) "좌우로 조절 · 위아래로 이동" else "조절한 값은 이 기기에 저장됩니다.")
         addRealtimeLabel()
         selectedPresetLabel = text("", 12f, secondary = true).apply {
             tag = "picture-selected-preset"; setPadding(dp(4), 0, dp(4), dp(8))
@@ -147,8 +141,11 @@ internal class PictureSettingsDialog(
         }
         refreshSelectedPreset()
         adjustment("밝기", "picture-brightness", -50..50, { it.brightness }) { next, amount -> next.copy(brightness = amount) }
-        adjustment("대비 (농도)", "picture-contrast", -50..50, { it.contrast }) { next, amount -> next.copy(contrast = amount) }
+        adjustment("명암", "picture-contrast", CONTRAST_RANGE, { it.contrast }) { next, amount -> next.copy(contrast = amount) }
         adjustment("채도", "picture-saturation", -100..100, { it.saturation }) { next, amount -> next.copy(saturation = amount) }
+        adjustment("선명도", "picture-sharpness", SHARPNESS_RANGE, { it.sharpness }) { next, amount -> next.copy(sharpness = amount) }
+        action("프리셋 불러오기·관리", "picture-presets") { showPresets() }
+        action("현재 설정 저장", "picture-save-current") { showNameEditor(null, value) }
         val selected = value.libraryShaderId?.let { shaderCatalog.find(it) }
         action(selected?.let { shaderLabel(it, "셰이더 · ${it.label}") } ?: "셰이더 · 끔", "picture-library") { showShaderLibrary() }
         realtimeSwitch()
@@ -156,17 +153,20 @@ internal class PictureSettingsDialog(
             12f, secondary = true), matchWrap())
         action("어두운 화면 노이즈 · ${listOf("끔", "약하게", "강하게")[value.darkNoise]}", "picture-dark-noise") { showDarkNoise() }
         action("기본 설정 적용", "picture-optimized-default") {
-            apply(defaultAndroidPicture); showControls("picture-optimized-default")
+            apply(defaultAndroidPicture, "builtin_original"); showControls("picture-optimized-default")
         }
-        action("프리셋 불러오기·관리", "picture-presets") { showPresets() }
-        action("현재 설정 저장", "picture-save-current") { showNameEditor(null, value) }
+        supportLabel = text("", 12f, secondary = true).apply {
+            tag = "picture-support-note"; setPadding(dp(4), 0, dp(4), dp(8))
+            content.addView(this, matchWrap())
+        }
+        refreshSupportNote()
         action("닫기", "picture-close") { dismiss() }
         finishPage(focusTag)
     }
 
     private fun showDarkNoise() {
         beginPage("어두운 화면 노이즈", "어두운 부분의 노이즈를 줄입니다. 세부 묘사가 흐려지거나 재생이 느려지면 끄세요. 보호된 영상에는 적용할 수 없습니다.")
-        libraryBack = { showControls("picture-dark-noise") }
+        pageBack = { showControls("picture-dark-noise") }
         listOf("끔", "약하게", "강하게").forEachIndexed { level, label ->
             action((if (value.darkNoise == level) "✓ " else "") + label, "picture-dark-noise-$level") {
                 apply(value.copy(darkNoise = level), store.currentPreset(value)?.id)
@@ -179,7 +179,7 @@ internal class PictureSettingsDialog(
     private fun showShaderLibrary() {
         beginPage("셰이더", "한 번에 하나를 적용합니다. Android 화질 개선은 MPV와 ExoPlayer에서, NVScaler는 MPV에서 지원합니다. HDR·Dolby Vision·보호된 영상에는 적용하지 않습니다.")
         addRealtimeLabel()
-        libraryBack = { showControls("picture-library") }
+        pageBack = { showControls("picture-library") }
         action(if (value.libraryShaderId == null) "✓ 끔" else "끔", "shader-off") {
             apply(value.copy(libraryShaderId = null), store.currentPreset(value)?.id)
             showControls("picture-library")
@@ -259,15 +259,18 @@ internal class PictureSettingsDialog(
 
     private fun showPresets(focusTag: String? = null) {
         beginPage()
-        visibleBuiltInPicturePresets().forEach { preset ->
-            action("${preset.name}  ·  ${summary(preset.settings)}", "picture-builtin-${preset.id}") {
-                applyColorPreset(preset)
+        pageBack = { showControls("picture-presets") }
+        val selectedId = store.currentPreset(value)?.id
+        fun label(preset: PicturePreset): CharSequence {
+            val title = if (preset.id == selectedId) "✓ ${preset.name}" else preset.name
+            return SpannableString("$title\n${summary(preset.settings)}").apply {
+                setSpan(RelativeSizeSpan(0.9f), title.length + 1, length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
             }
         }
-        visibleLgInspiredPicturePresets().forEach { preset ->
-            action("${preset.name}  ·  ${summary(preset.settings)}", "picture-lg-${preset.id}") {
-                applyColorPreset(preset)
-            }
+        val builtIns = visibleBuiltInPicturePresets() + visibleLgInspiredPicturePresets()
+        fun tag(id: String) = "picture-${id.substringBefore('_')}-$id"
+        builtIns.forEach { preset ->
+            action(label(preset), tag(preset.id)) { applyColorPreset(preset) }
         }
         content.addView(text("내 프리셋", 13f, secondary = true).apply {
             setPadding(dp(4), dp(12), dp(4), dp(4))
@@ -276,18 +279,20 @@ internal class PictureSettingsDialog(
         if (saved.isEmpty()) content.addView(text("저장한 프리셋이 없습니다.", 12f, secondary = true).apply {
             setPadding(dp(4), dp(6), dp(4), dp(6))
         }, matchWrap())
-        saved.forEach { preset -> action(preset.name, "picture-custom-${preset.id}") { showSavedPreset(preset) } }
+        saved.forEach { preset -> action(label(preset), tag(preset.id)) { showSavedPreset(preset) } }
         action("현재 설정 저장", "picture-save-current") { showNameEditor(null, value) }
         action("화면 설정으로", "picture-back") { showControls("picture-presets") }
-        finishPage(focusTag)
+        finishPage(focusTag ?: selectedId?.let(::tag))
     }
 
     private fun showSavedPreset(preset: PicturePreset) {
         beginPage(preset.name, summary(preset.settings))
+        pageBack = { showPresets("picture-custom-${preset.id}") }
         action("적용", "picture-apply") { applyColorPreset(preset) }
         action("현재 설정으로 덮어쓰기", "picture-overwrite") {
             showConfirmation("프리셋 덮어쓰기", "‘${preset.name}’을 현재 영상 설정으로 바꿀까요?", "덮어쓰기") {
                 store.save(preset.name, value, preset.id)
+                store.selectAppliedPreset(preset.id, value)
                 showPresets("picture-custom-${preset.id}")
             }
         }
@@ -304,6 +309,7 @@ internal class PictureSettingsDialog(
 
     private fun showConfirmation(title: String, message: String, accept: String, operation: () -> Unit) {
         beginPage(title, message)
+        pageBack = { showPresets() }
         val error = errorText()
         action(accept, "picture-confirm") {
             try { operation() } catch (failure: IllegalArgumentException) { showError(error, failure) }
@@ -314,6 +320,7 @@ internal class PictureSettingsDialog(
 
     private fun showNameEditor(existing: PicturePreset?, snapshot: PictureSettings) {
         beginPage(if (existing == null) "현재 영상 설정 저장" else "프리셋 이름 변경", "이름은 30자까지 입력할 수 있습니다.")
+        pageBack = { showPresets(existing?.let { "picture-custom-${it.id}" }) }
         val input = EditText(context).apply {
             id = View.generateViewId(); tag = "picture-preset-name"
             setSingleLine(true)
@@ -331,6 +338,7 @@ internal class PictureSettingsDialog(
         fun save() {
             try {
                 val saved = store.save(input.text.toString(), snapshot, existing?.id)
+                if (existing == null) store.selectAppliedPreset(saved.id, value)
                 showPresets("picture-custom-${saved.id}")
             } catch (failure: IllegalArgumentException) { showError(error, failure) }
         }
@@ -497,7 +505,7 @@ internal class PictureSettingsDialog(
     }
 
     private fun summary(settings: PictureSettings) =
-        "밝기 ${signed(settings.brightness)} · 대비 ${signed(settings.contrast)} · 채도 ${signed(settings.saturation)}"
+        "밝기 ${signed(settings.brightness)} · 명암 ${signed(settings.contrast)} · 채도 ${signed(settings.saturation)} · 선명도 ${settings.sharpness}"
     private fun signed(value: Int) = if (value > 0) "+$value" else "$value"
     private fun dp(value: Int) = (value * context.resources.displayMetrics.density).toInt()
     private fun matchWrap() = LinearLayout.LayoutParams(-1, -2)

@@ -1451,7 +1451,12 @@ class NativePlayerActivity : AppCompatActivity() {
             }
             created.onDarkNoiseUnavailable = {
                 if (player === created && pictureSettings.hasSpatialEffects) {
-                    toast("이 재생에서는 노이즈 감소를 일시 중단합니다.")
+                    val effect = when {
+                        pictureSettings.sharpness == 0 -> "노이즈 감소"
+                        pictureSettings.darkNoise == 0 -> "선명도 보정"
+                        else -> "선명도 보정과 노이즈 감소"
+                    }
+                    toast("이 영상에서 $effect 적용을 일시 중단합니다.")
                 }
             }
         }
@@ -3869,10 +3874,10 @@ class NativePlayerActivity : AppCompatActivity() {
             if (pictureSettings.darkNoise != 0) "어두운 화면 노이즈 감소" else null).joinToString(" · ")
     }
 
-    private fun pictureSupportNote(): String = if (player is ExoPlayer)
-        "안드로이드 화질 셰이더 3종은 ExoPlayer와 MPV에서 지원합니다. 기존 셰이더는 설정을 보존하고 MPV에서만 적용합니다. 밝기·대비·채도·노이즈 감소도 지원하며, HDR·Dolby Vision·보호된 영상은 보정 없이 재생합니다."
-    else
-        "밝기·대비·채도와 셰이더, 어두운 화면 노이즈를 조절할 수 있습니다. 안드로이드 화질 셰이더 3종은 ExoPlayer와 MPV에서, 기존 셰이더는 MPV에서 지원합니다. HDR·Dolby Vision·보호된 영상은 보정 없이 재생합니다."
+    private fun pictureSupportNote(): String =
+        "HDR·Dolby Vision·보호된 영상은 보정 없이 재생합니다." +
+            if (player is ExoPlayer && pictureSettings.libraryShaderId == io.mirr.shynigsy.player.mpv.PLEZY_NVSCALER_ID)
+                " NVScaler는 MPV에서만 적용됩니다." else ""
 
     private fun showPictureSettings() {
         if (exiting || isFinishing || isDestroyed) return
@@ -3938,7 +3943,7 @@ class NativePlayerActivity : AppCompatActivity() {
                 }
                 val effect = exoPictureEffect.takeIf { exoPictureOwner === active } ?: return
                 effect.update(renderSettings)
-                exoNoiseEffect?.update(pictureSettings.darkNoise, false)
+                exoNoiseEffect?.update(renderSettings)
                 exoPictureRedraw?.let(handler::removeCallbacks)
                 exoPictureRedraw = null
                 // Live picture effects update on the next frame. Paused playback needs the

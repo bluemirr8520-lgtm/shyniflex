@@ -55,6 +55,35 @@ class PictureSettingsDialogTest {
         }
     }
 
+    @Test fun touchAdjustmentsAndCustomPresetsRestoreIndependentSharpnessAndContrast() {
+        show(television = false)
+        tap("picture-contrast-minus")
+        tap("picture-sharpness-plus")
+        val look = PictureSettings(contrast = -1, sharpness = 1)
+        scenario.onActivity {
+            assertEquals(look, current)
+            assertEquals(look, store.readCurrent())
+            assertTrue(view("picture-contrast").contentDescription.toString().startsWith("명암"))
+        }
+        click("picture-save-current")
+        click("picture-name-save")
+        val saved = store.list().single()
+        scenario.onActivity {
+            val label = (view("picture-custom-${saved.id}") as TextView).text.toString()
+            assertTrue(label.contains("명암 -1"))
+            assertTrue(label.contains("선명도 1"))
+            assertEquals(saved, store.currentPreset())
+        }
+        click("picture-lg-lg_vivid")
+        scenario.onActivity { assertEquals(18, current.sharpness) }
+        click("picture-presets")
+        click("picture-custom-${saved.id}")
+        click("picture-apply")
+        scenario.onActivity { assertEquals(look, current) }
+        click("picture-optimized-default")
+        scenario.onActivity { assertEquals(PictureSettings(), store.readCurrent()) }
+    }
+
     @Test fun retiredShaderReopensOffWithTheSelectedPresetAndManualOptionsIntact() {
         val expected = PictureSettings(6, 3, -2, darkNoise = 1, shaderRealtime = false)
         val preset = store.save("유지할 색상", expected)
@@ -161,7 +190,7 @@ class PictureSettingsDialogTest {
         val original = current
         store.writeCurrent(current)
         show()
-        repeat(4) { press(KeyEvent.KEYCODE_DPAD_DOWN) }
+        repeat(7) { press(KeyEvent.KEYCODE_DPAD_DOWN) }
         val control = onMainView("picture-shader-realtime") as SwitchCompat
         val originalWindow = helper.dialog.window
         scenario.onActivity {
@@ -279,6 +308,17 @@ class PictureSettingsDialogTest {
         press(KeyEvent.KEYCODE_DPAD_DOWN)
         scenario.onActivity { assertTrue(view("picture-saturation").hasFocus()) }
         press(KeyEvent.KEYCODE_DPAD_DOWN)
+        scenario.onActivity { assertTrue(view("picture-sharpness").hasFocus()) }
+        press(KeyEvent.KEYCODE_DPAD_RIGHT)
+        scenario.onActivity {
+            assertEquals(PictureSettings(1, -1, 0, sharpness = 1), store.readCurrent())
+            assertTrue(view("picture-sharpness").hasFocus())
+        }
+        press(KeyEvent.KEYCODE_DPAD_DOWN)
+        scenario.onActivity { assertTrue(view("picture-presets").hasFocus()) }
+        press(KeyEvent.KEYCODE_DPAD_DOWN)
+        scenario.onActivity { assertTrue(view("picture-save-current").hasFocus()) }
+        press(KeyEvent.KEYCODE_DPAD_DOWN)
         scenario.onActivity { assertTrue(view("picture-library").hasFocus()) }
         press(KeyEvent.KEYCODE_DPAD_DOWN)
         scenario.onActivity { assertTrue(view("picture-shader-realtime").hasFocus()) }
@@ -287,7 +327,7 @@ class PictureSettingsDialogTest {
         press(KeyEvent.KEYCODE_DPAD_DOWN)
         scenario.onActivity { assertTrue(view("picture-optimized-default").hasFocus()) }
         press(KeyEvent.KEYCODE_DPAD_DOWN)
-        scenario.onActivity { assertTrue(view("picture-presets").hasFocus()) }
+        scenario.onActivity { assertTrue(view("picture-close").hasFocus()) }
     }
 
     @Test fun darkNoiseSelectionPreservesTheExistingShaderAndCanBeTurnedOff() {

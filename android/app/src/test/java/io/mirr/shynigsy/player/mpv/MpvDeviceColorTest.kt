@@ -59,6 +59,7 @@ class MpvDeviceColorTest {
 
     @Test fun sdrOnlyMatchingDoesNotDisqualifyTheExistingDirectHdrOutput() {
         assertTrue(mpvDirectHdrPictureNeutral(PictureSettings(deviceColor = cool, colorMatching = true)))
+        assertTrue(mpvDirectHdrPictureNeutral(PictureSettings(sharpness = 50, deviceColor = cool)))
         assertFalse(mpvDirectHdrPictureNeutral(PictureSettings(brightness = 2, deviceColor = cool)))
         assertTrue(mpvDirectHdrPictureNeutral(PictureSettings(balanced = true, deviceColor = cool)))
         assertFalse(mpvDirectHdrPictureNeutral(PictureSettings(libraryShaderId = "plezy/nvscaler", deviceColor = cool)))
@@ -86,7 +87,7 @@ class MpvDeviceColorTest {
         try {
             chain.select("example"); next().invoke()
             val library = applied.last().single()
-            chain.setDarkNoise(1, true); next().invoke()
+            chain.setSpatialEffects(1, true); next().invoke()
             val noise = applied.last().first()
             chain.setRedTone(-3); next().invoke()
             val tone = applied.last().last()

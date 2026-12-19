@@ -7,6 +7,25 @@ import org.junit.Test
 
 class PicturePresetStoreTest {
 
+    @Test fun sharpnessIdentifiesTheSavedLookEvenAfterRestartAndChangingOnlySharpnessReleasesIt() {
+        val prefs = MemoryPreferences()
+        val store = PicturePresetStore(prefs)
+        val first = PictureSettings(5, 11, 3, darkNoise = 1, sharpness = 18)
+        val custom = store.save("따뜻하게", first)
+        store.writeCurrent(first)
+        assertTrue(store.selectAppliedPreset(custom.id, first))
+        val reopened = PicturePresetStore(prefs)
+        assertEquals(custom, reopened.currentPreset())
+        assertEquals(18, reopened.readCurrent().sharpness)
+        reopened.writeCurrent(first.copy(sharpness = 19))
+        assertNull(reopened.currentPreset())
+        assertEquals(first.colorsOnly(), reopened.list().single().settings)
+        val replacement = reopened.save(custom.name, reopened.readCurrent(), custom.id)
+        assertEquals(19, replacement.settings.sharpness)
+        assertEquals(11, replacement.settings.contrast)
+        assertEquals(0, replacement.settings.darkNoise)
+    }
+
     @Test fun smoothPlaybackMigrationChangesOnlyCurrentBooleanAndKeepsRawPresetData() {
         val preferences = MemoryPreferences()
         val store = PicturePresetStore(preferences)
