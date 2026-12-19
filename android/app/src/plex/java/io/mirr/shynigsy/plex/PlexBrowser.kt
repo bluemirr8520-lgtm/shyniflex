@@ -26,13 +26,24 @@ import kotlinx.coroutines.withContext
 
 private enum class BrowserMenu { LIBRARIES, MORE, APPEARANCE, ORDER, ACCOUNT, STUDY, COLLECTIONS }
 
+internal fun showPlexConnectionForm(television: Boolean, restoringSession: Boolean, switchingServer: Boolean) =
+    !television || !restoringSession || switchingServer
+
 @Composable
 internal fun PlexBrowser(appName: String, model: PlexBrowseModel, play: (MediaItem, Boolean) -> Unit, onUpdate: () -> Unit) {
     val config = LocalConfiguration.current
     val smallestWidth = config.smallestScreenWidthDp.takeIf { it > 0 } ?: minOf(config.screenWidthDp, config.screenHeightDp)
-    val tablet = !LocalContext.current.isTelevision() && smallestWidth >= 600
+    val television = LocalContext.current.isTelevision()
+    val tablet = !television && smallestWidth >= 600
     if (model.page == PlexPage.Login) {
-        Surface(Modifier.fillMaxSize()) { ConnectionScreen(appName, model, onUpdate, tablet) }
+        Surface(Modifier.fillMaxSize()) {
+            // A transient, focusable address field can open the TV keyboard on launch.
+            if (showPlexConnectionForm(television, model.restoringSession, model.switchingServer)) {
+                ConnectionScreen(appName, model, onUpdate, tablet)
+            } else Box(Modifier.fillMaxSize().testTag("plex-restoring-session"), contentAlignment = Alignment.Center) {
+                CircularProgressIndicator()
+            }
+        }
         return
     }
     key(model.artworkSession) { PlexSessionBrowser(appName, model, play, onUpdate, tablet) }

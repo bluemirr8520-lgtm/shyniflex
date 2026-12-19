@@ -45,6 +45,7 @@ internal fun PlezyTvHome(
     retryContinue: () -> Unit, retryRecent: (Int) -> Unit, onAppearance: () -> Unit, onSearch: () -> Unit,
     artwork: @Composable (MediaItem, String?, Modifier, Boolean) -> Unit,
     remainingCount: @Composable (MediaItem) -> Int? = { null },
+    showWelcome: Boolean = true,
 ) {
     val tv = LocalContext.current.isTelevision()
     val rows = remember(state.libraries, state.continueItems, state.recentItems, state.spoilerUnlocked) {
@@ -153,7 +154,7 @@ internal fun PlezyTvHome(
                                             Modifier.align(Alignment.BottomEnd).padding(end = inset, bottom = 12.dp),
                                         ) { rotate = !rotate }
                                     }
-                                } else CinemaHomeWelcome(compact, onSearch, Modifier.fillMaxSize())
+                                } else if (showWelcome) CinemaHomeWelcome(compact, onSearch, Modifier.fillMaxSize())
                             }
                             if (continuing) PlezyTvShelf("계속 시청", rows.continuing, cardWidth, inset,
                                 Modifier.testTag("home-continue-row").restore("continue"), selectedKey,

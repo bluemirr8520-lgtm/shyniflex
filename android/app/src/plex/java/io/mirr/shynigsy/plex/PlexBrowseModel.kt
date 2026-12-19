@@ -80,6 +80,8 @@ internal class PlexBrowseModel(application: Application) : AndroidViewModel(appl
     }
     var page: PlexPage by mutableStateOf(PlexPage.Login)
         private set
+    var restoringSession by mutableStateOf(true)
+        private set
     var busy by mutableStateOf(true)
         private set
     var error by mutableStateOf<String?>(null)
@@ -132,12 +134,17 @@ internal class PlexBrowseModel(application: Application) : AndroidViewModel(appl
     }
 
     fun reconnect() = runRequest {
-        val saved = withContext(Dispatchers.IO) { sessions.loadLast() } ?: return@runRequest
-        savedServer = saved.server
-        val active = PlexClient(saved.server, saved.token, deviceId)
-        val libraries = withTimeoutOrNull(5_000) { active.libraries() }
-            ?: throw java.io.IOException("이전 서버 주소가 응답하지 않습니다. 연결할 수 있는 주소를 확인해 주세요.")
-        finishSession(active, libraries, saved.token, save = false)
+        try {
+            val saved = withContext(Dispatchers.IO) { sessions.loadLast() } ?: return@runRequest
+            savedServer = saved.server
+            val active = PlexClient(saved.server, saved.token, deviceId)
+            val libraries = withTimeoutOrNull(5_000) { active.libraries() }
+                ?: throw java.io.IOException("이전 서버 주소가 응답하지 않습니다. 연결할 수 있는 주소를 확인해 주세요.")
+            finishSession(active, libraries, saved.token, save = false)
+        } finally {
+            // Only the first automatic restore precedes the user's connection form.
+            restoringSession = false
+        }
     }
 
     fun connect(server: String, token: String) = runRequest {

@@ -30,6 +30,10 @@ import io.mirr.shynigsy.data.*
 import io.mirr.shynigsy.isTelevision
 import io.mirr.shynigsy.ui.*
 
+// The empty-home search prompt is premature while either shelf can still supply the hero.
+internal fun PlexPage.Home.showEmptyWelcome(): Boolean =
+    !continueLoading && RecentLibraryStatus.LOADING !in recentLibraryStatus.values
+
 @Composable
 internal fun PlexCinemaHome(appName: String, home: PlexPage.Home, model: PlexBrowseModel, libraries: List<Library>,
     play: (MediaItem, Boolean) -> Unit, onAppearance: () -> Unit, onWatch: (MediaItem) -> Unit) {
@@ -41,6 +45,7 @@ internal fun PlexCinemaHome(appName: String, home: PlexPage.Home, model: PlexBro
         retryContinue = model::retryContinue,
         retryRecent = { id -> libraries.firstOrNull { it.id == id }?.let(model::retryRecentLibrary) },
         onAppearance = onAppearance, onSearch = model::openSearch,
+        showWelcome = home.showEmptyWelcome(),
         artwork = { _, url, modifier, hero -> PlexArtwork(url, model, modifier, backdrop = hero) })
 }
 
