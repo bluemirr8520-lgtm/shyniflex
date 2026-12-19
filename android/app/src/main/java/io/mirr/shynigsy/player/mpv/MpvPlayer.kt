@@ -153,6 +153,7 @@ class MpvPlayer(
     }
     private val directHdr = MpvDirectHdrOutput(playbackProfile.hardwareDecoder,
         { name, value -> MPVLib.setPropertyString(name, value) }, { hdrOutput.reset(false) })
+    private val hdrTransition = MpvHdrTransition()
     private val verifyHdrWindow: Runnable = Runnable {
         if (alive && !released && surfaceAttached && directHdr.active &&
             (MPVLib.getPropertyString("current-vo") != "mediacodec_embed" ||
@@ -187,6 +188,7 @@ class MpvPlayer(
             // A property update may be coalesced or lost on event-queue overflow.
             // MPV's keep-open EOF flag is authoritative; position alone is not.
             if (reconcileNativeEof()) invalidateState()
+            if (status == Player.STATE_ENDED || recoverStalledHdrOutput()) return
             updateRebufferWait()
             // Covers routing-policy changes that do not add/remove a device.
             if (audioPassthroughRequested) refreshAudioPassthrough()
@@ -372,6 +374,7 @@ class MpvPlayer(
         main.removeCallbacks(verifyHdrWindow)
         leaveDirectHdr(surfaceAttached)
         directHdr.newSource()
+        hdrTransition.newSource()
         redrawPausedDirectSurface = false
         hdrOutput.reset(surfaceAttached)
         item = mediaItems.firstOrNull(); itemUid = Any()
@@ -394,6 +397,8 @@ class MpvPlayer(
         rewriteConversionSource()
         val media = item?.localConfiguration ?: return done()
         loadGeneration++
+        hdrTransition.cancel()
+        main.removeCallbacks(verifyHdrWindow)
         leaveDirectHdr(surfaceAttached)
         redrawPausedDirectSurface = false
         main.removeCallbacks(eofCheck); eofState.reset()
@@ -449,6 +454,7 @@ class MpvPlayer(
         // A foreign quality/auth/navigation handoff owns this player. Ask before
         // changing the position, clearing subtitles, reporting EOF, or stopping it.
         if (hlsTimeline != null && mayRequestHlsSeek?.invoke() != true) return done()
+        hdrTransition.cancel()
         this.positionMs = target; pendingStartMs = target; positionUpdatedAt = SystemClock.elapsedRealtime()
         resetRebufferWait()
         clearCues()
@@ -813,6 +819,7 @@ class MpvPlayer(
                 updateRebufferWait(value)
                 readiness.cachePausedChanged(value)
                 updatePlaybackReadiness()
+                if (!value && readiness.ready) updateHdrOutput()
             }
             "eof-reached" -> if (value) reconcileNativeEof(observedEof = true)
             "seeking" -> {
@@ -1056,9 +1063,35 @@ class MpvPlayer(
             ?.contains(android.view.Display.HdrCapabilities.HDR_TYPE_HDR10) == true
     }
 
+    private fun recoverStalledHdrOutput(): Boolean {
+        if (!hdrTransition.pending) return false
+        // The UI clock also advances when frozen for pause or buffering. Only
+        // use mpv's own clock here. HDR transitions are direct-file only.
+        val nativeMs = MPVLib.getPropertyDouble("time-pos")?.takeIf { it.isFinite() && it >= 0 }
+            ?.let { (it * 1_000).toLong() }
+        val resumeMs = hdrTransition.recoveryPosition(SystemClock.elapsedRealtime(), nativeMs,
+            readiness.restartPending, requestedPlay && !nativePaused && !focusSuppressed &&
+                surfaceAttached && !readiness.cachePaused && failure == null,
+            bufferedMs - positionMs) ?: return false
+        // Retry this item once on the original GPU/copy path using the same tracks,
+        // credentials and play intent. A later movie can negotiate HDR again.
+        android.util.Log.w("ShyniflexPlayback", "stage=hdr_restart_recovery engine=mpv")
+        pendingStartMs = resumeMs
+        leaveDirectHdr(surfaceAttached, failed = true)
+        hdrOutput.reset(surfaceAttached)
+        handlePrepare()
+        invalidateState()
+        return true
+    }
+
     private fun updateHdrOutput() {
         if (!loaded || !surfaceAttached || stopRequested || !seekable || isServerConverted ||
-            item?.localConfiguration?.drmConfiguration != null) return
+            hdrTransition.rejected || item?.localConfiguration?.drmConfiguration != null) return
+        // video-params, track-list and surface changes arrive during the initial
+        // seek. Replacing the VO then can interrupt the very first native restart.
+        // PLAYBACK_RESTART (or cache recovery) re-evaluates the current metadata.
+        if (!nativeFirstFrameSeen || !readiness.ready || status != Player.STATE_READY ||
+            MPVLib.getPropertyBoolean("seeking") == true) return
         val uri = item?.localConfiguration?.uri ?: return
         val path = MPVLib.getPropertyString("path") ?: return
         if (path != expectedNativePath && !(uri.scheme == "file" && path == uri.path)) return
@@ -1087,6 +1120,7 @@ class MpvPlayer(
             // Only enter on a playing frame. After a paused surface reattach
             // the original GPU path redraws the retained position first.
             main.removeCallbacks(verifyHdrWindow)
+            hdrTransition.begin(positionMs)
             directHdr.enter()
             main.postDelayed(verifyHdrWindow, 3_000)
             return
@@ -1095,6 +1129,7 @@ class MpvPlayer(
         hdrOutput.update(gamma, primaries,
             { MpvHdrDisplay.format(view.display) }, true)
         if (!wasActive && hdrOutput.active) {
+            hdrTransition.begin(positionMs)
             main.removeCallbacks(verifyHdrWindow)
             main.postDelayed(verifyHdrWindow, 3_000)
         }
@@ -1112,6 +1147,7 @@ class MpvPlayer(
         restorePausedDirectSurface()
     }
     private fun detach() {
+        hdrTransition.cancel()
         if (alive && surfaceAttached) {
             leaveDirectHdr(false)
             MPVLib.setPropertyString("vo", "null")

@@ -1,6 +1,8 @@
 package io.mirr.shynigsy.player.subtitles
 
+import io.mirr.shynigsy.data.ApiException
 import io.mirr.shynigsy.data.SubtitleTrack
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
@@ -72,6 +74,58 @@ class SubtitleLoaderTest {
         assertEquals(1, server.requestCount)
     }
 
+    @Test fun retriesWrappedListTimeoutOnlyWhileThePlaybackSourceIsCurrent() = runBlocking {
+        var attempts = 0
+        val tracks = withSubtitleRetry({ true }) {
+            if (++attempts == 1) throw ApiException("network").apply { initCause(java.net.SocketTimeoutException()) }
+            listOf(track())
+        }
+        assertEquals(2, attempts)
+        assertEquals(7, tracks.single().id)
+
+        attempts = 0
+        val failure = runCatching {
+            withSubtitleRetry<List<SubtitleTrack>>({ false }) { attempts++; throw ApiException("busy", 503) }
+        }.exceptionOrNull()
+        assertTrue(failure is CancellationException)
+        assertEquals(1, attempts)
+    }
+
+    @Test fun listAuthorizationErrorsAndCancellationAreNotRetried() = runBlocking {
+        for (error in listOf(ApiException("permission", 403), ApiException("malformed"), CancellationException())) {
+            var attempts = 0
+            val failure = runCatching {
+                withSubtitleRetry<List<SubtitleTrack>>({ true }) { attempts++; throw error }
+            }.exceptionOrNull()
+            assertSame(error, failure)
+            assertEquals(1, attempts)
+        }
+    }
+
+    @Test fun retriesTransientExtractionFailureOnceWithCurrentHeaders() = runBlocking {
+        server.enqueue(MockResponse().setResponseCode(503))
+        server.enqueue(MockResponse().setBody(vtt))
+        var attempts = 0
+        val loader = SubtitleLoader(headersFor = { mapOf("X-Attempt" to (++attempts).toString()) })
+
+        val cues = loader.load(track("/subtitles/track/7.vtt").copy(source = "embedded"))
+
+        assertEquals(listOf(ManualSubtitleCue(3_000, 4_500, "대체 자막")), cues)
+        assertEquals(2, server.requestCount)
+        assertEquals("1", server.takeRequest(5, TimeUnit.SECONDS)!!.getHeader("X-Attempt"))
+        assertEquals("2", server.takeRequest(5, TimeUnit.SECONDS)!!.getHeader("X-Attempt"))
+    }
+
+    @Test fun doesNotLoopWhenExtractionRemainsUnavailable() = runBlocking {
+        server.enqueue(MockResponse().setResponseCode(503))
+        server.enqueue(MockResponse().setResponseCode(504))
+
+        val failure = runCatching { SubtitleLoader().load(track()) }.exceptionOrNull() as SubtitleLoadException
+
+        assertEquals(504, failure.status)
+        assertEquals(2, server.requestCount)
+    }
+
     @Test fun usesVttFallbackWhenOriginalEndpointFails() = runBlocking {
         server.enqueue(MockResponse().setResponseCode(404))
         server.enqueue(MockResponse().setHeader("Content-Type", "text/vtt").setBody(vtt))
@@ -121,6 +175,7 @@ class SubtitleLoaderTest {
 
         assertEquals(403, failure.status)
         assertFalse(failure.empty)
+        assertEquals(1, server.requestCount)
     }
 
     @Test fun doesNotForwardAuthenticationAcrossRedirects() = runBlocking {

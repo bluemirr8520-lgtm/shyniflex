@@ -15,6 +15,18 @@ class ExplicitEmbeddedSubtitleSelectionTest {
         assertNull(explicitEmbeddedSubtitleIndex(track(), listOf(option(default = true), option())))
     }
 
+    @Test fun koreanSubripMatchesByAccessibilityRoleWhenMatroskaOnlyHasATitle() {
+        val standard = track().copy(language = "ko", label = "한국어 (SRT)", sdh = false)
+        val sdh = standard.copy(id = 43, label = "한국어 (청각장애인용, SRT)", sdh = true)
+        val options = listOf(option("Korean (SDH)", default = true).copy(language = "kor"),
+            option("Korean").copy(language = "kor"))
+        assertEquals(1, explicitEmbeddedSubtitleIndex(standard, options))
+        assertEquals(0, explicitEmbeddedSubtitleIndex(sdh, options))
+        assertEquals(0, explicitEmbeddedSubtitleIndex(sdh.copy(sdh = null), options))
+        assertNull(explicitEmbeddedSubtitleIndex(standard, options + options.last()))
+        assertNull(explicitEmbeddedSubtitleIndex(sdh, listOf(options.last())))
+    }
+
     @Test fun uniqueLabelSelectsTheCorrectTrackWithoutRelyingOnContainerOrder() {
         assertEquals(1, explicitEmbeddedSubtitleIndex(track(title = "Director commentary"),
             listOf(option("Dialogue", true), option("Director commentary"))))

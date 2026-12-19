@@ -25,6 +25,52 @@ internal object MpvDirectHdr {
     }
 }
 
+/** Changing the VO can make MediaCodec perform an internal seek. A configured
+ * decoder alone does not mean that playback restarted on the new surface. */
+internal class MpvHdrTransition {
+    private var resumeMs: Long? = null
+    private var waitingSince: Long? = null
+    val pending: Boolean get() = resumeMs != null
+    var rejected = false
+        private set
+
+    fun newSource() {
+        cancel()
+        rejected = false
+    }
+
+    fun cancel() {
+        resumeMs = null
+        waitingSince = null
+    }
+
+    fun begin(positionMs: Long) {
+        resumeMs = positionMs
+        waitingSince = null
+    }
+
+    fun recoveryPosition(nowMs: Long, nativePositionMs: Long?, restartPending: Boolean,
+        playingRequested: Boolean, bufferedMs: Long): Long? {
+        val resume = resumeMs ?: return null
+        // A single queued frame from the old output isn't sustained playback.
+        if (!restartPending && nativePositionMs != null && nativePositionMs - resume >= 250L) {
+            cancel()
+            return null
+        }
+        // Never count network waits, a pause or loss of audio focus as a decoder stall.
+        if (!playingRequested || bufferedMs < 2_000L) {
+            waitingSince = null
+            return null
+        }
+        val start = waitingSince
+        if (start == null) waitingSince = nowMs
+        if (start == null || nowMs - start < 6_000L) return null
+        rejected = true
+        cancel()
+        return resume
+    }
+}
+
 internal class MpvDirectHdrOutput(
     private val previousDecoder: String,
     private val write: (String, String) -> Unit,

@@ -3,10 +3,26 @@ package io.mirr.shynigsy.player
 import io.mirr.shynigsy.data.SubtitleTrack
 import io.mirr.shynigsy.data.PlaybackSpec
 import io.mirr.shynigsy.data.MediaItem
+import io.mirr.shynigsy.player.subtitles.ManualSubtitleCue
 import org.junit.Assert.*
 import org.junit.Test
 
 class ManualExoEmbeddedSubtitleTest {
+    @Test fun stalledMpvCanTransferVerifiedMatroskaTrackBeforeFirstFrameWithoutCarryingStaleText() {
+        val choice = subtitle.copy(language = "ko", sdh = false)
+        val hearingImpaired = choice.copy(id = 13, streamIndex = 5, sdh = true)
+        val tracks = listOf(hearingImpaired, choice)
+        val native = LiveSubripHandoff(LiveSubripIdentity(4, 11, false), true, ManualSubtitleCue(0, 1000, "old"))
+        val verified = native.forEngineSwitch(false, choice.id, tracks)!!
+        assertEquals(1, verified.identity.resolve(listOf("12", "11")))
+        assertNull(verified.cue)
+        assertSame(native, native.forEngineSwitch(true, choice.id, tracks))
+        assertNull(native.forEngineSwitch(false, hearingImpaired.id, tracks))
+        assertNull(native.forEngineSwitch(false, null, tracks))
+        assertNull(native.copy(identity = LiveSubripIdentity(4, null, true))
+            .forEngineSwitch(false, choice.id, tracks))
+    }
+
     @Test fun incompleteServerInventoryCanUseSelectedNativeSubripButCannotReplaceASavedChoice() {
         val identity = LiveSubripIdentity(4, 9, false)
         val selected = SubtitleTrack(12, "selected", "https://media.example.test/subtitles/12",

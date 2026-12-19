@@ -74,6 +74,14 @@ class ExoEmbeddedSubtitlePlaybackTest {
         verify("subrip", "Embedded SubRip cue", resumeMs = 600, switchFromMpv = true)
     @Test fun manualSwitchKeepsSecondNativeSubripWhenServerListsNoSubtitles() =
         verify("subrip", "Second same-language caption", resumeMs = 600, switchFromMpv = true, unlisted = true)
+    @Test fun tvFourKHdrKeepsKoreanSubripAcrossPlayingHandoffAndSeeks() {
+        assumeTrue(instrumentation.targetContext.isTelevision())
+        verify("subrip", "일반 자막", resumeMs = 1_200, preloaded = true, koreanHdr = true)
+    }
+    @Test fun tvFourKHdrStartsWithKoreanSubripAtResume() {
+        assumeTrue(instrumentation.targetContext.isTelevision())
+        verify("subrip", "일반 자막", resumeMs = 3_200, preloaded = true, koreanHdr = true, switchFromMpv = true)
+    }
     @Test fun tvRemoteKeepsNonDefaultAudioAndEmbeddedSubripAcrossBothEngines() {
         assumeTrue(instrumentation.targetContext.isTelevision())
         verify("subrip", "Embedded SubRip cue", resumeMs = 1_000, switchFromMpv = true,
@@ -104,13 +112,15 @@ class ExoEmbeddedSubtitlePlaybackTest {
     private fun verify(format: String, cue: String, reportedFormat: String = format, resumeMs: Long = 0,
         seekOnly: Boolean = false, seekWhilePlaying: Boolean = false, seekNearEnd: Boolean = false,
         switchFromMpv: Boolean = false, unlisted: Boolean = false, unsafeInventory: String? = null,
-        preloaded: Boolean = false, bitmapCues: Boolean = false, tvAudioMime: String? = null) {
+        preloaded: Boolean = false, bitmapCues: Boolean = false, tvAudioMime: String? = null,
+        koreanHdr: Boolean = false) {
         val context = instrumentation.targetContext
         assumeTrue("Only the isolated synthetic QA package may use these fixtures", context.packageName.endsWith(".spoilerqa"))
         assertFalse("Unlock the device before rendering", (context.getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager).isKeyguardLocked)
         assertTrue(NetworkSecurityPolicy.getInstance().isCleartextTrafficPermitted("127.0.0.1"))
         val multipleNativeTracks = unlisted || unsafeInventory == "multiple"
         val asset = when {
+            koreanHdr -> "hdr-korean-subrip.mkv"
             tvAudioMime == "audio/true-hd" -> "exo-dual-audio-truehd-subrip.mkv"
             tvAudioMime != null -> "exo-dual-audio-subrip.mkv"
             multipleNativeTracks -> "exo-native-multiple-subrip.mkv"
@@ -136,7 +146,8 @@ class ExoEmbeddedSubtitlePlaybackTest {
                 val spec = PlaybackSpec(item.title, "${fixture.origin}/stream/$PART?ticket=fixture",
                     itemId = ITEM, libraryId = VIEW, partId = PART, viewItemId = VIEW_ITEM, resumeMs = resumeMs,
                     durationMs = durationMs, sessionId = "synthetic-exo-session", progressToken = "synthetic-exo-context",
-                    sourceItem = item, subtitles = if (preloaded) listOf(SubtitleTrack(EMBEDDED, "Synthetic embedded",
+                    sourceItem = item, subtitles = if (koreanHdr) koreanTracks(fixture.origin)
+                    else if (preloaded) listOf(SubtitleTrack(EMBEDDED, "Synthetic embedded",
                         "${fixture.origin}/subtitles/track/$EMBEDDED.vtt?ticket=fixture", "text/vtt",
                         source = "embedded", language = "eng", streamIndex = 2, format = "subrip")) else emptyList(),
                     selectedSubtitleId = when {
@@ -148,6 +159,12 @@ class ExoEmbeddedSubtitlePlaybackTest {
                     .putExtra("server", fixture.origin).putExtra("spec", spec.toJson())
                 ActivityScenario.launch<NativePlayerActivity>(intent).use { scenario ->
                     scenario.onActivity { it.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) }
+                    if (koreanHdr) {
+                        verifyHdrHandoff(scenario, cue, switchFromMpv, resumeMs)
+                        fixture.assertHealthy()
+                        assertEquals("Original SRT must not need a server conversion", 0, fixture.serverVttRequests.get())
+                        return@use
+                    }
                     if (tvAudioMime != null) {
                         verifyTvEngineRoundTrip(scenario, cue, tvAudioMime)
                         fixture.assertHealthy()
@@ -315,6 +332,68 @@ class ExoEmbeddedSubtitlePlaybackTest {
                 }.commit()
             }
         }
+    }
+
+    private fun koreanTracks(origin: String) = listOf(EMBEDDED, SECOND_EMBEDDED).mapIndexed { index, id ->
+        val sdh = index == 1
+        SubtitleTrack(id, if (sdh) "한국어 (청각장애인용, SRT)" else "한국어 (SRT)",
+            "$origin/subtitles/track/$id.vtt?ticket=fixture", source = "embedded", language = "kor",
+            streamIndex = 2 + index, format = "srt", forced = false, sdh = sdh)
+    }
+
+    private fun verifyHdrHandoff(scenario: ActivityScenario<NativePlayerActivity>, cue: String,
+        startWithMpv: Boolean, resumeMs: Long) {
+        fun assertAdvancing(stage: String, mpv: Boolean, near: Long): Long {
+            val start = SystemClock.elapsedRealtime()
+            var firstPosition = -1L
+            var firstCaption = ""
+            var position = 0L
+            await(scenario, stage) { activity ->
+                val active = field<Player?>(activity, "player") ?: return@await false
+                if ((mpv && active !is MpvPlayer) || (!mpv && active !is ExoPlayer)) return@await false
+                if (!active.isPlaying || active.playerError != null || !field<Boolean>(activity, "playbackFirstFrameReported") ||
+                    field<View>(activity, "errorPanel").isShown) return@await false
+                val text = field<PlexSubtitleOverlayView>(activity, "subtitleOverlay").subtitleText
+                if (!text.startsWith("$cue ")) return@await false
+                val second = text.substringAfterLast(' ').toLongOrNull() ?: return@await false
+                position = if (mpv) {
+                    if (MPVLib.getPropertyBoolean("vo-configured") != true ||
+                        MPVLib.getPropertyBoolean("seeking") == true) return@await false
+                    ((MPVLib.getPropertyDouble("time-pos") ?: return@await false) * 1000).toLong()
+                } else active.currentPosition
+                if (position < near - 350 || position - second * 1000 !in -200L..1250L) return@await false
+                if (firstPosition == -1L) {
+                    firstPosition = position
+                    firstCaption = text
+                }
+                if (position < firstPosition + 800 || firstCaption == text) return@await false
+                val output = if (mpv) {
+                    val vo = MPVLib.getPropertyString("current-vo")
+                    val hw = MPVLib.getPropertyString("hwdec-current")
+                    val gamma = MPVLib.getPropertyString("video-params/gamma")
+                    val width = MPVLib.getPropertyInt("video-params/w")
+                    "vo=$vo decoder=$hw gamma=$gamma width=$width"
+                } else "vo=ExoPlayer"
+                Log.i("HdrHandoffQA", "$stage $output start=$firstPosition end=$position elapsedMs=${SystemClock.elapsedRealtime() - start}")
+                true
+            }
+            return position
+        }
+
+        if (startWithMpv) {
+            assertAdvancing("MPV resume", true, resumeMs)
+            return
+        }
+        val exoStart = assertAdvancing("Exo resume", false, resumeMs)
+        selectEngineInSettings(scenario, toExo = false)
+        assertAdvancing("MPV switch", true, exoStart)
+        scenario.onActivity { field<MpvPlayer>(it, "player").seekTo(11_200) }
+        assertAdvancing("MPV forward seek", true, 11_200)
+        scenario.onActivity { field<MpvPlayer>(it, "player").seekTo(2_200) }
+        val beforeReturn = assertAdvancing("MPV backward seek", true, 2_200)
+        assertTrue("Backward seek remained at the previous position", beforeReturn < 10_000)
+        selectEngineInSettings(scenario, toExo = true)
+        assertAdvancing("Exo return", false, beforeReturn)
     }
 
     private fun verifyTvEngineRoundTrip(scenario: ActivityScenario<NativePlayerActivity>, cue: String, audioMime: String) {

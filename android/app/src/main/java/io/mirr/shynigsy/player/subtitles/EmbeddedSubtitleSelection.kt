@@ -71,6 +71,10 @@ internal fun embeddedSubtitleIndex(track: SubtitleTrack, options: List<EmbeddedS
         ?: candidates.first()
 }
 
+// Some Matroska tracks expose their accessibility role only in the title.
+private val hearingImpairedTitle = Regex(
+    """(?i)(?:\bSDH\b|\bhearing[ _-]*impaired\b|청각\s*(?:장애|보조))""")
+
 /** A server-selected track may not be replaced by a default or first same-language Exo track. */
 internal fun explicitEmbeddedSubtitleIndex(track: SubtitleTrack, options: List<EmbeddedSubtitleOption>): Int? {
     if (!track.isEmbedded) return null
@@ -89,7 +93,11 @@ internal fun explicitEmbeddedSubtitleIndex(track: SubtitleTrack, options: List<E
         options[it].label?.trim().equals(title, ignoreCase = true) }
     if (labels.isNotEmpty()) candidates = labels
     track.forced?.let { forced -> candidates = candidates.filter { options[it].isForced == forced } }
-    track.sdh?.let { sdh -> candidates = candidates.filter { options[it].isSdh == sdh } }
+    val sdh = track.sdh ?: true.takeIf { hearingImpairedTitle.containsMatchIn(title) }
+    if (sdh != null) candidates = candidates.filter { index ->
+        val native = options[index]
+        (native.isSdh || hearingImpairedTitle.containsMatchIn(native.label.orEmpty())) == sdh
+    }
     return candidates.singleOrNull()
 }
 

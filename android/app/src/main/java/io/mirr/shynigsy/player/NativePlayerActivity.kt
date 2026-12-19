@@ -2409,15 +2409,24 @@ class NativePlayerActivity : AppCompatActivity() {
         listener.onTracksChanged(mpv.currentTracks)
     }
 
+    private fun recoverLiveSubrip(identity: LiveSubripIdentity) {
+        liveSubripIdentity = null
+        carriedSubripCue = null
+        val id = embeddedServerSubtitleId
+        val track = spec.subtitles.singleOrNull { it.id == id }
+        if (track != null && subtitlesEnabled && localSubtitleActiveId == null &&
+            nativeSubripMatchesServerChoice(identity, id, spec.subtitles)) {
+            loadExternalSubtitle(track)
+        } else reportExoSubtitleUnavailable()
+    }
+
     private fun bindLiveSubrip(exo: ExoPlayer, tracks: androidx.media3.common.Tracks) {
         val identity = liveSubripIdentity ?: return
         val target = liveSubripGroup(tracks, identity)
         if (target == null && exo.playbackState != Player.STATE_READY) return
         if (target == null || !target.first.isTrackSupported(target.second)) {
             if (spec.sourceItem?.isSpoiler == false) Log.i("ShyniflexPlayback", "stage=manual_subtitle reason=exo_track_unavailable")
-            liveSubripIdentity = null
-            carriedSubripCue = null
-            reportExoSubtitleUnavailable()
+            recoverLiveSubrip(identity)
             return
         }
         val (group, index) = target
@@ -2432,9 +2441,7 @@ class NativePlayerActivity : AppCompatActivity() {
                     val current = liveSubripGroup(exo.currentTracks, identity)
                     if (current == null || !current.first.isTrackSupported(current.second) ||
                         !current.first.isTrackSelected(current.second)) {
-                        liveSubripIdentity = null
-                        carriedSubripCue = null
-                        reportExoSubtitleUnavailable()
+                        recoverLiveSubrip(identity)
                     }
                 }, 8_000)
             }
@@ -3035,12 +3042,13 @@ class NativePlayerActivity : AppCompatActivity() {
         }
         toast("현재 위치에서 ${next.label} 재생 엔진을 적용합니다.")
         val liveSubrip = if (next == PlaybackEnginePreference.EXO && active is MpvPlayer &&
-            playbackFirstFrameReported && playerTransportSpec?.url == spec.url && !spec.isServerConversion &&
+            playerTransportSpec?.let { it.url == spec.url && samePlaybackPresenceSource(it, spec) } == true &&
+            !spec.isServerConversion &&
             subtitlesEnabled && externalSubtitleId == null && localSubtitleActiveId == null &&
             pendingEmbeddedSubtitle == null && pendingTextPreference == null && !awaitingEmbeddedSubtitle)
             active.liveSubripHandoff { reason ->
                 if (spec.sourceItem?.isSpoiler == false) Log.i("ShyniflexPlayback", "stage=manual_subtitle reason=$reason")
-            }
+            }?.forEngineSwitch(playbackFirstFrameReported, embeddedServerSubtitleId, spec.subtitles)
         else null
         if (!spec.isServerConversion && playerTransportSpec?.let { !it.isServerConversion && it.url == spec.url && samePlaybackPresenceSource(it, spec) } == true &&
             (next == PlaybackEnginePreference.EXO && active is MpvPlayer || next == PlaybackEnginePreference.MPV && active is ExoPlayer)) {
@@ -3994,13 +4002,16 @@ class NativePlayerActivity : AppCompatActivity() {
             player !== readyPlayer || !prepared || exiting || refreshing || conversionLoading || navigationLoading ||
             isDestroyed || closeLockedSpoilerPlayback()) return
         val current = spec
+        val account = client.token
         val selectionRevision = subtitleSelectionRevision
         fun isCurrent(): Boolean = player === readyPlayer && !exiting && !isDestroyed && !refreshing &&
-            !conversionLoading && !navigationLoading && sameDeferredSubtitleSource(current, spec)
+            !conversionLoading && !navigationLoading && account == client.token && sameDeferredSubtitleSource(current, spec)
         subtitleListFailed = false
         subtitleListJob = scope.launch {
             try {
-                val tracks = client.playbackSubtitles(current)
+                val tracks = withSubtitleRetry({ isCurrent() && !closeLockedSpoilerPlayback() }) {
+                    client.playbackSubtitles(current)
+                }
                 currentCoroutineContext().ensureActive()
                 if (!isCurrent() || closeLockedSpoilerPlayback()) return@launch
                 spec = spec.copy(subtitles = tracks, subtitlesPending = false)
@@ -4851,11 +4862,13 @@ class NativePlayerActivity : AppCompatActivity() {
         subtitleOverlay.visibility = if (subtitlesEnabled) View.VISIBLE else View.GONE
         subtitleJob = scope.launch {
             suspend fun extract(): SubtitleTimeline {
-                val cues = subtitleLoader.load(track)
+                val cues = subtitleLoader.load(track) {
+                    !exiting && !isDestroyed && owner == currentSubtitleOverlayOwner() && !closeLockedSpoilerPlayback()
+                }
                 Log.i("ShyniFlixSubtitle", "downloaded id=${track.id} cues=${cues.size}")
                 return withContext(Dispatchers.Default) { SubtitleTimeline(cues) }
             }
-            val waiting = if (source.isServerConversion) launch {
+            val waiting = if (source.isServerConversion || track.isEmbedded) launch {
                 delay(2_500)
                 if (stillSelected() && subtitleTimeline == null && visible) toast("자막을 불러오는 중입니다.")
             } else null

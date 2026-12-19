@@ -57,3 +57,13 @@ These synthetic loopback cases isolate decoding, rendering and read buffering.
 They do not measure Shyni API preparation, real server/WAN throughput, all 4K
 codecs/bitrates, HDR accuracy, DRM, or full-length movie behavior. No device
 performance or pass result is asserted by this provenance document.
+
+hdr-korean-subrip.mkv
+SHA256: 432d288d04c0a6017d205241812c20ccd805fe46db30e33fd182eeda0b03ac72
+Synthetic FFmpeg smptehdbars encoded by libx265 at 3840x2160, 24 fps,
+Main10, BT.2020, SMPTE ST 2084 PQ, one keyframe per second. A 48-frame
+pattern repeats ten times over silent stereo AAC. Two Korean SubRip tracks
+carry distinct regular and SDH text with the current second appended.
+ExoEmbeddedSubtitlePlaybackTest serves the Matroska file over local HTTP
+with two corresponding Shyni metadata entries and no server VTT response.
+This exercises decoder startup, seeks and live engine handoff on the TV.

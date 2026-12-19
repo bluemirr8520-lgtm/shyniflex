@@ -16,6 +16,16 @@ internal data class LiveSubripIdentity(val streamIndex: Int?, val trackNumber: I
 }
 internal data class LiveSubripHandoff(val identity: LiveSubripIdentity, val hasAudio: Boolean, val cue: ManualSubtitleCue?)
 
+/** A stalled decoder can already have a selected MKV track. Its number is valid
+ * before the first frame, but the current caption may belong to an earlier seek. */
+internal fun LiveSubripHandoff.forEngineSwitch(firstFrame: Boolean, selectedId: Int?,
+    tracks: List<SubtitleTrack>): LiveSubripHandoff? {
+    if (!nativeSubripMatchesServerChoice(identity, selectedId, tracks)) return null
+    if (firstFrame) return this
+    if (identity.trackNumber == null || selectedId == null) return null
+    return copy(cue = null)
+}
+
 internal fun hasNativeSubripChoice(selectedId: Int?, tracks: List<SubtitleTrack>): Boolean {
     val selected = if (selectedId == null) tracks.filter {
         it.source?.lowercase(Locale.ROOT) in setOf("embedded", "internal")
