@@ -28,7 +28,11 @@ class ExoDarkNoiseEffectTest {
         val height = 8
         val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
         for (y in 0 until height) for (x in 0 until width) {
-            val value = if (y < height / 2) 17 + if ((x + y) % 2 == 0) 3 else -3 else 200
+            val value = when {
+                y < height / 2 -> 17 + if ((x + y) % 2 == 0) 3 else -3
+                x == width / 2 -> 216
+                else -> 200
+            }
             bitmap.setPixel(x, y, Color.rgb(value, value, value))
         }
         var input = 0
@@ -40,7 +44,8 @@ class ExoDarkNoiseEffectTest {
             output = GlUtil.createTexture(width, height, false)
             fbo = GlUtil.createFboForTexture(output)
             var strength = 0
-            val renderer = ExoDarkNoiseProgram(false) { SpatialPicture(strength) }
+            var sharpness = 0
+            val renderer = ExoDarkNoiseProgram(false) { SpatialPicture(strength, sharpness = sharpness) }
             program = renderer
             renderer.configure(width, height)
             fun render(): ByteArray {
@@ -71,7 +76,20 @@ class ExoDarkNoiseEffectTest {
             }
             assertTrue(darkPixels > 0)
             assertTrue("The dark checkerboard should be smoothed", filteredDeviation < originalDeviation)
+            // The subtle bright line should respond to sharpness with or without denoising.
+            fun lineSum(frame: ByteArray) = original.indices.step(4)
+                .filter { (original[it].toInt() and 0xff) == 216 }
+                .sumOf { frame[it].toInt() and 0xff }
+            sharpness = 25
+            val medium = render()
+            assertTrue(lineSum(medium) > lineSum(filtered))
+            sharpness = 50
+            val maximum = render()
+            assertTrue(lineSum(maximum) > lineSum(medium))
+            for (i in original.indices step 4) assertEquals(original[i + 3], maximum[i + 3])
             strength = 0
+            assertEquals(lineSum(maximum), lineSum(render()))
+            sharpness = 0
             assertTrue("Disabling the effect must restore the original frame", original.contentEquals(render()))
         } finally {
             program?.release()
@@ -105,7 +123,7 @@ class ExoDarkNoiseEffectTest {
             output = GlUtil.createTexture(2, 2, true)
             fbo = GlUtil.createFboForTexture(output)
             GlUtil.focusFramebufferUsingCurrentContext(fbo, 2, 2)
-            val renderer = ExoDarkNoiseProgram(true) { SpatialPicture(2, balanced = true) }
+            val renderer = ExoDarkNoiseProgram(true) { SpatialPicture(2, balanced = true, sharpness = 50) }
             program = renderer
             renderer.configure(2, 2)
             renderer.drawFrame(input, 0)

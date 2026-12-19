@@ -3,6 +3,8 @@ package io.mirr.shynigsy.player.mpv
 import io.mirr.shynigsy.player.RED_TONE_RANGE
 import io.mirr.shynigsy.player.PictureSettings
 import io.mirr.shynigsy.player.BALANCED_SDR_GLSL
+import io.mirr.shynigsy.player.SHARPNESS_GLSL
+import io.mirr.shynigsy.player.SHARPNESS_RANGE
 import io.mirr.shynigsy.player.DeviceColorCalibration
 import io.mirr.shynigsy.player.androidQualityMode
 import java.io.File
@@ -72,26 +74,33 @@ internal fun sdrRedTone(requested: Int, property: (String) -> String?): Int {
 internal fun sdrDarkNoise(requested: Int, property: (String) -> String?): Int =
     sdrRedTone(requested.coerceIn(0, 2), property)
 
-/** A light, edge-aware spatial filter. It does not average consecutive frames. */
-internal fun darkNoiseShaderSource(level: Int, balanced: Boolean = false): String {
-    val strength = when (level.coerceIn(0, 2)) { 1 -> "0.40"; 2 -> "0.70"; else -> "0.0" }
+internal fun mpvSdrSharpness(requested: Int, eligible: Boolean, property: (String) -> String?): Int =
+    if (requested > 0 && eligible && sdrRedTone(1, property) > 0) requested.coerceIn(SHARPNESS_RANGE) else 0
+
+/** A held remote key may generate dozens of shader recompiles per second. Apply the first
+ * change immediately, coalesce repeats until the fixed deadline, and never defer reset. */
+internal fun deferMpvSharpness(previous: PictureSettings, next: PictureSettings, nowMs: Long, deadlineMs: Long): Boolean =
+    nowMs < deadlineMs && previous.sharpness > 0 && next.sharpness > 0 &&
+        next.sharpness != previous.sharpness && next == previous.copy(sharpness = next.sharpness)
+
+/** Generate a single MAIN pass. Sharing the five samples keeps sharpening independent of
+ * the optional upscaler without needing another full-frame texture when denoising. */
+private fun spatialShaderSource(level: Int, balanced: Boolean, sharpness: Int): String {
+    val strength = if (level == 2) "0.70" else "0.40"
     val balancedFunctions = if (balanced) BALANCED_SDR_GLSL else ""
     val balancedOutput = if (balanced) "filtered = balancedSdr(filtered, left, right, up, down);" else ""
-    return """//!HOOK MAIN
-        |//!BIND HOOKED
-        |//!DESC SDR dark-area spatial noise reduction
-        |$balancedFunctions
+    val sharpnessFunctions = if (sharpness > 0) SHARPNESS_GLSL else ""
+    val sharpnessOutput = if (sharpness > 0)
+        "filtered = sharpenSdr(filtered, left, right, up, down, $sharpness.0 / ${SHARPNESS_RANGE.last}.0);" else ""
+    val description = if (level > 0) "SDR dark-area spatial noise reduction" else "SDR spatial detail"
+    val noiseFunctions = if (level == 0) "" else """
         |float luminance(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }
         |vec4 sampleNeighbor(vec3 n, float center) {
         |    float weight = 1.0 - smoothstep(0.015, 0.09, abs(luminance(n) - center));
         |    return vec4(n * weight, weight);
         |}
-        |vec4 hook() {
-        |    vec4 c = HOOKED_tex(HOOKED_pos);
-        |    vec3 left = HOOKED_texOff(vec2(-1.0, 0.0)).rgb;
-        |    vec3 right = HOOKED_texOff(vec2(1.0, 0.0)).rgb;
-        |    vec3 up = HOOKED_texOff(vec2(0.0, -1.0)).rgb;
-        |    vec3 down = HOOKED_texOff(vec2(0.0, 1.0)).rgb;
+    """.trimMargin()
+    val noiseOutput = if (level == 0) "vec3 filtered = c.rgb;" else """
         |    float y = luminance(c.rgb);
         |    vec4 sum = vec4(c.rgb * 2.0, 2.0);
         |    sum += sampleNeighbor(left, y);
@@ -100,7 +109,22 @@ internal fun darkNoiseShaderSource(level: Int, balanced: Boolean = false): Strin
         |    sum += sampleNeighbor(down, y);
         |    float dark = 1.0 - smoothstep(0.10, 0.38, y);
         |    vec3 filtered = mix(c.rgb, sum.rgb / sum.a, dark * $strength);
+    """.trimMargin()
+    return """//!HOOK MAIN
+        |//!BIND HOOKED
+        |//!DESC $description
+        |$balancedFunctions
+        |$sharpnessFunctions
+        |$noiseFunctions
+        |vec4 hook() {
+        |    vec4 c = HOOKED_tex(HOOKED_pos);
+        |    vec3 left = HOOKED_texOff(vec2(-1.0, 0.0)).rgb;
+        |    vec3 right = HOOKED_texOff(vec2(1.0, 0.0)).rgb;
+        |    vec3 up = HOOKED_texOff(vec2(0.0, -1.0)).rgb;
+        |    vec3 down = HOOKED_texOff(vec2(0.0, 1.0)).rgb;
+        |    $noiseOutput
         |    $balancedOutput
+        |    $sharpnessOutput
         |    return vec4(filtered, c.a);
         |}
     """.trimMargin()
@@ -141,12 +165,11 @@ internal class MpvShaderChain(
     private var installedLibraryGeneration = 0L
     private var library: List<File> = emptyList()
     private var tone: File? = null
-    private var noise: File? = null
-    private var noiseValue = 0
-    private var noiseBalanced = false
-    private var noiseGeneration = 0L
-    private var noisePending: Future<*>? = null
-    private var omitNoise = false
+    private var spatial: File? = null
+    private var spatialKey: String? = null
+    private var spatialGeneration = 0L
+    private var spatialPending: Future<*>? = null
+    private var omitSpatial = false
     private var deviceColor: File? = null
     private var deviceColorValue = DeviceColorCalibration()
     private var deviceColorGeneration = 0L
@@ -190,7 +213,7 @@ internal class MpvShaderChain(
         requested = id
         realtime = useRealtime
         omitTone = false
-        omitNoise = false
+        omitSpatial = false
         prepareLibrary()
     }
 
@@ -257,29 +280,32 @@ internal class MpvShaderChain(
         }
     }
 
-    fun setDarkNoise(value: Int, balanced: Boolean = false) {
-        val requested = value.coerceIn(0, 2)
-        if (closed || (requested == noiseValue && balanced == noiseBalanced)) return
-        noiseValue = requested
-        noiseBalanced = balanced
-        val ticket = ++noiseGeneration
-        omitNoise = false
-        noisePending?.cancel(true)
-        // Clear the previous spatial filter before an off/HDR transition or a new request.
-        noise = null
-        apply()
-        if (requested == 0 && !balanced) {
+    fun setSpatialEffects(darkNoise: Int, balanced: Boolean = false, sharpness: Int = 0) {
+        val level = darkNoise.coerceIn(0, 2)
+        val detail = sharpness.coerceIn(SHARPNESS_RANGE)
+        val key = if (level == 0 && !balanced && detail == 0) null else "spatial:$level:$balanced:$detail"
+        if (closed || key == spatialKey) return
+        spatialKey = key
+        val ticket = ++spatialGeneration
+        spatialPending?.cancel(true)
+        // Off/HDR must clear immediately. For a strength change, replace in one step so
+        // the screen never flashes an unfiltered frame while the worker prepares the hook.
+        if (key == null) {
+            spatial = null
+            omitSpatial = false
+            apply()
             return
         }
-        noisePending = worker.submit {
+        spatialPending = worker.submit {
             val file = try {
-                extracted.getOrPut("dark-noise:$requested:$balanced") {
-                    store(darkNoiseShaderSource(requested, balanced).toByteArray(Charsets.UTF_8))
+                extracted.getOrPut(key) {
+                    store(spatialShaderSource(level, balanced, detail).toByteArray(Charsets.UTF_8))
                 }
             } catch (_: IOException) { null }
             post {
-                if (!closed && ticket == noiseGeneration && requested == noiseValue && balanced == noiseBalanced) {
-                    noise = file
+                if (!closed && ticket == spatialGeneration) {
+                    spatial = file
+                    omitSpatial = false
                     apply()
                     if (file == null) noiseUnavailable()
                 }
@@ -322,7 +348,7 @@ internal class MpvShaderChain(
     }
 
     private fun apply() {
-        val paths = (if (omitNoise) emptyList() else listOfNotNull(noise)) + library +
+        val paths = (if (omitSpatial) emptyList() else listOfNotNull(spatial)) + library +
             (if (omitTone) emptyList() else listOfNotNull(tone)) +
             (if (omitDeviceColor) emptyList() else listOfNotNull(deviceColor))
         if (applied != paths) {
@@ -338,7 +364,7 @@ internal class MpvShaderChain(
         renderingGeneration.set(0)
         pending?.cancel(true)
         tonePending?.cancel(true)
-        noisePending?.cancel(true)
+        spatialPending?.cancel(true)
         deviceColorPending?.cancel(true)
         worker.shutdownNow()
     }
@@ -374,15 +400,15 @@ internal class MpvShaderChain(
                     // before reporting a bad preset, including when only the SDR balance failed.
                     omitTone = true
                     apply()
-                } else if (!omitNoise && noise != null) {
-                    omitNoise = true
+                } else if (!omitSpatial && spatial != null) {
+                    omitSpatial = true
                     omitTone = false
                     apply()
                     noiseUnavailable()
                 } else if (library.isNotEmpty() && id != null) {
                     library = emptyList()
                     omitTone = false
-                    omitNoise = false
+                    omitSpatial = false
                     apply()
                     unavailable(id)
                 }

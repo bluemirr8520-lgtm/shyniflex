@@ -12,7 +12,7 @@ import org.junit.rules.TemporaryFolder
 
 class MpvShaderChainTest {
     @Test fun hdrAndProtectedVideoBypassPictureCorrectionsThenRestoreStoredSdrValues() {
-        val saved = PictureSettings(brightness = 8, contrast = 3, saturation = 7,
+        val saved = PictureSettings(brightness = 8, contrast = 3, saturation = 7, sharpness = 42,
             redTone = -8, darkNoise = 2, libraryShaderId = "plezy/nvscaler", balanced = true)
         val props = mutableMapOf<String, String>()
         fun effective(eligible: Boolean = true) = effectiveMpvPictureSettings(saved, eligible, props::get)
@@ -48,19 +48,109 @@ class MpvShaderChainTest {
         { posted.add(it) }, { applied.add(it) }, { failed.add(it) })
     private fun next() = requireNotNull(posted.poll(5, TimeUnit.SECONDS))
 
+    @Test fun onlyRepeatSharpnessStepsAreCoalescedAndTheyNeverPostponeResetOrOtherControls() {
+        val first = PictureSettings(sharpness = 1)
+        val next = first.copy(sharpness = 2)
+        assertFalse(deferMpvSharpness(PictureSettings(), first, 100, 200))
+        assertTrue(deferMpvSharpness(first, next, 125, 200))
+        assertTrue(deferMpvSharpness(next, next.copy(sharpness = 3), 199, 200))
+        assertFalse(deferMpvSharpness(next, first, 200, 200))
+        assertFalse(deferMpvSharpness(next, PictureSettings(), 130, 200))
+        assertFalse(deferMpvSharpness(first, next.copy(contrast = 20), 135, 200))
+    }
+
+    @Test fun sharpnessIsIndependentOfTheRedToneRangeAndWaitsForEligibleSdr() {
+        val props = mutableMapOf<String, String>()
+        fun detail() = mpvSdrSharpness(50, true, props::get)
+        assertEquals(0, detail())
+        assertEquals(0, mpvSdrSharpness(40, false) { error("No protected metadata") })
+        assertEquals(0, mpvSdrSharpness(0, true) { error("Disabled") })
+        for (gamma in listOf("pq", "hlg", "unknown", "v-log")) {
+            props["video-params/gamma"] = gamma
+            assertEquals(0, detail())
+        }
+        props["video-params/gamma"] = "bt.1886"
+        assertEquals(50, detail())
+        assertEquals(50, mpvSdrSharpness(999, true, props::get))
+        assertEquals(23, mpvSdrSharpness(23, true, props::get))
+        for (matrix in listOf("dolbyvision", "bt.2020-ncl")) {
+            props["video-params/colormatrix"] = matrix
+            assertEquals(0, detail())
+        }
+        props["video-params/colormatrix"] = "bt.709"
+        assertEquals(50, detail())
+    }
+
+    @Test fun sharpnessAndDenoiseShareOneHookWithoutReplacingTheLibraryOrFlashingBetweenSteps() {
+        val chain = newChain()
+        try {
+            chain.select("single"); next().invoke()
+            val library = applied.last().single()
+            chain.setSpatialEffects(0, sharpness = 14); next().invoke()
+            val detail = applied.last().first()
+            assertEquals(listOf(detail, library), applied.last())
+            assertTrue("down, 14.0 / 50.0)" in detail.readText())
+            assertFalse("sampleNeighbor(" in detail.readText())
+            val changes = applied.size
+            chain.setSpatialEffects(0, sharpness = 15)
+            val stale = next()
+            chain.setSpatialEffects(2, sharpness = 50)
+            val latest = next()
+            stale()
+            assertEquals(changes, applied.size)
+            latest()
+            assertEquals(changes + 1, applied.size)
+            val combined = applied.last().first().readText()
+            assertEquals(2, applied.last().size)
+            assertEquals(library, applied.last().last())
+            assertEquals(1, combined.lineSequence().count { it.startsWith("//!HOOK ") })
+            assertEquals(5, Regex("HOOKED_tex").findAll(combined).count())
+            assertTrue("dark * 0.70" in combined)
+            assertTrue("sharpenSdr(filtered, left, right, up, down, 50.0 / 50.0)" in combined)
+            assertTrue("return vec4(filtered, c.a)" in combined)
+            chain.setSpatialEffects(2, sharpness = 50)
+            assertNull(posted.poll())
+            chain.setSpatialEffects(2); next().invoke()
+            assertFalse("sharpenSdr" in applied.last().first().readText())
+            chain.setSpatialEffects(0, sharpness = 45)
+            val pending = next()
+            chain.setSpatialEffects(0)
+            assertEquals(listOf(library), applied.last())
+            pending()
+            assertEquals(listOf(library), applied.last())
+        } finally { chain.close() }
+    }
+
+    @Test fun failedSharpnessBypassesTheHookAndKeepsLibraryUntilAChangedStrengthIsRequested() {
+        val chain = newChain()
+        try {
+            chain.select("single"); next().invoke()
+            val library = applied.last().single()
+            chain.setSpatialEffects(0, sharpness = 15); next().invoke()
+            chain.rendererFailed(); next().invoke()
+            assertEquals(listOf(library), applied.last())
+            assertTrue(failed.isEmpty())
+            chain.setSpatialEffects(0, sharpness = 15)
+            assertNull(posted.poll())
+            chain.setSpatialEffects(0, sharpness = 16); next().invoke()
+            assertEquals(2, applied.last().size)
+            assertEquals(library, applied.last().last())
+        } finally { chain.close() }
+    }
+
     @Test fun darkNoiseKeepsTheExistingShaderAndIsRemovedIndependently() {
         val chain = newChain()
         try {
             chain.select("single"); next().invoke()
             val preset = applied.last().single()
-            chain.setDarkNoise(1); next().invoke()
+            chain.setSpatialEffects(1); next().invoke()
             val noise = applied.last().first()
             assertTrue(noise.readText().contains("SDR dark-area spatial noise reduction"))
             assertEquals(listOf(noise, preset), applied.last())
-            chain.setDarkNoise(2); next().invoke()
+            chain.setSpatialEffects(2); next().invoke()
             assertNotEquals(noise, applied.last().first())
             assertEquals(preset, applied.last().last())
-            chain.setDarkNoise(0)
+            chain.setSpatialEffects(0)
             assertEquals(listOf(preset), applied.last())
         } finally { chain.close() }
     }
@@ -103,23 +193,23 @@ class MpvShaderChainTest {
         try {
             chain.select("single"); next().invoke()
             val preset = applied.last().single()
-            chain.setDarkNoise(0, balanced = true); next().invoke()
+            chain.setSpatialEffects(0, balanced = true); next().invoke()
             val balancedOnly = applied.last().first()
             assertEquals(listOf(balancedOnly, preset), applied.last())
             val source = balancedOnly.readText()
             assertEquals(1, Regex("HOOKED_tex\\(").findAll(source).count())
             assertEquals(4, Regex("HOOKED_texOff\\(").findAll(source).count())
-            assertTrue(source.contains("dark * 0.0"))
+            assertFalse(source.contains("sampleNeighbor("))
             assertTrue(source.contains("balancedSdr(filtered, left, right, up, down)"))
             assertTrue(source.contains("return vec4(filtered, c.a)"))
-            chain.setDarkNoise(1, balanced = true); next().invoke()
+            chain.setSpatialEffects(1, balanced = true); next().invoke()
             assertEquals(2, applied.last().size)
             assertNotEquals(balancedOnly, applied.last().first())
             assertTrue(applied.last().first().readText().contains("dark * 0.40"))
-            chain.setDarkNoise(1, balanced = false); next().invoke()
+            chain.setSpatialEffects(1, balanced = false); next().invoke()
             assertEquals(2, applied.last().size)
             assertFalse(applied.last().first().readText().contains("balancedSdr("))
-            chain.setDarkNoise(0)
+            chain.setSpatialEffects(0)
             assertEquals(listOf(preset), applied.last())
         } finally { chain.close() }
     }
@@ -129,19 +219,19 @@ class MpvShaderChainTest {
         try {
             chain.select("single"); next().invoke()
             val preset = applied.last().single()
-            chain.setDarkNoise(0, balanced = true)
+            chain.setSpatialEffects(0, balanced = true)
             val first = next()
-            chain.setDarkNoise(1, balanced = true)
+            chain.setSpatialEffects(1, balanced = true)
             val middle = next()
-            chain.setDarkNoise(0, balanced = true)
+            chain.setSpatialEffects(0, balanced = true)
             val latest = next()
             first(); middle()
             assertEquals(listOf(preset), applied.last())
             latest()
             assertEquals(2, applied.last().size)
-            chain.setDarkNoise(2, balanced = true)
+            chain.setSpatialEffects(2, balanced = true)
             val pending = next()
-            chain.setDarkNoise(0, balanced = false)
+            chain.setSpatialEffects(0, balanced = false)
             pending()
             assertEquals(listOf(preset), applied.last())
         } finally { chain.close() }
@@ -154,7 +244,7 @@ class MpvShaderChainTest {
             val preset = applied.last().single()
             chain.setRedTone(-8); next().invoke()
             val tone = applied.last().last()
-            chain.setDarkNoise(1); next().invoke()
+            chain.setSpatialEffects(1); next().invoke()
             chain.rendererFailed(); next().invoke() // Retry without tone first.
             chain.rendererFailed(); next().invoke() // Retry without noise, restoring tone.
             assertEquals(listOf(preset, tone), applied.last())
@@ -168,7 +258,7 @@ class MpvShaderChainTest {
             val preset = applied.last().single()
             chain.setRedTone(-8); next().invoke()
             val tone = applied.last().last()
-            chain.setDarkNoise(1); next().invoke()
+            chain.setSpatialEffects(1); next().invoke()
             val noise = applied.last().first()
             // Renderer errors identify the whole chain, not the faulty element.
             chain.rendererFailed(); next().invoke()
@@ -496,7 +586,7 @@ class MpvShaderChainTest {
             { gpu }, { posted.add(it) }, { applied.add(it) }, { failed.add(it) })
         try {
             chain.nativeComputeStorage = true
-            chain.setDarkNoise(1)
+            chain.setSpatialEffects(1)
             next().invoke()
             val noise = applied.last().single()
             chain.select(preset)

@@ -6,6 +6,32 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class PictureSettingsTest {
+    @Test fun oldPictureFilesPreserveContrastAndStartWithoutSharpening() {
+        val settings = PictureSettings(7, -9, 11, darkNoise = 2)
+        val legacy = JSONObject(encodePictureSettings(settings)).apply { remove("sharpness") }
+        assertEquals(settings, decodePictureSettings(legacy.toString()))
+        val old = preset(1, "기존 영화", settings.colorsOnly())
+        val recent = preset(2, "새 영화", PictureSettings(contrast = 14, sharpness = 17))
+        val mixed = JSONObject(encodePicturePresets(listOf(old, recent)))
+        mixed.getJSONArray("presets").getJSONObject(0).getJSONObject("settings").remove("sharpness")
+        assertEquals(listOf(old, recent), decodePicturePresets(mixed.toString()))
+    }
+
+    @Test fun sharpnessIsIndependentBoundedAndIncludedInBothStorageFormats() {
+        val adjusted = PictureSettings(4, 11, -6, libraryShaderId = "plezy/nvscaler", darkNoise = 2,
+            shaderRealtime = false, sharpness = 40)
+        assertEquals(adjusted, decodePictureSettings(encodePictureSettings(adjusted)))
+        assertEquals(PictureSettings(4, 11, -6, sharpness = 40), adjusted.colorsOnly())
+        assertEquals(0, adjusted.copy(sharpness = -4).normalized().sharpness)
+        assertEquals(50, adjusted.copy(sharpness = 51).normalized().sharpness)
+        assertFalse(PictureSettings(sharpness = 1).isNeutral)
+        assertTrue(PictureSettings(sharpness = 1).hasSpatialEffects)
+        val looks = visibleBuiltInPicturePresets() + visibleLgInspiredPicturePresets()
+        assertEquals(listOf(0, -8, 10, 5, 6, 3, 2, -2, 0), looks.map { it.settings.contrast })
+        assertEquals(listOf(0, 0, 18, 5, 12, 8, 6, 2, 0), looks.map { it.settings.sharpness })
+        assertTrue(looks.all { it.settings == it.settings.normalized() })
+    }
+
     @Test fun realtimeShaderModeDefaultsOnForLegacyValuesAndRoundTripsOnlyWithCurrentSettings() {
         val original = PictureSettings(4, 2, -3, libraryShaderId = "plezy/nvscaler", darkNoise = 2,
             shaderRealtime = false)

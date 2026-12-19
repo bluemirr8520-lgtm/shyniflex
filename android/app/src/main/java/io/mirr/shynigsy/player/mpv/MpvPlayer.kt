@@ -115,6 +115,8 @@ class MpvPlayer(
     private var configuredVideoLayout: Triple<Boolean, Boolean, Float>? = null
     private var configuredPictureSettings = PictureSettings()
     private var appliedEqualizer: PictureSettings? = null
+    private var nextSharpnessPreviewMs = 0L
+    private val previewSharpness = Runnable { applyPictureSettings() }
     var usesRealtimeShader: Boolean = false
         private set
     var onShaderPerformanceModeChanged: ((Boolean) -> Unit)? = null
@@ -945,8 +947,14 @@ class MpvPlayer(
     /** Native GPU color controls affect video pixels without CPU filters or source reloads. */
     internal fun setPictureSettings(settings: PictureSettings) {
         val normalized = settings.normalized()
-        if (configuredPictureSettings == normalized) return
+        val previous = configuredPictureSettings
+        if (previous == normalized || released) return
         configuredPictureSettings = normalized
+        main.removeCallbacks(previewSharpness)
+        if (alive && loaded && deferMpvSharpness(previous, normalized, SystemClock.uptimeMillis(), nextSharpnessPreviewMs)) {
+            main.postAtTime(previewSharpness, nextSharpnessPreviewMs)
+            return
+        }
         if (alive && loaded) updateHdrOutput()
         applyPictureSettings()
     }
@@ -964,6 +972,8 @@ class MpvPlayer(
         if (!alive || released) return
         val eligible = loaded && surfaceAttached && item?.localConfiguration?.drmConfiguration == null
         val effective = effectiveMpvPictureSettings(configuredPictureSettings, eligible, MPVLib::getPropertyString)
+        if (effective.sharpness != appliedEqualizer?.sharpness && effective.sharpness > 0)
+            nextSharpnessPreviewMs = SystemClock.uptimeMillis() + 100L
         if (appliedEqualizer?.brightness != effective.brightness)
             MPVLib.setPropertyDouble("brightness", effective.brightness.toDouble())
         if (appliedEqualizer?.contrast != effective.contrast)
@@ -1000,7 +1010,8 @@ class MpvPlayer(
         shaderChain.setRedTone(0)
         val noise = if (eligible) sdrDarkNoise(configuredPictureSettings.darkNoise, MPVLib::getPropertyString) else 0
         val balanced = mpvBalancedSdrApplies(configuredPictureSettings.balanced, eligible, MPVLib::getPropertyString)
-        shaderChain.setDarkNoise(noise, balanced)
+        val sharpness = mpvSdrSharpness(configuredPictureSettings.sharpness, eligible, MPVLib::getPropertyString)
+        shaderChain.setSpatialEffects(noise, balanced, sharpness)
         shaderChain.setDeviceColor(effectiveMpvDeviceColor(configuredPictureSettings.deviceColor,
             eligible, item?.localConfiguration?.drmConfiguration != null, MPVLib::getPropertyString))
     }

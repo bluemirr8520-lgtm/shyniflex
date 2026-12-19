@@ -40,6 +40,43 @@ class ExoPictureGraphPlanTest {
         }
     }
 
+    @Test fun sharpnessUpdatesTheSpatialPassWithoutRebuildingOrChangingContrast() {
+        for (id in listOf(null, "plezy/nvscaler", "plezy/quality_upscale", "plezy/quality_detail", "plezy/quality_deband")) {
+            val initial = PictureSettings(libraryShaderId = id, sharpness = 1)
+            val pipeline = ExoPicturePipeline(initial, exoPictureGraphPlan(initial))
+            val spatial = requireNotNull(pipeline.noise)
+            assertSame(spatial, pipeline.effects.first())
+            assertEquals(SpatialPicture(0, sharpness = 1), spatial.settings)
+            assertEquals(1, pipeline.effects.count { it is ExoDarkNoiseEffect })
+            spatial.update(initial.copy(sharpness = Int.MAX_VALUE))
+            assertEquals(50, spatial.settings.sharpness)
+            spatial.update(initial.copy(sharpness = Int.MIN_VALUE))
+            assertEquals(0, spatial.settings.sharpness)
+            val color = requireNotNull(pipeline.color)
+            assertArrayEquals(exoPictureColorMatrix(PictureSettings()), color.getMatrix(0, false), 0f)
+            for (amount in listOf(5, 25, 50, 0)) {
+                val adjusted = initial.copy(sharpness = amount, darkNoise = 2, contrast = 15)
+                assertEquals(pipeline.identity, exoPictureGraphIdentity(adjusted))
+                spatial.update(adjusted)
+                color.update(adjusted)
+                assertEquals(SpatialPicture(2, sharpness = amount), spatial.settings)
+                assertArrayEquals(exoPictureColorMatrix(PictureSettings(contrast = 15)), color.getMatrix(0, false), 0f)
+            }
+        }
+    }
+
+    @Test fun sharpnessRemainsInactiveForUnsupportedContent() {
+        val request = PictureSettings(sharpness = 30)
+        assertEquals(ExoPictureGraphPlan.SPATIAL, exoPictureGraphPlan(request))
+        for (reason in ExoPictureUnsupportedReason.values()) {
+            assertTrue(shouldCheckExoPictureRoute(request, reason, "film", null))
+        }
+        assertEquals(ExoPictureGraphPlan.NONE, exoPictureGraphPlan(request, bypassed = true))
+        assertFalse(exoNoiseFragmentShader(true).contains("uSharpness"))
+        assertTrue(exoNoiseFragmentShader(false).contains(SHARPNESS_GLSL))
+        assertEquals(ExoPictureGraphPlan.NONE, exoPictureGraphPlan(request.copy(sharpness = 0)))
+    }
+
     @Test fun changingSliderValuesKeepsTheInstalledLiveMatrix() {
         val initial = PictureSettings(brightness = 8)
         val pipeline = ExoPicturePipeline(initial, exoPictureGraphPlan(initial))

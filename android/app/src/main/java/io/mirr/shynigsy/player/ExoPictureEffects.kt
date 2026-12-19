@@ -43,7 +43,7 @@ internal class ExoPicturePipeline(settings: PictureSettings, val plan: ExoPictur
     outputSize: Pair<Int, Int> = 0 to 0) {
     val color: ExoPictureEffect? = if (plan != ExoPictureGraphPlan.NONE) ExoPictureEffect(settings) else null
     val noise: ExoDarkNoiseEffect? = if (plan == ExoPictureGraphPlan.SPATIAL || plan == ExoPictureGraphPlan.QUALITY_SPATIAL)
-        ExoDarkNoiseEffect(settings.darkNoise) else null
+        ExoDarkNoiseEffect(settings) else null
     val quality: ExoAndroidQualityEffect? = if (plan == ExoPictureGraphPlan.QUALITY || plan == ExoPictureGraphPlan.QUALITY_SPATIAL)
         ExoAndroidQualityEffect(requireNotNull(androidQualityMode(settings.libraryShaderId)), outputSize) else null
     val identity = ExoPictureGraphIdentity(plan, quality?.mode, quality?.graphOutputSize)
