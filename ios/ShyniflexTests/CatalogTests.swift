@@ -19,6 +19,24 @@ final class CatalogTests: XCTestCase {
         return ShyniClient(session: session, configuration: configuration)
     }
 
+    @MainActor
+    func testHomePreservesServerIdentityAndStartChoice() async throws {
+        let browser = BrowserStore(client: client())
+        await browser.refresh()
+        XCTAssertFalse(browser.loading)
+        XCTAssertNil(browser.failure)
+        XCTAssertEqual(browser.rows[8]?.first?.title, "영화")
+        XCTAssertEqual(browser.rows[9]?.first?.type, "show")
+        XCTAssertEqual(browser.continuing.map(\.id), [24, 26])
+        let card = try XCTUnwrap(browser.continuing.first)
+        browser.play(card)
+        XCTAssertEqual(browser.player?.startMS, 65_000)
+        XCTAssertEqual(browser.player?.item.partID, 91)
+        browser.player = nil
+        browser.play(card, beginning: true)
+        XCTAssertEqual(browser.player?.startMS, 0)
+    }
+
     func testNormalizesOnlyHTTPSOriginsAndBlocksUntrustedArtwork() async throws {
         let base = try ShyniClient.normalizedServer("  \(host)/\n")
         XCTAssertEqual(base.absoluteString, host)
@@ -80,11 +98,11 @@ final class CatalogTests: XCTestCase {
         let libraries = try await service.libraries()
         XCTAssertEqual(libraries.map(\.type), ["movie", "tv"])
         let recent = try await service.recent(libraries[0], limit: 1)
-        XCTAssertEqual(recent.map(\.resumeMS), [77_383])
+        XCTAssertEqual(recent.map(\.resumeMS), [75_500])
         let detail = try await service.detail(recent[0])
         XCTAssertEqual(detail.viewItemID, 514)
         XCTAssertEqual(detail.summary, "작품 설명")
-        XCTAssertEqual(detail.durationMS, 3_278_000)
+        XCTAssertEqual(detail.durationMS, 3_600_000)
         let continuing = try await service.continueWatching()
         XCTAssertEqual(continuing.map(\.id), [24, 26])
         XCTAssertEqual(continuing.first?.displayTitle, "시리즈")
@@ -219,13 +237,15 @@ private final class CatalogFixture: URLProtocol {
             reply(#"[{"id":8,"name":"영화","type":"movies"},{"id":9,"name":"드라마","type":"shows"},{"id":10,"type":"book"},{"id":11,"type":"tv","remote":true},{"id":12,"type":"tv","spoiler_enabled":true}]"#)
         case "/continue-watching":
             XCTAssertEqual(parameter("limit"), "30")
-            reply(#"{"items":[{"id":99,"metadata_item_id":24,"library_view_id":9,"view_item_id":501,"item_type":"episode","season_number":1,"episode_number":1,"poster_url":"/poster","thumb_url":"/still","show_title":"시리즈","part_id":91},{"id":25,"library_view_id":9,"remote":true},{"id":26,"library_view_id":9,"item_type":"episode","position_ms":0},{"id":27,"library_view_id":9,"completed":true}]}"#)
+            reply(#"{"items":[{"id":99,"metadata_item_id":24,"library_view_id":9,"view_item_id":501,"item_type":"episode","season_number":1,"episode_number":1,"poster_url":"/poster","thumb_url":"/still","show_title":"시리즈","part_id":91,"position_ms":65000},{"id":25,"library_view_id":9,"remote":true},{"id":26,"library_view_id":9,"item_type":"episode","position_ms":0},{"id":27,"library_view_id":9,"completed":true}]}"#)
+        case "/libraries/9/shows":
+            reply(#"[{"id":15,"title":"시리즈","view_item_id":515}]"#)
         case "/libraries/8/movies":
             XCTAssertEqual(parameter("sort"), "added")
             reply(#"[{"id":14,"title":"영화","view_item_id":514},{"id":15,"title":"다른 영화"}]"#)
         case "/libraries/8/movies/14":
             XCTAssertEqual(parameter("fields"), "full")
-            reply(#"{"id":14,"summary":"작품 설명","duration_sec":3278}"#)
+            reply(#"{"id":14,"summary":"작품 설명","duration_sec":3600}"#)
         case "/libraries/9/shows/15/seasons":
             XCTAssertEqual(parameter("platform"), "mobile")
             reply(#"[{"id":40,"logical_season_no":1}]"#)
@@ -242,7 +262,7 @@ private final class CatalogFixture: URLProtocol {
             if device == "files" {
                 reply(#"{"14":{"position_ms":5000,"part_id":94},"15":{"position_ms":8000,"part_id":95},"16":{"position_ms":9000,"library_view_id":55}}"#)
             } else if parameter("library_view_id") == "8" {
-                reply(#"{"14":{"position_ms":77383}}"#)
+                reply(#"{"14":{"position_ms":75500}}"#)
             } else if parameter("item_ids") == "101" {
                 reply(#"{"items":[{"metadata_item_id":101,"completed":true,"position_ms":1240}]}"#)
             } else {

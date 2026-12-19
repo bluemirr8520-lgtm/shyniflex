@@ -3,16 +3,16 @@ import XCTest
 
 final class PlayerTests: XCTestCase {
     func testEventPlaylistUsesAbsoluteTimeAndSkipsDoNotCountAsViewing() {
-        var clock = PlaybackClock(startMS: 77_383, durationMS: 3_278_000, offsetMS: 77_383)
+        var clock = PlaybackClock(startMS: 75_500, durationMS: 3_600_000, offsetMS: 75_500)
         clock.observe(seconds: 0, playing: true, now: 1)
         clock.observe(seconds: 2, playing: true, now: 2)
-        XCTAssertEqual(clock.positionMS, 79_383)
+        XCTAssertEqual(clock.positionMS, 77_500)
         XCTAssertEqual(clock.watchedMS, 1000) // Two seconds of video at 2x speed.
         clock.discontinuity(to: 240_000)
-        clock.observe(seconds: 162.617, playing: false, now: 10)
+        clock.observe(seconds: 164.5, playing: false, now: 10)
         XCTAssertEqual(clock.positionMS, 240_000)
-        clock.observe(seconds: 162.617, playing: true, now: 12)
-        clock.observe(seconds: 162.617, playing: false, now: 13)
+        clock.observe(seconds: 164.5, playing: true, now: 12)
+        clock.observe(seconds: 164.5, playing: false, now: 13)
         XCTAssertEqual(clock.watchedMS, 1000)
         XCTAssertFalse(clock.completed)
     }

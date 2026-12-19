@@ -7,20 +7,23 @@ derived="$output/DerivedData"
 project=(-project Shyniflex.xcodeproj -scheme Shyniflex -derivedDataPath "$derived")
 xcodebuild -version
 plutil -lint Info.plist Shyniflex/PrivacyInfo.xcprivacy
-# Choose available simulators by runtime instead of hard-coding a runner image model.
+# Prefer the installed SDK over a newer runtime meant for another Xcode.
+sdk="$(xcrun --sdk iphonesimulator --show-sdk-version)"
 simulator() {
     xcrun simctl list devices available -j | python3 -c '
 import sys, json
 devices = json.load(sys.stdin)["devices"]
 keys = sorted((k for k in devices if ".iOS-" in k), key=lambda k: tuple(map(int,k.split(".iOS-")[1].split("-"))), reverse=True)
+preferred="com.apple.CoreSimulator.SimRuntime.iOS-"+sys.argv[2].replace(".","-")
+keys.sort(key=lambda key: key != preferred)
 matches = [d for key in keys for d in devices[key] if d.get("isAvailable") and d["name"].startswith(sys.argv[1])]
 if not matches: raise SystemExit("No simulator: " + sys.argv[1])
-print(matches[0]["udid"])' "$1"
+print(matches[0]["udid"])' "$1" "$sdk"
 }
 
 phone="$(simulator iPhone)"
 tablet="$(simulator iPad)"
-xcrun simctl boot "$phone" || xcrun simctl bootstatus "$phone" -b
+echo "Simulator SDK $sdk"
 xcodebuild "${project[@]}" -configuration Debug -destination "platform=iOS Simulator,id=$phone" \
     -parallel-testing-enabled NO -resultBundlePath "$output/Tests.xcresult" -quiet test
 xcrun xcresulttool get test-results summary --path "$output/Tests.xcresult" > "$output/tests.json"
@@ -47,6 +50,7 @@ test "$(plutil -extract CFBundleIdentifier raw -o - "$app/Info.plist")" = io.mir
 test "$(plutil -extract DTPlatformName raw -o - "$app/Info.plist")" = iphoneos
 xcrun lipo -verify_arch arm64 "$app/Shyniflex"
 test ! -e "$app/embedded.mobileprovision"
+test ! -e "$app/playback-sample.mp4"
 mkdir -p "$output/Payload"
 ditto "$app" "$output/Payload/Shyniflex.app"
 version="$(plutil -extract CFBundleShortVersionString raw -o - "$app/Info.plist")"

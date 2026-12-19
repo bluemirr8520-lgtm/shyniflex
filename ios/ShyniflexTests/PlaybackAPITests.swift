@@ -106,9 +106,9 @@ private final class PlaybackURLStub: URLProtocol {
                 XCTAssertEqual(body["part_id"] as? Int, 90)
                 XCTAssertEqual(body["view_item_id"] as? Int, 46)
                 XCTAssertEqual(body["playback_context_token"] as? String, "context+1")
-                XCTAssertEqual(body["position_ms"] as? Int, 77_383)
+                XCTAssertEqual(body["position_ms"] as? Int, 75_500)
                 XCTAssertEqual(body["duration_ms"] as? Int, 123_500)
-                XCTAssertEqual(body["watched_ms"] as? Int, 50_911)
+                XCTAssertEqual(body["watched_ms"] as? Int, 46_000)
                 XCTAssertEqual(body["decision"] as? String, "video_transcode")
                 XCTAssertEqual(body["delivery_mode"] as? String, "server_proxy")
                 XCTAssertEqual(body["completion_eligible"] as? Bool, false)
@@ -171,7 +171,7 @@ final class PlaybackAPITests: XCTestCase {
         let srt = try await client.subtitleText(direct)
         XCTAssertTrue(srt.contains("Hello"))
         await client.touch(stream)
-        try await client.report(stream, positionMS: 77_383, durationMS: 13_000, watchedMS: 50_911, state: "stopped")
+        try await client.report(stream, positionMS: 75_500, durationMS: 13_000, watchedMS: 46_000, state: "stopped")
         await client.stop(stream)
     }
 
@@ -187,7 +187,7 @@ final class PlaybackAPITests: XCTestCase {
         let client = try makeClient()
         let stream = try await client.prepare(item, quality: .original, startMS: 0)
         func report(_ position: Int, _ state: String) throws -> [String: Any] {
-            try client.progressReport(stream, positionMS: position, durationMS: 123_500, watchedMS: 50_911, state: state)
+            try client.progressReport(stream, positionMS: position, durationMS: 123_500, watchedMS: 46_000, state: state)
         }
         let before = try report(117_324, "completed_candidate")
         XCTAssertEqual(before["completion_eligible"] as? Bool, false)

@@ -110,7 +110,7 @@ private extension Dictionary where Key == String, Value == Any {
         item.episode = integer("episode_number") ?? (type == "episode" ? integer("index_") : nil) ?? previous?.episode
         item.durationMS = duration ?? previous?.durationMS ?? 0
         item.watched = watchedState ?? previous?.watched ?? false
-        item.resumeMS = item.watched ? 0 : max(0, integer("position_ms") ?? previous?.resumeMS ?? 0)
+        item.resumeMS = item.watched ? 0 : Swift.max(0, integer("position_ms") ?? previous?.resumeMS ?? 0)
         item.language = originalLanguage ?? previous?.language
         return item
     }
