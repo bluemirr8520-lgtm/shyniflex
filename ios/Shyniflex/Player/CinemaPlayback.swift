@@ -18,6 +18,7 @@ final class CinemaPlayback: ObservableObject {
     @Published private(set) var closing = false
     @Published private(set) var ready = false
     let captions = PlaybackCaptions()
+    let picture = PlaybackPicture()
 
     private var stream: Stream?
     private var resolvedItem: Media?
@@ -118,6 +119,7 @@ final class CinemaPlayback: ObservableObject {
         }
         let current = AVPlayerItem(url: source.url)
         player.replaceCurrentItem(with: current)
+        picture.attach(current, isHLS: source.transcodeID != nil)
         captions.attach(current, source: source, client: client)
     }
 
@@ -318,6 +320,7 @@ final class CinemaPlayback: ObservableObject {
         stream = nil
         awaitingSeek = false
         ready = false
+        picture.detach()
         captions.detach()
         player.currentItem?.cancelPendingSeeks()
         player.replaceCurrentItem(with: nil)

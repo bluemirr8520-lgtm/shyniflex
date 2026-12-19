@@ -57,6 +57,8 @@ struct PlayerScreen: View {
                 Color.black.ignoresSafeArea()
                 VideoCanvas(player: playback.player, fill: fill)
                     .ignoresSafeArea().allowsHitTesting(false)
+                HLSCorrection(picture: playback.picture, captions: playback.captions, fill: fill)
+                    .ignoresSafeArea().allowsHitTesting(false)
                 videoTap(width: area.size.width)
                 CaptionOverlay(model: playback.captions, raised: controls)
                     .allowsHitTesting(false)
@@ -81,6 +83,8 @@ struct PlayerScreen: View {
         .interactiveDismissDisabled()
         .sheet(isPresented: $settings) {
             PlaybackSettings(playback: playback, captions: playback.captions)
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
         }
         .task { await playback.run() }
         .task(id: activity) {
@@ -308,6 +312,7 @@ private struct PlaybackSettings: View {
                         }
                     }
                 }
+                PictureOptions(picture: playback.picture, showingEmbedded: captions.showingEmbedded)
                 if captions.spoken.count > 1 {
                     Section("음성") {
                         ForEach(captions.spoken.indices, id: \.self) { index in

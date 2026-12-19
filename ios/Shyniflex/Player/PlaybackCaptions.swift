@@ -9,6 +9,7 @@ final class PlaybackCaptions: ObservableObject {
 
     @Published private(set) var selection: Selection = .automatic
     @Published private(set) var embedded: [AVMediaSelectionOption] = []
+    @Published private(set) var showingEmbedded = false
     @Published private(set) var spoken: [AVMediaSelectionOption] = []
     @Published private(set) var selectedAudio: Int?
     @Published private(set) var external: [SubtitleSource] = []
@@ -115,11 +116,13 @@ final class PlaybackCaptions: ObservableObject {
         warning = nil
         loading = false
         activeSelection = target
+        showingEmbedded = false
         if let legible { item.select(nil, in: legible) }
         switch target {
         case .embedded(let index):
             if let legible, embedded.indices.contains(index) {
                 item.select(embedded[index], in: legible)
+                showingEmbedded = true
             } else {
                 choose(.automatic)
             }
@@ -173,6 +176,7 @@ final class PlaybackCaptions: ObservableObject {
         legible = nil
         audible = nil
         selectedAudio = nil
+        showingEmbedded = false
         embedded = []
         spoken = []
         external = []
