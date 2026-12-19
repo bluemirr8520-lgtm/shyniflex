@@ -261,7 +261,7 @@ class PlexIndividualFilePlaybackTest {
             val address = server.url("/").toString().trimEnd('/')
             try {
                 preferences.edit().putString("playback_engine", engine).putFloat("playback_speed", 1f)
-                    .remove("picture_settings_v1").putBoolean("picture_smooth_playback_migrated_v1", true)
+                    .remove("picture_settings_v1")
                     .putBoolean("continuous_playback", false).putBoolean("audio_passthrough", false).commit()
                 ActivityScenario.launch(PlexMainActivity::class.java).use { scenario ->
                     scenario.onActivity { ViewModelProvider(it)[PlexBrowseModel::class.java].connect(address, TOKEN) }

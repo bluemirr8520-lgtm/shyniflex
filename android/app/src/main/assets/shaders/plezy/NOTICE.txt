@@ -1,25 +1,4 @@
-Plezy 2.25.0-custom.27 video shaders
+PLEXMINI Android quality shaders
 
-PLEXMINI Android quality additions
-The android_quality/*.glsl files and quality_* catalog IDs are app-authored
-additions generated from AndroidQualityShaders.kt, not extracted Plezy assets.
-They implement bounded Catmull-Rom reconstruction, conservative luma detail,
-and low-threshold edge-preserving band smoothing with fixed ordered dithering.
+The app generates android_quality/*.glsl from AndroidQualityShaders.kt.
 The plezy/ ID prefix is retained only for existing catalog/settings compatibility.
-The provenance and hash below apply to NVScaler.glsl.
-
-NVScaler.glsl was extracted from the installed Android package
-com.edde746.plezy, version 2.25.0-custom.27 (160). The file matches the
-custom.27 integration source and includes its original license.
-
-Plezy custom Android release:
-https://github.com/bluemirr8520-lgtm/plezy-custom-updates/releases/tag/2.25.0-custom.27
-Official Plezy base:
-https://github.com/edde746/plezy/tree/c30493435ca98e7f521b89ecd8d096484d237c57
-
-NVIDIA Image Scaling v1.0.2: Copyright (c) 2022 NVIDIA CORPORATION & AFFILIATES.
-MPV port by agyild. MIT.
-https://github.com/agyild/NVIDIAImageScaling
-
-SHA-256 of the original distributed GLSL file
-408efdd1f7e14252aa5cae562f6f3930712b111109bda3b0d7d362e67cd529e3  nvscaler/NVScaler.glsl

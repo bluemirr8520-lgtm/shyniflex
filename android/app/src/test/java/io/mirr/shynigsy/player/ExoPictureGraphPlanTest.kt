@@ -4,7 +4,7 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class ExoPictureGraphPlanTest {
-    @Test fun neutralAndMpvOnlyShaderPreferencesDoNotInstallAnExoGraph() {
+    @Test fun neutralAndRetiredShaderPreferencesDoNotInstallAnExoGraph() {
         for (settings in listOf(PictureSettings(), PictureSettings(redTone = 20), PictureSettings(balanced = true),
             PictureSettings(libraryShaderId = "plezy/nvscaler"))) {
             val plan = exoPictureGraphPlan(settings)
@@ -41,7 +41,7 @@ class ExoPictureGraphPlanTest {
     }
 
     @Test fun sharpnessUpdatesTheSpatialPassWithoutRebuildingOrChangingContrast() {
-        for (id in listOf(null, "plezy/nvscaler", "plezy/quality_upscale", "plezy/quality_detail", "plezy/quality_deband")) {
+        for (id in listOf(null, "plezy/quality_upscale", "plezy/quality_detail", "plezy/quality_deband")) {
             val initial = PictureSettings(libraryShaderId = id, sharpness = 1)
             val pipeline = ExoPicturePipeline(initial, exoPictureGraphPlan(initial))
             val spatial = requireNotNull(pipeline.noise)
@@ -104,12 +104,12 @@ class ExoPictureGraphPlanTest {
     }
 
     @Test fun temporaryBypassDoesNotOverwriteTheUsersSavedChoices() {
-        val requested = PictureSettings(12, 5, 7, libraryShaderId = "plezy/nvscaler", darkNoise = 2, balanced = true)
+        val requested = PictureSettings(12, 5, 7, libraryShaderId = "plezy/quality_detail", darkNoise = 2, balanced = true)
         val saved = encodePictureSettings(requested)
         val pipeline = ExoPicturePipeline(requested, exoPictureGraphPlan(requested, bypassed = true))
         assertTrue(pipeline.effects.isEmpty())
         assertEquals(saved, encodePictureSettings(requested))
-        assertEquals(ExoPictureGraphPlan.SPATIAL, exoPictureGraphPlan(requested))
+        assertEquals(ExoPictureGraphPlan.QUALITY_SPATIAL, exoPictureGraphPlan(requested))
     }
 
     @Test fun androidQualityShadersInstallExactlyOneQualityPassAndKeepColorSlidersLive() {
@@ -125,7 +125,7 @@ class ExoPictureGraphPlanTest {
             assertNull(pipeline.noise)
             assertEquals(exoPictureGraphIdentity(selected), pipeline.identity)
             for (adjusted in listOf(selected.copy(brightness = 10), selected.copy(contrast = -12),
-                    selected.copy(saturation = 15), selected.copy(shaderRealtime = false))) {
+                    selected.copy(saturation = 15))) {
                 assertEquals(pipeline.identity, exoPictureGraphIdentity(adjusted))
                 color.update(adjusted)
                 assertSame(quality, pipeline.effects.first())
@@ -138,7 +138,7 @@ class ExoPictureGraphPlanTest {
         }
     }
 
-    @Test fun qualityModeChangesRequireANewEffectButMpvOnlyChoicesDoNot() {
+    @Test fun qualityModeChangesRequireANewEffectButRetiredChoicesDoNot() {
         val modes = listOf("plezy/quality_upscale", "plezy/quality_detail", "plezy/quality_deband")
         for (noise in listOf(0, 1)) {
             val identities = modes.map { exoPictureGraphIdentity(PictureSettings(libraryShaderId = it, darkNoise = noise)) }
@@ -157,7 +157,7 @@ class ExoPictureGraphPlanTest {
         val upscale = PictureSettings(libraryShaderId = "plezy/quality_upscale")
         assertNotEquals(exoPictureGraphIdentity(upscale, outputSize = smallDisplay),
             exoPictureGraphIdentity(upscale, outputSize = largeDisplay))
-        for (id in listOf(null, "plezy/quality_detail", "plezy/quality_deband", "plezy/nvscaler")) {
+        for (id in listOf(null, "plezy/quality_detail", "plezy/quality_deband")) {
             val settings = PictureSettings(brightness = 8, libraryShaderId = id)
             assertEquals(exoPictureGraphIdentity(settings, outputSize = smallDisplay),
                 exoPictureGraphIdentity(settings, outputSize = largeDisplay))

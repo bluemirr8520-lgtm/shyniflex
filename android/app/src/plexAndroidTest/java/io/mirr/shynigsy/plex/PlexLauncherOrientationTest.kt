@@ -76,7 +76,7 @@ class PlexLauncherOrientationTest {
             try {
                 assertTrue(instrumentation.uiAutomation.setRotation(UiAutomation.ROTATION_FREEZE_0))
                 preferences.edit().putString("playback_engine", "mpv").putFloat("playback_speed", 1f)
-                    .remove("picture_settings_v1").putBoolean("picture_smooth_playback_migrated_v1", true)
+                    .remove("picture_settings_v1")
                     .putBoolean("continuous_playback", false).putBoolean("audio_passthrough", false).commit()
                 ActivityScenario.launch(PlexMainActivity::class.java).use { scenario ->
                     waitFor("Launcher starts portrait") {

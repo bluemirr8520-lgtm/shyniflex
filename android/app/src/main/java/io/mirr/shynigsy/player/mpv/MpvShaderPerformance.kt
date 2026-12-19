@@ -2,42 +2,9 @@ package io.mirr.shynigsy.player.mpv
 
 /** The render target may be letterboxed. Use the video scale, not the window's total pixel count. */
 internal data class ShaderFrameSize(val width: Int, val height: Int, val outputWidth: Int, val outputHeight: Int) {
-    /** Every pass of these families is conditional on upscaling. Avoid loading inactive shaders. */
+    /** The Android upscaler requires enough space to enlarge both axes at the same scale. */
     fun allPassesInactive(id: String?, mayCropOrZoom: Boolean): Boolean {
         if (mayCropOrZoom || minOf(width, height, outputWidth, outputHeight) <= 0) return false
-        if (id == "plezy/quality_upscale") return outputWidth <= width || outputHeight <= height
-        return id == PLEZY_NVSCALER_ID && outputWidth <= width && outputHeight <= height
+        return id == "plezy/quality_upscale" && (outputWidth <= width || outputHeight <= height)
     }
-
-    fun realtimeCandidate(id: String, mayCropOrZoom: Boolean = false): Boolean {
-        if (minOf(width, height, outputWidth, outputHeight) <= 0 || allPassesInactive(id, mayCropOrZoom)) return false
-        return id == PLEZY_NVSCALER_ID
-    }
-}
-
-/** Choose before reading/compiling the heavy assets. Neither elapsed time nor frame drops
- * can switch modes later: optimization is stable, and an explicit original choice stays exact. */
-internal fun shouldUseRealtimeShader(id: String?, size: ShaderFrameSize, enabled: Boolean,
-    mayCropOrZoom: Boolean = false): Boolean = enabled && id != null && size.realtimeCandidate(id, mayCropOrZoom)
-
-/** Bound the number of reads to five per source pixel. mpv scales the result once to the display.
- * Adjusting only luminance preserves the original chroma and leaves flat areas unchanged. */
-internal fun realtimeShaderSource(id: String): String {
-    require(id == PLEZY_NVSCALER_ID)
-    return """//!HOOK MAIN
-        |//!BIND HOOKED
-        |//!DESC Android realtime luminance detail
-        |float lum(vec3 rgb) { return dot(rgb, vec3(0.2126, 0.7152, 0.0722)); }
-        |vec4 hook() {
-        |    vec4 c = HOOKED_tex(HOOKED_pos);
-        |    float y = lum(c.rgb);
-        |    float l = lum(HOOKED_texOff(vec2(-1.0, 0.0)).rgb);
-        |    float r = lum(HOOKED_texOff(vec2( 1.0, 0.0)).rgb);
-        |    float u = lum(HOOKED_texOff(vec2(0.0, -1.0)).rgb);
-        |    float d = lum(HOOKED_texOff(vec2(0.0,  1.0)).rgb);
-        |    float delta = y - 0.25 * (l + r + u + d);
-        |    float adjust = clamp(0.32 * delta, -0.04, 0.04);
-        |    return vec4(clamp(c.rgb + vec3(adjust), 0.0, 1.0), c.a);
-        |}
-    """.trimMargin()
 }

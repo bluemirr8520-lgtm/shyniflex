@@ -18,8 +18,8 @@ class PictureSettingsTest {
     }
 
     @Test fun sharpnessIsIndependentBoundedAndIncludedInBothStorageFormats() {
-        val adjusted = PictureSettings(4, 11, -6, libraryShaderId = "plezy/nvscaler", darkNoise = 2,
-            shaderRealtime = false, sharpness = 40)
+        val adjusted = PictureSettings(4, 11, -6, libraryShaderId = "plezy/quality_detail", darkNoise = 2,
+            sharpness = 40)
         assertEquals(adjusted, decodePictureSettings(encodePictureSettings(adjusted)))
         assertEquals(PictureSettings(4, 11, -6, sharpness = 40), adjusted.colorsOnly())
         assertEquals(0, adjusted.copy(sharpness = -4).normalized().sharpness)
@@ -32,19 +32,18 @@ class PictureSettingsTest {
         assertTrue(looks.all { it.settings == it.settings.normalized() })
     }
 
-    @Test fun realtimeShaderModeDefaultsOnForLegacyValuesAndRoundTripsOnlyWithCurrentSettings() {
-        val original = PictureSettings(4, 2, -3, libraryShaderId = "plezy/nvscaler", darkNoise = 2,
-            shaderRealtime = false)
-        assertEquals(original, decodePictureSettings(encodePictureSettings(original)))
-        val legacy = JSONObject(encodePictureSettings(original)).apply { remove("shaderRealtime") }
-        assertEquals(original.copy(shaderRealtime = true), decodePictureSettings(legacy.toString()))
-        assertEquals(PictureSettings(4, 2, -3), original.colorsOnly())
-        assertTrue(PictureSettings(shaderRealtime = false).isNeutral)
+    @Test fun retiredShaderModeIsIgnoredAndNeverWrittenBack() {
+        val original = PictureSettings(4, 2, -3, libraryShaderId = "plezy/quality_detail", darkNoise = 2)
+        val encoded = JSONObject(encodePictureSettings(original))
+        assertFalse(encoded.has("shaderRealtime"))
+        for (flag in listOf(true, false, "false", 0, JSONObject.NULL)) {
+            assertEquals(original, decodePictureSettings(encoded.put("shaderRealtime", flag).toString()))
+        }
     }
 
     @Test fun retiredBalancedFlagIsIgnoredWithoutDiscardingManualValuesShaderOrNoise() {
-        val expected = PictureSettings(4, 3, -8, libraryShaderId = "plezy/nvscaler", redTone = -8,
-            darkNoise = 2, shaderRealtime = false)
+        val expected = PictureSettings(4, 3, -8, libraryShaderId = "plezy/quality_detail", redTone = -8,
+            darkNoise = 2)
         val legacy = JSONObject(encodePictureSettings(expected))
         for (flag in listOf<Any>(true, false, "true", 1, JSONObject.NULL)) {
             assertEquals(expected, decodePictureSettings(legacy.put("balanced", flag).toString()))
@@ -92,7 +91,7 @@ class PictureSettingsTest {
     }
 
     @Test fun darkNoiseIsOptionalPersistedAndIndependentFromTheShader() {
-        val selected = PictureSettings(libraryShaderId = "plezy/nvscaler", darkNoise = 2)
+        val selected = PictureSettings(libraryShaderId = "plezy/quality_detail", darkNoise = 2)
         assertEquals(selected, decodePictureSettings(encodePictureSettings(selected)))
         assertFalse(selected.isNeutral)
         assertTrue(selected.colorsOnly().isNeutral)
@@ -103,7 +102,7 @@ class PictureSettingsTest {
     @Test fun noiseAloneNeverRequestsExoPictureRouting() {
         assertFalse(PictureSettings(darkNoise = 2).requiresExoPictureHandling)
         assertTrue(PictureSettings(darkNoise = 2, brightness = 1).requiresExoPictureHandling)
-        assertTrue(PictureSettings(darkNoise = 2, libraryShaderId = "plezy/nvscaler").requiresExoPictureHandling)
+        assertTrue(PictureSettings(darkNoise = 2, libraryShaderId = "plezy/quality_detail").requiresExoPictureHandling)
     }
     private fun id(number: Int) = "custom_00000000-0000-0000-0000-${number.toString().padStart(12, '0')}"
     private fun preset(number: Int, name: String = "설정 $number", settings: PictureSettings = PictureSettings(number, -number, 10)) =
@@ -141,28 +140,31 @@ class PictureSettingsTest {
     @Test fun catalogIncludesOnlyAvailableShadersAndExcludesRetiredAssets() {
         val root = java.io.File("src/main/assets")
         val catalog = BundledShaderCatalog.parse(root.resolve("shaders/plezy/catalog.json").readText())
-        assertEquals(listOf(3, 1), catalog.groups.map { it.entries.size })
-        assertEquals(listOf("plezy/quality_upscale", "plezy/quality_detail", "plezy/quality_deband", "plezy/nvscaler"),
+        assertEquals(listOf(3), catalog.groups.map { it.entries.size })
+        assertEquals(listOf("plezy/quality_upscale", "plezy/quality_detail", "plezy/quality_deband"),
             catalog.groups.flatMap { group -> group.entries.map { it.id } })
         for (shader in catalog.groups.flatMap { it.entries }) {
             assertEquals(shader, catalog.find(shader.id))
             assertTrue(shader.descriptionKo.any { it in '가'..'힣' })
             for (path in shader.assetPaths) assertTrue(path, root.resolve(path).isFile)
         }
-        assertEquals("shaders/plezy/nvscaler/NVScaler.glsl", catalog.find("plezy/nvscaler")!!.assetPaths.single())
+        assertNull(catalog.find("plezy/nvscaler"))
+        assertFalse(root.resolve("shaders/plezy/nvscaler").walk().any { it.isFile })
         assertNull(catalog.find("plezy/anime4k_fast_modeAA"))
         assertFalse(root.resolve("shaders/plezy/anime4k").walk().any { it.isFile })
         assertFalse(root.resolve("shaders/plezy/artcnn").walk().any { it.isFile })
     }
 
     @Test fun removedShaderDoesNotRequestPlaybackEffectsAfterRestore() {
-        val old = PictureSettings(libraryShaderId = "plezy/artcnn_c4f32_dn", shaderRealtime = false)
-        val restored = decodePictureSettings(JSONObject(encodePictureSettings(old))
-            .put("libraryShaderId", old.libraryShaderId).toString())
-        assertEquals(PictureSettings(shaderRealtime = false), restored)
-        assertTrue(restored.isNeutral)
-        assertFalse(restored.requiresExoPictureHandling)
-        assertFalse(JSONObject(encodePictureSettings(old)).has("libraryShaderId"))
+        for (id in listOf("plezy/artcnn_c4f32_dn", "plezy/nvscaler")) {
+            val old = PictureSettings(libraryShaderId = id)
+            val encoded = JSONObject(encodePictureSettings(old))
+            assertFalse(encoded.has("libraryShaderId"))
+            val restored = decodePictureSettings(encoded.put("libraryShaderId", id).put("shaderRealtime", false).toString())
+            assertEquals(PictureSettings(), restored)
+            assertTrue(restored.isNeutral)
+            assertFalse(restored.requiresExoPictureHandling)
+        }
     }
 
     @Test fun builtInsOfferOneNeutralResetAndFourDistinctVideoLooks() {

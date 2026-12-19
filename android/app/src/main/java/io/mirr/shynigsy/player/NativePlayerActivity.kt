@@ -240,7 +240,6 @@ class NativePlayerActivity : AppCompatActivity() {
     private var manualExoProbePending = false
     private var exoSubtitleUnavailable: String? = null
     private var exoNativeDefaultChecked = false
-    private var exoLibraryShaderNotice: String? = null
     private var manualNativeTextProbePending = false
     private var manualExoInUse = false
     private var manualExoSourceHasAudio = false
@@ -503,7 +502,6 @@ class NativePlayerActivity : AppCompatActivity() {
         }
         savedInstanceState?.getStringArrayList("watchedReached")?.let { watchedReached.addAll(it) }
         val settings = getSharedPreferences("gsy_settings", MODE_PRIVATE)
-        pictureStore.migrateSmoothPlaybackOnce()
         pictureSettings = pictureStore.readCurrent()
         colorSettings = colorStore.read()
         if (pictureSettings.libraryShaderId?.let { BundledShaderCatalog.from(this).find(it) == null } == true) {
@@ -1428,9 +1426,6 @@ class NativePlayerActivity : AppCompatActivity() {
         applyNativeSubtitleOffset()
         playerTransportSpec = spec
         if (created is MpvPlayer) {
-            created.onShaderPerformanceModeChanged = { lightweight ->
-                if (player === created) pictureDialog?.setRealtimeShader(lightweight)
-            }
             created.onLibraryShaderUnavailable = { id ->
                 if (player === created && pictureSettings.libraryShaderId == id) {
                     pictureSettings = pictureSettings.copy(libraryShaderId = null)
@@ -3874,11 +3869,6 @@ class NativePlayerActivity : AppCompatActivity() {
             if (pictureSettings.darkNoise != 0) "어두운 화면 노이즈 감소" else null).joinToString(" · ")
     }
 
-    private fun pictureSupportNote(): String =
-        "HDR·Dolby Vision·보호된 영상은 보정 없이 재생합니다." +
-            if (player is ExoPlayer && pictureSettings.libraryShaderId == io.mirr.shynigsy.player.mpv.PLEZY_NVSCALER_ID)
-                " NVScaler는 MPV에서만 적용됩니다." else ""
-
     private fun showPictureSettings() {
         if (exiting || isFinishing || isDestroyed) return
         dismissColorConsistency()
@@ -3891,10 +3881,7 @@ class NativePlayerActivity : AppCompatActivity() {
                     pictureStore.writeCurrent(pictureSettings)
                     applyPictureToPlayer()
                 }
-            }, supportNote = ::pictureSupportNote).also {
-                it.setRealtimeShader((player as? MpvPlayer)?.usesRealtimeShader == true)
-                it.show()
-            }
+            }, supportNote = { "HDR·Dolby Vision·보호된 영상은 보정 없이 재생합니다." }).also { it.show() }
     }
 
     private fun dismissPictureSettings() {
@@ -3907,8 +3894,6 @@ class NativePlayerActivity : AppCompatActivity() {
         when (val active = player) {
             is MpvPlayer -> active.setPictureSettings(renderPictureSettings())
             is ExoPlayer -> {
-                if (pictureSettings.libraryShaderId == null || androidQualityMode(pictureSettings.libraryShaderId) != null)
-                    exoLibraryShaderNotice = null
                 val contentKey = subtitlePlaybackContentKey(spec)
                 if (exoPictureEffectsBypassed(contentKey, exoPictureBypassContent)) return
                 if (shouldCheckExoPictureRoute(renderPictureSettings(), exoPictureUnsupportedReason(active.currentTracks),
@@ -3989,25 +3974,15 @@ class NativePlayerActivity : AppCompatActivity() {
     }
 
     private fun handleUnsupportedExoPicture(active: ExoPlayer): Boolean {
-        val tracks = active.currentTracks
-        val reason = exoPictureUnsupportedReason(tracks)
-        if (reason != null) {
-            val key = subtitlePlaybackContentKey(spec)
-            if (exoPictureBypassContent != key) {
-                exoPictureBypassContent = key
-                toast(if (reason == ExoPictureUnsupportedReason.DRM) "보호된 영상은 보정 없이 재생합니다."
-                    else "HDR 영상은 보정 없이 원래 색상으로 재생합니다.")
-            }
-            if (exoPictureOwner === active) scheduleExoPictureRestart(active)
-            return exoPictureOwner === active
+        val reason = exoPictureUnsupportedReason(active.currentTracks) ?: return false
+        val key = subtitlePlaybackContentKey(spec)
+        if (exoPictureBypassContent != key) {
+            exoPictureBypassContent = key
+            toast(if (reason == ExoPictureUnsupportedReason.DRM) "보호된 영상은 보정 없이 재생합니다."
+                else "HDR 영상은 보정 없이 원래 색상으로 재생합니다.")
         }
-        if (pictureSettings.libraryShaderId == null || androidQualityMode(pictureSettings.libraryShaderId) != null ||
-            !tracks.isTypeSelected(C.TRACK_TYPE_VIDEO)) return false
-        if (exoLibraryShaderNotice != pictureSettings.libraryShaderId) {
-            exoLibraryShaderNotice = pictureSettings.libraryShaderId
-            toast("셰이더 모음은 MPV에서 지원합니다. 설정을 보존하고 ExoPlayer에서는 잠시 사용하지 않습니다.")
-        }
-        return false
+        if (exoPictureOwner === active) scheduleExoPictureRestart(active)
+        return exoPictureOwner === active
     }
 
     private fun handleExoPictureFailure(active: ExoPlayer) {

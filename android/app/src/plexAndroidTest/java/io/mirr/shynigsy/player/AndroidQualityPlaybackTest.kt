@@ -41,6 +41,7 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.abs
 import kotlin.concurrent.thread
+import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -54,7 +55,7 @@ class AndroidQualityPlaybackTest {
     @Test fun mpvQualityModesRenderAndKeepPausedPlayback() = checkModes("mpv")
     @Test fun exoQualityModesRenderAndKeepPausedPlayback() = checkModes("exo")
 
-    @Test fun firstNativeLaunchEnablesSmoothPlaybackButLaterOriginalChoiceIsRetained() {
+    @Test fun nativeLaunchDropsRetiredShaderAndPreservesColorsAndLaterValidSelection() {
         val context = instrumentation.targetContext
         assertTrue("Synthetic migration test requires the isolated QA app", context.packageName.endsWith(".spoilerqa"))
         assertFalse("Unlock the device first", (context.getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager).isKeyguardLocked)
@@ -63,20 +64,23 @@ class AndroidQualityPlaybackTest {
         val encrypted = context.getSharedPreferences("encrypted_sessions", Context.MODE_PRIVATE)
         val fixture = if (context.packageName.contains(".plex.")) QualityFixture(
             instrumentation.context.assets.open("media3/gesture-av.mp4").use { it.readBytes() }) else null
-        val server = fixture?.origin ?: "https://smooth-migration-test.invalid"
+        val server = fixture?.origin ?: "https://shader-migration-test.invalid"
         val previousSession = encrypted.getString(server, null)
         val previousServer = encrypted.getString("last_server", null)
         val sessions = SessionStore(context)
-        val clip = File.createTempFile("smooth-migration-", ".mp4", context.cacheDir)
-        val initial = PictureSettings(brightness = 6, contrast = 4, saturation = -5,
-            libraryShaderId = "plezy/nvscaler", shaderRealtime = false)
+        val clip = File.createTempFile("shader-migration-", ".mp4", context.cacheDir)
+        val initial = PictureSettings(brightness = 6, contrast = 4, saturation = -5)
+        val legacy = JSONObject(encodePictureSettings(initial))
+            .put("libraryShaderId", "plezy/nvscaler").put("shaderRealtime", false)
+        val shaderId = "plezy/quality_detail"
+        val selected = initial.copy(libraryShaderId = shaderId)
         try {
             instrumentation.context.assets.open("media3/gesture-av.mp4").use { source ->
                 clip.outputStream().use { target -> source.copyTo(target) }
             }
             preferences.edit().putString("playback_engine", "mpv").putFloat("playback_speed", 1f)
-                .putString("picture_settings_v1", encodePictureSettings(initial)).remove("picture_selected_preset_v1")
-                .putBoolean("picture_plezy_default_migrated_v1", true).remove("picture_smooth_playback_migrated_v1")
+                .putString("picture_settings_v1", legacy.toString()).remove("picture_selected_preset_v1")
+                .remove("picture_plezy_default_migrated_v1")
                 .putBoolean("continuous_playback", false).putBoolean("audio_passthrough", false)
                 .putInt("resize_mode", 0).putFloat("resize_scale", 1f).remove("color_consistency_v1").commit()
             sessions.save(server, "synthetic-migration-token", "합성 초기 설정 검사")
@@ -86,40 +90,41 @@ class AndroidQualityPlaybackTest {
                 decision = "direct_play", sourceItem = item, sourceContainer = "mp4", sourceVideoCodec = "h264",
                 sessionId = "synthetic-migration-session", subtitlesPending = false)
             val intent = Intent(context, NativePlayerActivity::class.java).putExtra("server", server).putExtra("spec", spec.toJson())
-            fun verify(scenario: ActivityScenario<NativePlayerActivity>, realtime: Boolean) {
-                await(scenario, "Native launch must use the requested original/light path and preserve the shader and colors") { activity ->
+            fun verify(scenario: ActivityScenario<NativePlayerActivity>, expected: PictureSettings) {
+                await(scenario, "MPV must preserve manual colors and load only the active shader") { activity ->
                     activity.window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                     val active = field<Player?>(activity, "player") as? MpvPlayer ?: return@await false
                     active.volume = 0f
                     if (active.playbackState != Player.STATE_READY || !field<Boolean>(activity, "playbackFirstFrameReported")) return@await false
                     active.pause()
-                    assertEquals(initial.copy(shaderRealtime = realtime), field<PictureSettings>(activity, "pictureSettings"))
-                    val expected = if (realtime) listOf(io.mirr.shynigsy.player.mpv.realtimeShaderSource(requireNotNull(initial.libraryShaderId)).toByteArray())
-                        else requireNotNull(BundledShaderCatalog.from(activity).find(initial.libraryShaderId)).assetPaths.map {
-                            activity.assets.open(it).use { source -> source.readBytes() }
-                        }
+                    assertEquals(expected, field<PictureSettings>(activity, "pictureSettings"))
                     val paths = MPVLib.getPropertyString("glsl-shaders").orEmpty().split(':').filter(String::isNotBlank)
-                    active.usesRealtimeShader == realtime && paths.size == expected.size && paths.zip(expected).all { (path, bytes) ->
-                        File(path).takeIf(File::isFile)?.readBytes()?.contentEquals(bytes) == true
-                    }
+                    val mode = androidQualityMode(expected.libraryShaderId)
+                    if (mode == null) paths.isEmpty()
+                    else paths.singleOrNull()?.let { path ->
+                        File(path).takeIf { it.isFile }?.readText()?.replace("\r\n", "\n") == androidQualityMpvShader(mode)
+                    } == true
                 }
                 assertVisibleFrame(scenario)
             }
             ActivityScenario.launchActivityForResult<NativePlayerActivity>(intent).use { first ->
-                verify(first, true)
-                assertTrue(preferences.getBoolean("picture_smooth_playback_migrated_v1", false))
-                assertEquals(initial.copy(shaderRealtime = true), decodePictureSettings(preferences.getString("picture_settings_v1", null)))
+                verify(first, initial)
+                val migrated = JSONObject(requireNotNull(preferences.getString("picture_settings_v1", null)))
+                assertFalse(migrated.has("libraryShaderId"))
+                assertFalse(migrated.has("shaderRealtime"))
+                assertEquals(initial, decodePictureSettings(migrated.toString()))
                 first.onActivity { activity ->
                     invoke(activity, "showPictureSettings")
                     val dialog = field<PictureSettingsDialog>(activity, "pictureDialog").dialog
-                    assertTrue(dialog.window!!.decorView.findViewWithTag<View>("picture-shader-realtime").performClick())
+                    assertTrue(dialog.window!!.decorView.findViewWithTag<View>("picture-library").performClick())
+                    assertTrue(dialog.window!!.decorView.findViewWithTag<View>(shaderId).performClick())
                     invoke(activity, "dismissPictureSettings")
                 }
-                verify(first, false)
+                verify(first, selected)
             }
-            assertEquals(initial, decodePictureSettings(preferences.getString("picture_settings_v1", null)))
-            ActivityScenario.launchActivityForResult<NativePlayerActivity>(intent).use { second -> verify(second, false) }
-            assertEquals(initial, decodePictureSettings(preferences.getString("picture_settings_v1", null)))
+            assertEquals(selected, decodePictureSettings(preferences.getString("picture_settings_v1", null)))
+            ActivityScenario.launchActivityForResult<NativePlayerActivity>(intent).use { second -> verify(second, selected) }
+            assertEquals(selected, decodePictureSettings(preferences.getString("picture_settings_v1", null)))
         } finally {
             sessions.clear(server)
             encrypted.edit().apply {
@@ -148,7 +153,7 @@ class AndroidQualityPlaybackTest {
             (context.getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager).isKeyguardLocked)
         val preferences = context.getSharedPreferences("gsy_settings", Context.MODE_PRIVATE)
         val keys = setOf("playback_engine", "playback_speed", "picture_settings_v1", "picture_selected_preset_v1",
-            "picture_plezy_default_migrated_v1", "picture_smooth_playback_migrated_v1", "resize_mode", "resize_scale", "subtitle_vertical",
+            "picture_plezy_default_migrated_v1", "resize_mode", "resize_scale", "subtitle_vertical",
             "audio_passthrough", "continuous_playback", "color_consistency_v1")
         val previous = keys.associateWith { preferences.all[it] }
         val encrypted = context.getSharedPreferences("encrypted_sessions", Context.MODE_PRIVATE)
@@ -167,7 +172,7 @@ class AndroidQualityPlaybackTest {
             }
             preferences.edit().putString("playback_engine", engine).putFloat("playback_speed", 1f)
                 .putString("picture_settings_v1", encodePictureSettings(initial)).remove("picture_selected_preset_v1")
-                .putBoolean("picture_plezy_default_migrated_v1", true).putBoolean("picture_smooth_playback_migrated_v1", true)
+                .putBoolean("picture_plezy_default_migrated_v1", true)
                 .putInt("resize_mode", 0).putFloat("resize_scale", 1f)
                 .putBoolean("subtitle_vertical", false).putBoolean("audio_passthrough", false)
                 .putBoolean("continuous_playback", false).remove("color_consistency_v1").commit()

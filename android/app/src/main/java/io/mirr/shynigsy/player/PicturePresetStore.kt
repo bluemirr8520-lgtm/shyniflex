@@ -11,32 +11,18 @@ private fun JSONObject.hasObsoleteShaderSelection(): Boolean {
 }
 
 internal class PicturePresetStore(private val preferences: SharedPreferences) {
-    /** Apply the chosen smooth-playback mode once, without rewriting any other saved fields. */
-    fun migrateSmoothPlaybackOnce() = synchronized(lock) {
-        if (preferences.all[SMOOTH_PLAYBACK_MIGRATED_KEY] == true) return@synchronized
-        val stored = preferences.all[CURRENT_KEY] as? String
-        val updated = stored?.let { raw -> runCatching {
-            val json = JSONObject(raw)
-            if (json.opt("shaderRealtime") == false && !json.hasObsoleteShaderSelection()) json.put("shaderRealtime", true).toString() else null
-        }.getOrNull() }
-        preferences.edit().apply {
-            if (updated != null) putString(CURRENT_KEY, updated)
-            // Consume this one-time choice even for missing/damaged data. A later repair or
-            // an explicit switch back to original shaders must not be overridden on reopen.
-            putBoolean(SMOOTH_PLAYBACK_MIGRATED_KEY, true)
-        }.apply()
-    }
-
     fun readCurrent(): PictureSettings = synchronized(lock) {
         val stored = preferences.all[CURRENT_KEY]
         if (stored == null) return@synchronized defaultAndroidPicture
         val raw = stored as? String
+        // Remove obsolete shader fields in place to preserve manual adjustments and unknown fields.
         val json = raw?.let { runCatching { JSONObject(it) }.getOrNull() }
-        if (json != null && json.hasObsoleteShaderSelection()) {
-            json.remove("libraryShaderId")
+        if (json != null && (json.hasObsoleteShaderSelection() || json.has("shaderRealtime"))) {
+            if (json.hasObsoleteShaderSelection()) json.remove("libraryShaderId")
+            json.remove("shaderRealtime")
             val migrated = json.toString()
             preferences.edit().putString(CURRENT_KEY, migrated)
-                .putBoolean(PLEZY_DEFAULT_MIGRATED_KEY, true).putBoolean(SMOOTH_PLAYBACK_MIGRATED_KEY, true).apply()
+                .putBoolean(PLEZY_DEFAULT_MIGRATED_KEY, true).apply()
             return@synchronized decodePictureSettings(migrated)
         }
         val current = decodePictureSettings(raw)
@@ -122,6 +108,7 @@ internal class PicturePresetStore(private val preferences: SharedPreferences) {
         const val PRESETS_KEY = "picture_presets_v1"
         const val SELECTED_KEY = "picture_selected_preset_v1"
         const val PLEZY_DEFAULT_MIGRATED_KEY = "picture_plezy_default_migrated_v1"
+        // Older releases also set this marker after saving an explicit playback preference.
         const val SMOOTH_PLAYBACK_MIGRATED_KEY = "picture_smooth_playback_migrated_v1"
         val lock = Any()
     }

@@ -20,8 +20,7 @@ import java.util.concurrent.Executors
 import java.util.concurrent.Future
 import java.util.concurrent.atomic.AtomicLong
 
-internal const val PLEZY_NVSCALER_ID = "plezy/nvscaler"
-internal const val MPV_SHADER_CACHE_DIR = "mpv-plezy-shaders-v2"
+internal const val MPV_SHADER_CACHE_DIR = "mpv-plezy-shaders-v3"
 internal enum class MpvShaderFailure { SHADER, TEXTURE_ALLOCATION }
 
 internal fun mpvShaderFailure(message: String): MpvShaderFailure? = when {
@@ -49,16 +48,9 @@ internal fun effectiveMpvPictureSettings(settings: PictureSettings, eligible: Bo
 internal fun mpvBalancedSdrApplies(requested: Boolean, eligible: Boolean, property: (String) -> String?): Boolean =
     requested && eligible && sdrRedTone(1, property) > 0
 
-/** Plezy skips NVScaler when decoded HDR colour information becomes available. Retain the requested
- * preset in preferences so a subsequent SDR title automatically restores it. */
-internal fun effectivePlezyShader(requested: String?, property: (String) -> String?): String? {
-    if (androidQualityMode(requested) != null) return requested.takeIf { sdrRedTone(1, property) > 0 }
-    if (requested != PLEZY_NVSCALER_ID) return requested
-    if (property("video-params/colormatrix")?.contains("bt.2020") == true ||
-        property("video-params/primaries")?.contains("bt.2020") == true) return null
-    val gamma = property("video-params/gamma").orEmpty()
-    return requested.takeUnless { "pq" in gamma || "hlg" in gamma }
-}
+/** Keep the saved selection while waiting for decoded SDR metadata. */
+internal fun effectivePlezyShader(requested: String?, property: (String) -> String?): String? =
+    requested?.takeIf { androidQualityMode(it) != null && sdrRedTone(1, property) > 0 }
 
 /** Require decoded SDR colour information before changing red. Metadata may arrive after FILE_LOADED. */
 internal fun sdrRedTone(requested: Int, property: (String) -> String?): Int {
@@ -156,12 +148,6 @@ internal class MpvShaderChain(
     private val deviceColorUnavailable: () -> Unit = {},
     private val worker: ExecutorService = Executors.newSingleThreadExecutor(),
 ) {
-    /** Set by the owning player once after libmpv initialization; absent on the legacy runtime. */
-    var nativeComputeStorage = false
-    private data class PreparedShader(val file: File, val nativeCompute: Boolean = false)
-    private val preparedLibrary = mutableMapOf<Pair<String, Boolean>, PreparedShader>()
-    private val compatibilityOnly = mutableSetOf<String>()
-    private var libraryUsesCompute = false
     private var installedLibraryGeneration = 0L
     private var library: List<File> = emptyList()
     private var tone: File? = null
@@ -180,7 +166,6 @@ internal class MpvShaderChain(
     private var omitTone = false
     private var applied: List<File> = emptyList()
     private var requested: String? = null
-    private var realtime = false
     private var generation = 0L
     private var appliedRevision = 0L
     private val renderingGeneration = AtomicLong()
@@ -191,7 +176,8 @@ internal class MpvShaderChain(
     private val gpu by lazy(LazyThreadSafetyMode.NONE, capabilities)
 
     fun discardPreviousShaderCache(filesDir: File) {
-        val oldLibraries = listOf("mpv-shader-library", "mpv-plezy-shaders").map { File(filesDir, it) }
+        val oldLibraries = listOf("mpv-shader-library", "mpv-plezy-shaders", "mpv-plezy-shaders-v2")
+            .map { File(filesDir, it) }
         val oldFilters = listOf("playback-denoise.glsl", "playback-denoise-1.glsl", "playback-denoise-2.glsl",
             "playback-denoise-3.glsl").map { File(filesDir, it) }
         if (oldLibraries.none { it.exists() } && oldFilters.none { it.exists() }) return
@@ -208,37 +194,25 @@ internal class MpvShaderChain(
         }
     }
 
-    fun select(id: String?, useRealtime: Boolean = false) {
-        if (closed || (requested == id && realtime == useRealtime)) return
+    fun select(id: String?) {
+        if (closed || requested == id) return
         requested = id
-        realtime = useRealtime
         omitTone = false
         omitSpatial = false
-        prepareLibrary()
-    }
-
-    private fun prepareLibrary() {
-        val id = requested
-        val useRealtime = realtime
         val request = ++generation
         pending?.cancel(true)
         if (id == null) {
             library = emptyList()
-            libraryUsesCompute = false
             installedLibraryGeneration = request
             apply()
             return
         }
-        val allowCompute = nativeComputeStorage && id !in compatibilityOnly
         // Keep the installed chain playing until its entire replacement is ready.
         pending = worker.submit {
             val files = try {
-                val original = lookup(id).also { require(it.isNotEmpty()) }
-                if (useRealtime) listOf(PreparedShader(extracted.getOrPut("realtime:$id") {
-                    store(realtimeShaderSource(id).toByteArray(Charsets.UTF_8))
-                })) else original.map { path ->
+                lookup(id).also { require(it.isNotEmpty()) }.map { path ->
                     if (Thread.currentThread().isInterrupted) throw InterruptedException()
-                    preparedLibrary.getOrPut(path to allowCompute) { extract(path, allowCompute) }
+                    extracted.getOrPut("asset:$path") { extract(path) }
                 }
             } catch (_: InterruptedException) {
                 return@submit
@@ -247,8 +221,7 @@ internal class MpvShaderChain(
             }
             post {
                 if (!closed && generation == request) {
-                    library = files.map { it.file }
-                    libraryUsesCompute = files.any { it.nativeCompute }
+                    library = files
                     installedLibraryGeneration = request
                     apply()
                     if (files.isEmpty()) unavailable(id)
@@ -377,19 +350,9 @@ internal class MpvShaderChain(
             val id = requested
             if (!closed && appliedRevision == ticket && generation == installedLibraryGeneration) {
                 if (failure == MpvShaderFailure.TEXTURE_ALLOCATION && library.isNotEmpty() && id != null) {
-                    // Avoid retrying a failed texture allocation with another shader implementation.
                     library = emptyList()
-                    libraryUsesCompute = false
                     apply()
                     unavailable(id)
-                } else if (libraryUsesCompute && id != null) {
-                    // A driver can reject a valid compute shader. Retry the same preset's
-                    // fragment implementation without changing the user's optimization setting.
-                    compatibilityOnly.add(id)
-                    library = emptyList()
-                    libraryUsesCompute = false
-                    apply()
-                    prepareLibrary()
                 } else if (!omitDeviceColor && deviceColor != null) {
                     // A GPU error must leave usable video, not retry the same calibration each frame.
                     omitDeviceColor = true
@@ -416,26 +379,17 @@ internal class MpvShaderChain(
         }
     }
 
-    private fun extract(path: String, allowCompute: Boolean): PreparedShader {
+    private fun extract(path: String): File {
         require(path.startsWith("shaders/plezy/") && path.endsWith(".glsl"))
         require(path.none { it == '\\' || it == ':' || it.isISOControl() })
         require(path.split('/').all { it.isNotBlank() && it != "." && it != ".." })
         val original = openAsset(path).use { it.readBytes() }
         require(original.isNotEmpty())
-        val raw = original.toString(Charsets.UTF_8)
-        val nvScaler = path == PLEZY_NVSCALER_ASSET
-        if (allowCompute && nvScaler && "//!COMPUTE " in raw && gpu.maxSharedMemoryBytes >= 21_776 &&
-            runCatching { gpu.checkRequirements(raw) }.isSuccess) {
-            val bytes = plezyComputeGles(path, raw) { asset -> openAsset(asset).use { it.readBytes() } }
-            return PreparedShader(store(bytes), nativeCompute = true)
-        }
-        val source = if (nvScaler) plezyNvScalerGles(raw) else raw
-        val bytes = if (source === raw) original else
-            ("// Android OpenGL ES adaptation, 2026-11-24. Original notices follow.\n" + source).toByteArray(Charsets.UTF_8)
+        val source = original.toString(Charsets.UTF_8)
         if (source.contains("//!COMPUTE") || source.contains("//!TEXTURE") || source.contains("#extension") || source.contains("textureGather")) {
             gpu.checkRequirements(source)
         }
-        return PreparedShader(store(bytes))
+        return store(original)
     }
 
     private fun store(bytes: ByteArray): File {
@@ -466,7 +420,6 @@ internal data class MpvShaderGpu(
     val maxTextureSize: Int = 0,
     val max3dTextureSize: Int = 0,
     val extensions: Set<String> = emptySet(),
-    val maxSharedMemoryBytes: Int = 0,
 ) {
     fun checkRequirements(source: String) {
         // A guarded texture gather has a normal sampling fallback.

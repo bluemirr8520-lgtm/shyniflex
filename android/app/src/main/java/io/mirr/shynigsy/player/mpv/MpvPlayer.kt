@@ -113,9 +113,6 @@ class MpvPlayer(
     private var appliedEqualizer: PictureSettings? = null
     private var nextSharpnessPreviewMs = 0L
     private val previewSharpness = Runnable { applyPictureSettings() }
-    var usesRealtimeShader: Boolean = false
-        private set
-    var onShaderPerformanceModeChanged: ((Boolean) -> Unit)? = null
     private val shaderChain = MpvShaderChain(
         directory = File(app.filesDir, MPV_SHADER_CACHE_DIR),
         lookup = { BundledShaderCatalog.from(app).find(it)?.assetPaths.orEmpty() },
@@ -123,7 +120,7 @@ class MpvPlayer(
         capabilities = { mpvShaderGpu },
         post = { action -> dispatch(action) },
         setPaths = ::setShaderPaths,
-        unavailable = ::handleUnavailableShader,
+        unavailable = { onLibraryShaderUnavailable?.invoke(it) },
         noiseUnavailable = { onDarkNoiseUnavailable?.invoke() },
         deviceColorUnavailable = { onDeviceColorUnavailable?.invoke() },
     )
@@ -275,7 +272,6 @@ class MpvPlayer(
             MPVLib.addLogObserver(shaderLogObserver)
             MPVLib.init()
             alive = true
-            shaderChain.nativeComputeStorage = MPVLib.getPropertyBoolean("android-gles-compute-storage") == true
             shaderChain.discardPreviousShaderCache(app.filesDir)
             observe("time-pos", MPVLib.MpvFormat.MPV_FORMAT_DOUBLE)
             observe("duration", MPVLib.MpvFormat.MPV_FORMAT_DOUBLE)
@@ -498,7 +494,6 @@ class MpvPlayer(
         released = true
         audioOutputMonitor.close()
         shaderChain.close()
-        onShaderPerformanceModeChanged = null
         onLibraryShaderUnavailable = null
         onDarkNoiseUnavailable = null
         onDeviceColorUnavailable = null
@@ -925,12 +920,7 @@ class MpvPlayer(
             (MPVLib.getPropertyInt("video-params/rotate") ?: 0) % 360 != 0
         val effective = id?.takeIf { minOf(size.width, size.height, size.outputWidth, size.outputHeight) > 0 &&
             !size.allPassesInactive(it, zoomed || rotatedQuality) }
-        val realtime = shouldUseRealtimeShader(effective, size, configuredPictureSettings.shaderRealtime, zoomed)
-        if (usesRealtimeShader != realtime) {
-            usesRealtimeShader = realtime
-            onShaderPerformanceModeChanged?.invoke(realtime)
-        }
-        shaderChain.select(effective, realtime)
+        shaderChain.select(effective)
         shaderChain.setRedTone(0)
         val noise = if (eligible) sdrDarkNoise(configuredPictureSettings.darkNoise, MPVLib::getPropertyString) else 0
         val balanced = mpvBalancedSdrApplies(configuredPictureSettings.balanced, eligible, MPVLib::getPropertyString)
@@ -938,11 +928,6 @@ class MpvPlayer(
         shaderChain.setSpatialEffects(noise, balanced, sharpness)
         shaderChain.setDeviceColor(effectiveMpvDeviceColor(configuredPictureSettings.deviceColor,
             eligible, item?.localConfiguration?.drmConfiguration != null, MPVLib::getPropertyString))
-    }
-
-    private fun handleUnavailableShader(id: String) {
-        // A failed light path must not silently reintroduce the expensive original.
-        onLibraryShaderUnavailable?.invoke(id)
     }
 
     private fun setShaderPaths(paths: List<File>) {

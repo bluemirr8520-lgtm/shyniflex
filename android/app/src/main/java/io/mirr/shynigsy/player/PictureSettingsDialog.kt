@@ -1,7 +1,6 @@
 package io.mirr.shynigsy.player
 
 import android.content.Context
-import android.content.res.ColorStateList
 import android.graphics.Color
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
@@ -26,7 +25,6 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import androidx.appcompat.app.AlertDialog
-import androidx.appcompat.widget.SwitchCompat
 import androidx.compose.ui.graphics.toArgb
 import io.mirr.shynigsy.ui.CinemaAppearancePreferences
 import io.mirr.shynigsy.ui.cinemaColorScheme
@@ -49,8 +47,6 @@ internal class PictureSettingsDialog(
     private var dismissed = false
     private var pageBack: (() -> Unit)? = null
     private val shaderCatalog by lazy { BundledShaderCatalog.from(context) }
-    private var realtimeShader = false
-    private var realtimeLabel: TextView? = null
     private var supportLabel: TextView? = null
     private var selectedPresetLabel: TextView? = null
     private val focusRows = mutableListOf<View>()
@@ -119,7 +115,6 @@ internal class PictureSettingsDialog(
         content.removeAllViews()
         focusRows.clear()
         supportLabel = null
-        realtimeLabel = null
         selectedPresetLabel = null
         scroll.scrollTo(0, 0)
         title?.let { content.addView(text(it, 16f).apply {
@@ -134,7 +129,6 @@ internal class PictureSettingsDialog(
     private fun showControls(focusTag: String = "picture-brightness") {
         value = current().normalized()
         beginPage("영상 보정", if (television) "좌우로 조절 · 위아래로 이동" else "조절한 값은 이 기기에 저장됩니다.")
-        addRealtimeLabel()
         selectedPresetLabel = text("", 12f, secondary = true).apply {
             tag = "picture-selected-preset"; setPadding(dp(4), 0, dp(4), dp(8))
             content.addView(this, matchWrap())
@@ -148,9 +142,6 @@ internal class PictureSettingsDialog(
         action("현재 설정 저장", "picture-save-current") { showNameEditor(null, value) }
         val selected = value.libraryShaderId?.let { shaderCatalog.find(it) }
         action(selected?.let { shaderLabel(it, "셰이더 · ${it.label}") } ?: "셰이더 · 끔", "picture-library") { showShaderLibrary() }
-        realtimeSwitch()
-        content.addView(text("NVScaler에서 실시간 최적화를 켜면 가벼운 보정을 적용합니다. Android 화질 개선에는 영향을 주지 않습니다.",
-            12f, secondary = true), matchWrap())
         action("어두운 화면 노이즈 · ${listOf("끔", "약하게", "강하게")[value.darkNoise]}", "picture-dark-noise") { showDarkNoise() }
         action("기본 설정 적용", "picture-optimized-default") {
             apply(defaultAndroidPicture, "builtin_original"); showControls("picture-optimized-default")
@@ -177,8 +168,7 @@ internal class PictureSettingsDialog(
     }
 
     private fun showShaderLibrary() {
-        beginPage("셰이더", "한 번에 하나를 적용합니다. Android 화질 개선은 MPV와 ExoPlayer에서, NVScaler는 MPV에서 지원합니다. HDR·Dolby Vision·보호된 영상에는 적용하지 않습니다.")
-        addRealtimeLabel()
+        beginPage("셰이더", "MPV와 ExoPlayer에서 한 번에 하나를 적용합니다. HDR·Dolby Vision·보호된 영상에는 적용하지 않습니다.")
         pageBack = { showControls("picture-library") }
         action(if (value.libraryShaderId == null) "✓ 끔" else "끔", "shader-off") {
             apply(value.copy(libraryShaderId = null), store.currentPreset(value)?.id)
@@ -358,8 +348,7 @@ internal class PictureSettingsDialog(
     }
 
     private fun applyColorPreset(preset: PicturePreset) {
-        apply(preset.settings.copy(libraryShaderId = value.libraryShaderId, darkNoise = value.darkNoise,
-            shaderRealtime = value.shaderRealtime), preset.id)
+        apply(preset.settings.copy(libraryShaderId = value.libraryShaderId, darkNoise = value.darkNoise), preset.id)
         showControls("picture-presets")
     }
 
@@ -380,20 +369,6 @@ internal class PictureSettingsDialog(
         selectedPresetLabel?.text = "현재 프리셋 · ${store.currentPreset(value)?.name ?: "사용자 조절"}"
     }
 
-    fun setRealtimeShader(enabled: Boolean) {
-        realtimeShader = enabled
-        realtimeLabel?.visibility = if (enabled) View.VISIBLE else View.GONE
-    }
-
-    private fun addRealtimeLabel() {
-        realtimeLabel = text("실시간 최적화 적용 중 · 원본 셰이더 대신 경량 보정으로 재생합니다.", 12f, secondary = true).apply {
-            tag = "picture-realtime-shader"
-            setPadding(dp(4), 0, dp(4), dp(8))
-            visibility = if (realtimeShader) View.VISIBLE else View.GONE
-            content.addView(this, matchWrap())
-        }
-    }
-
     private fun refreshSupportNote() {
         val note = supportNote()?.takeIf { it.isNotBlank() }
         supportLabel?.apply { text = note.orEmpty(); visibility = if (note == null) View.GONE else View.VISIBLE }
@@ -407,37 +382,6 @@ internal class PictureSettingsDialog(
             setPadding(dp(8), dp(4), dp(8), dp(4))
         }
         content.addView(view, LinearLayout.LayoutParams(-1, ViewGroup.LayoutParams.WRAP_CONTENT))
-        focusRows.add(view)
-    }
-
-    private fun realtimeSwitch() {
-        val view = SwitchCompat(context).apply {
-            id = View.generateViewId(); tag = "picture-shader-realtime"
-            text = "실시간 최적화"; textOn = "켬"; textOff = "끔"; showText = true
-            textSize = 13f; setTextColor(colors.onSurface.toArgb())
-            gravity = Gravity.CENTER_VERTICAL or Gravity.START
-            minHeight = dp(44); minimumHeight = dp(44)
-            setPadding(dp(8), dp(4), dp(8), dp(4))
-            switchPadding = dp(12); thumbTextPadding = dp(6)
-            trackTintList = ColorStateList(arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()),
-                intArrayOf(colors.primary.toArgb(), colors.onSurfaceVariant.copy(alpha = .45f).toArgb()))
-            isFocusable = true
-            isChecked = value.shaderRealtime
-            highlight(this)
-            setOnCheckedChangeListener { _, enabled ->
-                if (!dismissed && enabled != value.shaderRealtime)
-                    apply(value.copy(shaderRealtime = enabled), store.currentPreset(value)?.id)
-            }
-            setOnKeyListener { _, code, event ->
-                if (!television || code !in listOf(KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_DPAD_RIGHT)) false
-                else {
-                    if (!dismissed && event.action == KeyEvent.ACTION_DOWN && !event.isCanceled)
-                        isChecked = code == KeyEvent.KEYCODE_DPAD_RIGHT
-                    true
-                }
-            }
-        }
-        content.addView(view, matchWrap())
         focusRows.add(view)
     }
 

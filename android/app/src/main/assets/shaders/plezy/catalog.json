@@ -19,20 +19,7 @@
           "id": "quality_deband",
           "label": "색 띠 완화",
           "files": ["android_quality/deband.glsl"],
-          "descriptionKo": "SDR 영상의 작은 색 단계만 부드럽게 섞고 고정된 미세 디더를 더합니다. 강한 경계와 단색 영역은 유지합니다."
-        }
-      ]
-    },
-    {
-      "name": "NVIDIA Image Scaling",
-      "entries": [
-        {
-          "id": "nvscaler",
-          "label": "NVScaler",
-          "files": [
-            "nvscaler/NVScaler.glsl"
-          ],
-          "descriptionKo": "SDR 영상을 확대할 때 윤곽을 선명하게 합니다."
+          "descriptionKo": "하늘과 어두운 장면의 색 띠, 영상에 입힌 자막 주변의 잔노이즈를 줄입니다. 뚜렷한 윤곽과 단색은 유지합니다."
         }
       ]
     }

@@ -62,7 +62,7 @@ class MpvDeviceColorTest {
         assertTrue(mpvDirectHdrPictureNeutral(PictureSettings(sharpness = 50, deviceColor = cool)))
         assertFalse(mpvDirectHdrPictureNeutral(PictureSettings(brightness = 2, deviceColor = cool)))
         assertTrue(mpvDirectHdrPictureNeutral(PictureSettings(balanced = true, deviceColor = cool)))
-        assertFalse(mpvDirectHdrPictureNeutral(PictureSettings(libraryShaderId = "plezy/nvscaler", deviceColor = cool)))
+        assertFalse(mpvDirectHdrPictureNeutral(PictureSettings(libraryShaderId = "plezy/quality_detail", deviceColor = cool)))
     }
 
     @Test fun outputShaderUsesTheSharedAffineMatrixWithoutChangingAlphaGeometryOrLocale() {

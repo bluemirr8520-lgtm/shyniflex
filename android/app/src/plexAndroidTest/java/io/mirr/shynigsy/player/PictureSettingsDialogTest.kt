@@ -12,7 +12,6 @@ import android.view.WindowManager
 import android.widget.EditText
 import android.widget.TextView
 import androidx.activity.ComponentActivity
-import androidx.appcompat.widget.SwitchCompat
 import androidx.test.core.app.ActivityScenario
 import androidx.test.espresso.Espresso.onView
 import androidx.test.espresso.action.ViewActions.click as touchClick
@@ -49,6 +48,8 @@ class PictureSettingsDialogTest {
                 assertNull(decor.findViewWithTag<View>("picture-reset"))
                 assertNull(decor.findViewWithTag<View>("picture-hdr-style"))
                 assertNull(decor.findViewWithTag<View>("picture-balanced"))
+                assertNull(decor.findViewWithTag<View>("picture-shader-realtime"))
+                assertNull(decor.findViewWithTag<View>("picture-realtime-shader"))
                 assertNotNull(decor.findViewWithTag<View>("picture-optimized-default"))
                 helper.dismiss()
             }
@@ -85,69 +86,25 @@ class PictureSettingsDialogTest {
     }
 
     @Test fun retiredShaderReopensOffWithTheSelectedPresetAndManualOptionsIntact() {
-        val expected = PictureSettings(6, 3, -2, darkNoise = 1, shaderRealtime = false)
+        val expected = PictureSettings(6, 3, -2, darkNoise = 1)
         val preset = store.save("유지할 색상", expected)
         store.writeCurrent(expected)
         assertTrue(store.selectAppliedPreset(preset.id, expected))
         val legacy = org.json.JSONObject(encodePictureSettings(expected))
-            .put("libraryShaderId", "plezy/artcnn_c4f16_ds")
-        preferences.edit().putString("picture_settings_v1", legacy.toString())
-            .putBoolean("picture_smooth_playback_migrated_v1", true).apply()
+            .put("libraryShaderId", "plezy/nvscaler").put("shaderRealtime", false)
+        preferences.edit().putString("picture_settings_v1", legacy.toString()).apply()
         current = PicturePresetStore(preferences).readCurrent()
         assertEquals(expected, current)
         assertEquals(preset, store.currentPreset())
         show(television = false)
         scenario.onActivity {
             assertEquals("셰이더 · 끔", (view("picture-library") as TextView).text.toString())
-            assertFalse((view("picture-shader-realtime") as SwitchCompat).isChecked)
             assertTrue(applied.isEmpty())
         }
     }
 
-    @Test fun shaderOptimizationSwitchKeepsSelectedShaderColorsAndPresetAcrossReopen() {
-        current = PictureSettings(8, 2, -3, libraryShaderId = "plezy/nvscaler", darkNoise = 1)
-        val original = current
-        val saved = store.save("현재 색상", current)
-        store.writeCurrent(current)
-        store.selectAppliedPreset(saved.id, current)
-        show()
-        val originalControl = onMainView("picture-shader-realtime") as SwitchCompat
-        val originalWindow = helper.dialog.window
-        scenario.onActivity {
-            helper.setRealtimeShader(true)
-            assertTrue(originalControl.isChecked)
-            assertEquals("실시간 최적화", originalControl.text.toString())
-            assertEquals("켬", originalControl.textOn.toString())
-            assertEquals("끔", originalControl.textOff.toString())
-            assertTrue(originalControl.showText)
-            assertTrue(originalControl.requestFocus())
-        }
-        click("picture-shader-realtime")
-        scenario.onActivity {
-            assertEquals(original.copy(shaderRealtime = false), current)
-            assertEquals(saved, store.currentPreset())
-            assertFalse(originalControl.isChecked)
-            assertSame(originalControl, view("picture-shader-realtime"))
-            assertSame(originalWindow, helper.dialog.window)
-            assertTrue(originalControl.hasFocus())
-            helper.dismiss()
-            current = PicturePresetStore(preferences).readCurrent()
-        }
-        show()
-        scenario.onActivity { assertFalse((view("picture-shader-realtime") as SwitchCompat).isChecked) }
-        click("picture-shader-realtime")
-        scenario.onActivity {
-            assertEquals(original, current)
-            assertTrue((view("picture-shader-realtime") as SwitchCompat).isChecked)
-            assertEquals(saved, store.currentPreset())
-            helper.setRealtimeShader(true)
-            assertTrue(view("picture-realtime-shader").isShown)
-            assertTrue((view("picture-realtime-shader") as TextView).text.contains("원본 셰이더 대신 경량"))
-        }
-    }
-
     @Test fun optimizedDefaultRequiresExplicitActionAndKeepsSavedPresets() {
-        current = PictureSettings(20, -3, 10, libraryShaderId = "plezy/nvscaler", redTone = -8, darkNoise = 2)
+        current = PictureSettings(20, -3, 10, libraryShaderId = "plezy/quality_detail", redTone = -8, darkNoise = 2)
         val original = current
         val saved = store.save("사용자 설정", current)
         store.writeCurrent(current)
@@ -166,7 +123,7 @@ class PictureSettingsDialogTest {
     }
 
     @Test fun applyingSavedCustomLookRestoresItAfterDialogReopen() {
-        val saved = store.save("사용자 설정", PictureSettings(3, 4, -2, libraryShaderId = "plezy/nvscaler", darkNoise = 2))
+        val saved = store.save("사용자 설정", PictureSettings(3, 4, -2, libraryShaderId = "plezy/quality_detail", darkNoise = 2))
         show()
         click("picture-presets")
         click("picture-custom-${saved.id}")
@@ -182,80 +139,6 @@ class PictureSettingsDialogTest {
             assertEquals(saved.settings, current)
             assertEquals("현재 프리셋 · ${saved.name}", (view("picture-selected-preset") as TextView).text.toString())
             assertEquals(saved, PicturePresetStore(preferences).currentPreset())
-        }
-    }
-
-    @Test fun remoteOptimizationSwitchHandlesCenterAndDirectionalKeysWithoutReplacingTheRow() {
-        current = PictureSettings(8, 2, -3, libraryShaderId = "plezy/nvscaler", darkNoise = 1)
-        val original = current
-        store.writeCurrent(current)
-        show()
-        repeat(7) { press(KeyEvent.KEYCODE_DPAD_DOWN) }
-        val control = onMainView("picture-shader-realtime") as SwitchCompat
-        val originalWindow = helper.dialog.window
-        scenario.onActivity {
-            assertTrue(control.hasFocus())
-            assertTrue(control.isChecked)
-            assertTrue(applied.isEmpty())
-        }
-        press(KeyEvent.KEYCODE_DPAD_LEFT)
-        press(KeyEvent.KEYCODE_DPAD_LEFT)
-        scenario.onActivity {
-            assertFalse(control.isChecked)
-            assertEquals(listOf(original.copy(shaderRealtime = false)), applied)
-        }
-        press(KeyEvent.KEYCODE_DPAD_RIGHT)
-        press(KeyEvent.KEYCODE_DPAD_RIGHT)
-        scenario.onActivity {
-            assertTrue(control.isChecked)
-            assertEquals(listOf(original.copy(shaderRealtime = false), original), applied)
-        }
-        press(KeyEvent.KEYCODE_DPAD_CENTER)
-        scenario.onActivity {
-            assertFalse(control.isChecked)
-            assertEquals(original.copy(shaderRealtime = false), store.readCurrent())
-            assertEquals(3, applied.size)
-            assertSame(originalWindow, helper.dialog.window)
-            assertSame(control, view("picture-shader-realtime"))
-            assertTrue(control.hasFocus())
-        }
-        press(KeyEvent.KEYCODE_DPAD_DOWN)
-        scenario.onActivity { assertTrue(view("picture-dark-noise").hasFocus()) }
-        press(KeyEvent.KEYCODE_DPAD_UP)
-        scenario.onActivity {
-            assertTrue(control.hasFocus())
-            assertEquals(3, applied.size)
-            helper.dismiss()
-            current = PicturePresetStore(preferences).readCurrent()
-        }
-        show()
-        scenario.onActivity { assertFalse((view("picture-shader-realtime") as SwitchCompat).isChecked) }
-    }
-
-    @Test fun touchscreenOptimizationSwitchTogglesTheWholeRowAndPersistsAcrossReopen() {
-        current = PictureSettings(5, 2, 8, libraryShaderId = "plezy/nvscaler", darkNoise = 2)
-        val original = current
-        store.writeCurrent(current)
-        show(television = false)
-        val control = onMainView("picture-shader-realtime") as SwitchCompat
-        val originalWindow = helper.dialog.window
-        tap("picture-shader-realtime")
-        scenario.onActivity {
-            assertFalse(control.isChecked)
-            assertSame(control, view("picture-shader-realtime"))
-            assertSame(originalWindow, helper.dialog.window)
-            assertEquals(listOf(original.copy(shaderRealtime = false)), applied)
-            assertEquals(original.copy(shaderRealtime = false), store.readCurrent())
-            helper.dismiss()
-            current = PicturePresetStore(preferences).readCurrent()
-        }
-        show(television = false)
-        scenario.onActivity { assertFalse((view("picture-shader-realtime") as SwitchCompat).isChecked) }
-        tap("picture-shader-realtime")
-        scenario.onActivity {
-            assertTrue((view("picture-shader-realtime") as SwitchCompat).isChecked)
-            assertEquals(original, store.readCurrent())
-            assertEquals(listOf(original.copy(shaderRealtime = false), original), applied)
         }
     }
 
@@ -321,8 +204,6 @@ class PictureSettingsDialogTest {
         press(KeyEvent.KEYCODE_DPAD_DOWN)
         scenario.onActivity { assertTrue(view("picture-library").hasFocus()) }
         press(KeyEvent.KEYCODE_DPAD_DOWN)
-        scenario.onActivity { assertTrue(view("picture-shader-realtime").hasFocus()) }
-        press(KeyEvent.KEYCODE_DPAD_DOWN)
         scenario.onActivity { assertTrue(view("picture-dark-noise").hasFocus()) }
         press(KeyEvent.KEYCODE_DPAD_DOWN)
         scenario.onActivity { assertTrue(view("picture-optimized-default").hasFocus()) }
@@ -331,27 +212,27 @@ class PictureSettingsDialogTest {
     }
 
     @Test fun darkNoiseSelectionPreservesTheExistingShaderAndCanBeTurnedOff() {
-        current = PictureSettings(libraryShaderId = "plezy/nvscaler")
+        current = PictureSettings(libraryShaderId = "plezy/quality_detail")
         show()
         click("picture-dark-noise")
         click("picture-dark-noise-1")
         scenario.onActivity {
-            assertEquals("plezy/nvscaler", current.libraryShaderId)
+            assertEquals("plezy/quality_detail", current.libraryShaderId)
             assertEquals(1, store.readCurrent().darkNoise)
         }
         click("picture-dark-noise")
         click("picture-dark-noise-0")
-        scenario.onActivity { assertEquals(PictureSettings(libraryShaderId = "plezy/nvscaler"), current) }
+        scenario.onActivity { assertEquals(PictureSettings(libraryShaderId = "plezy/quality_detail"), current) }
     }
 
     @Test fun browsingTheLibraryAppliesOnlyTheConfirmedSelection() {
         show()
         click("picture-library")
-        val id = "plezy/nvscaler"
+        val id = "plezy/quality_detail"
         scenario.onActivity {
             assertTrue(applied.isEmpty())
             val labels = arrayListOf<View>()
-            for (family in listOf("Anime4K", "ArtCNN")) {
+            for (family in listOf("Anime4K", "ArtCNN", "NVScaler")) {
                 helper.dialog.window!!.decorView.findViewsWithText(labels, family, View.FIND_VIEWS_WITH_TEXT)
                 assertTrue("$family must be absent from the library menu", labels.isEmpty())
             }
@@ -361,8 +242,8 @@ class PictureSettingsDialogTest {
             assertEquals(id, store.readCurrent().libraryShaderId)
             assertTrue(view(id).hasFocus())
             val lines = (view(id) as TextView).text.lines()
-            assertEquals("✓ NVScaler", lines.first())
-            assertTrue(lines[1].contains("확대"))
+            assertEquals("✓ 윤곽 선명도", lines.first())
+            assertTrue(lines[1].contains("윤곽"))
             assertEquals("셰이더", (view("picture-page-title") as TextView).text.toString())
         }
         click("shader-off")
@@ -371,7 +252,7 @@ class PictureSettingsDialogTest {
 
     @Test fun touchscreenSelectsPlezyPresetsAndRestoresTheSavedSelection() {
         val baseline = PictureSettings(brightness = 5, saturation = 8)
-        val scaler = "plezy/nvscaler"
+        val upscale = "plezy/quality_upscale"
         val deband = "plezy/quality_deband"
         assertEquals(defaultAndroidPicture, store.readCurrent())
         current = baseline
@@ -384,8 +265,8 @@ class PictureSettingsDialogTest {
 
         tap("picture-library")
         scenario.onActivity { assertTrue(applied.isEmpty()) }
-        tap(scaler)
-        scenario.onActivity { assertEquals(listOf(baseline.copy(libraryShaderId = scaler)), applied) }
+        tap(upscale)
+        scenario.onActivity { assertEquals(listOf(baseline.copy(libraryShaderId = upscale)), applied) }
         tap(deband)
         scenario.onActivity {
             assertEquals(baseline.copy(libraryShaderId = deband), store.readCurrent())
@@ -408,13 +289,13 @@ class PictureSettingsDialogTest {
     }
 
     @Test fun colorPresetsPreserveTheSelectedPlezyShader() {
-        current = PictureSettings(libraryShaderId = "plezy/nvscaler")
+        current = PictureSettings(libraryShaderId = "plezy/quality_detail")
         show()
         click("picture-presets")
         click("picture-lg-lg_vivid")
         scenario.onActivity {
             val vivid = lgInspiredPicturePresets().single { it.id == "lg_vivid" }
-            assertEquals(vivid.settings.copy(libraryShaderId = "plezy/nvscaler"), current)
+            assertEquals(vivid.settings.copy(libraryShaderId = "plezy/quality_detail"), current)
             assertEquals(vivid, store.currentPreset())
         }
     }
@@ -608,15 +489,7 @@ class PictureSettingsDialogTest {
     }
 
     private fun click(tag: String) {
-        scenario.onActivity {
-            val control = view(tag)
-            if (control is SwitchCompat) {
-                // A checked-change listener toggles the switch without an OnClickListener.
-                val previous = control.isChecked
-                control.performClick()
-                assertEquals(!previous, control.isChecked)
-            } else assertTrue(control.performClick())
-        }
+        scenario.onActivity { assertTrue(view(tag).performClick()) }
         idle()
     }
 
