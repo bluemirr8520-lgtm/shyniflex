@@ -13,7 +13,7 @@ import org.junit.rules.TemporaryFolder
 class MpvShaderChainTest {
     @Test fun hdrAndProtectedVideoBypassPictureCorrectionsThenRestoreStoredSdrValues() {
         val saved = PictureSettings(brightness = 8, contrast = 3, saturation = 7, sharpness = 42,
-            redTone = -8, darkNoise = 2, libraryShaderId = "plezy/nvscaler", balanced = true)
+            redTone = -8, darkNoise = 2, libraryShaderId = "plezy/quality_detail", balanced = true)
         val props = mutableMapOf<String, String>()
         fun effective(eligible: Boolean = true) = effectiveMpvPictureSettings(saved, eligible, props::get)
         assertEquals(saved, effective())
@@ -271,70 +271,22 @@ class MpvShaderChainTest {
         } finally { chain.close() }
     }
 
-    @Test fun realtimeProfileKeepsTheRequestedIdAndCanReturnToTheExactOriginalChain() {
-        catalog[PLEZY_NVSCALER_ID] = catalog.getValue("chain")
-        val chain = newChain()
-        try {
-            chain.setRedTone(-8); next().invoke()
-            val color = applied.last().single()
-            chain.select(PLEZY_NVSCALER_ID); next().invoke()
-            val original = applied.last()
-            chain.select(PLEZY_NVSCALER_ID, useRealtime = true); next().invoke()
-            assertEquals(2, applied.last().size)
-            assertTrue(applied.last().first().readText().contains("Android realtime luminance detail"))
-            assertEquals(color, applied.last().last())
-            chain.select(PLEZY_NVSCALER_ID); next().invoke()
-            assertEquals(original, applied.last())
-            assertTrue(failed.isEmpty())
-        } finally { chain.close() }
-    }
-
-    @Test fun lightweightStartupNeverReadsHeavyAssetsAndRepeatedSelectionsDoNotReapply() {
-        val id = PLEZY_NVSCALER_ID
-        var opened = 0
-        val chain = MpvShaderChain(folder.root, { if (it == id) listOf(first, second) else emptyList() },
-            { opened++; assets.getValue(it).byteInputStream() }, { MpvShaderGpu() },
-            { posted.add(it) }, { applied.add(it) }, { failed.add(it) })
-        try {
-            chain.select(id, useRealtime = true); next().invoke()
-            assertTrue(applied.last().single().readText().contains("Android realtime luminance detail"))
-            val count = applied.size
-            repeat(10) { chain.select(id, useRealtime = true) }
-            assertEquals(count, applied.size)
-            assertNull(posted.poll())
-            assertEquals(0, opened)
-            val previous = applied.toList()
-            chain.select(id, useRealtime = false)
-            assertEquals(previous, applied)
-            next().invoke()
-            assertEquals(previous.size + 1, applied.size)
-            assertEquals(2, opened)
-            assertEquals(listOf("first", "second"), applied.last().map { it.readText() })
-            assertTrue(failed.isEmpty())
-        } finally { chain.close() }
-    }
-
-    @Test fun realtimePolicyKeepsInactiveUpscalersOffAndAcceptsCroppedFhd() {
+    @Test fun upscaleSkipsNativeAndLetterboxedSizesButStaysAvailableForCropping() {
         val native = ShaderFrameSize(1920, 1080, 1920, 1080)
         val up = native.copy(outputWidth = 3840, outputHeight = 2160)
-        val id = PLEZY_NVSCALER_ID
+        val id = "plezy/quality_upscale"
         assertTrue(native.allPassesInactive(id, mayCropOrZoom = false))
         assertFalse(native.allPassesInactive(id, mayCropOrZoom = true))
         assertFalse(up.allPassesInactive(id, mayCropOrZoom = false))
-        assertFalse(shouldUseRealtimeShader(id, native, true))
-        assertTrue(shouldUseRealtimeShader(id, up, true))
-        assertTrue(shouldUseRealtimeShader(id, native, true, mayCropOrZoom = true))
-        assertFalse(shouldUseRealtimeShader(null, up, true))
-        assertFalse(shouldUseRealtimeShader("unknown", up, true))
-        assertFalse(shouldUseRealtimeShader(PLEZY_NVSCALER_ID, ShaderFrameSize(0, 0, 2400, 1080), true))
+        assertTrue(native.copy(outputWidth = 2400).allPassesInactive(id, mayCropOrZoom = false))
+        assertFalse(native.copy(width = 0).allPassesInactive(id, mayCropOrZoom = false))
+        assertFalse(native.allPassesInactive("plezy/quality_detail", mayCropOrZoom = false))
+        assertFalse(native.allPassesInactive("plezy/quality_deband", mayCropOrZoom = false))
     }
 
-    @Test fun androidQualityKeepsItsOwnKernelAndWaitsForDecodedSdr() {
+    @Test fun androidQualityWaitsForDecodedSdrAndResumesAfterHdr() {
         val props = mutableMapOf<String, String>()
-        val native = ShaderFrameSize(1920, 1080, 1920, 1080)
-        assertTrue(native.allPassesInactive("plezy/quality_upscale", false))
         for (id in listOf("plezy/quality_upscale", "plezy/quality_detail", "plezy/quality_deband")) {
-            assertFalse(shouldUseRealtimeShader(id, native.copy(outputWidth=3840, outputHeight=2160), true))
             props.clear()
             assertNull(effectivePlezyShader(id, props::get))
             props["video-params/gamma"] = "bt.1886"
@@ -346,16 +298,11 @@ class MpvShaderChainTest {
             props["video-params/gamma"] = "bt.1886"
             props["video-params/primaries"] = "bt.2020"
             assertNull(effectivePlezyShader(id, props::get))
-        }
-    }
-
-    @Test fun nvScalerStartsLightAt480And720AndExplicitOriginalNeverChangesMode() {
-        val id = PLEZY_NVSCALER_ID
-        val geometries = listOf(ShaderFrameSize(854, 480, 2400, 1080), ShaderFrameSize(1280, 720, 1920, 1080),
-            ShaderFrameSize(854, 480, 1080, 2400), ShaderFrameSize(1920, 1080, 3840, 2160))
-        for (size in geometries) repeat(3) {
-            assertTrue(shouldUseRealtimeShader(id, size, enabled = true))
-            assertFalse(shouldUseRealtimeShader(id, size, enabled = false))
+            props["video-params/primaries"] = "bt.709"
+            props["video-params/colormatrix"] = "bt.2020-ncl"
+            assertNull(effectivePlezyShader(id, props::get))
+            props["video-params/colormatrix"] = "bt.709"
+            assertEquals(id, effectivePlezyShader(id, props::get))
         }
     }
 
@@ -431,20 +378,9 @@ class MpvShaderChainTest {
         } finally { chain.close() }
     }
 
-    @Test fun nvScalerTemporarilySkipsDecodedHdrAndResumesOnSdrWithoutChangingTheRequest() {
-        val properties = mutableMapOf<String, String>()
-        val id = PLEZY_NVSCALER_ID
-        assertEquals(id, effectivePlezyShader(id, properties::get))
-        for ((key, value) in listOf("colormatrix" to "bt.2020-ncl", "primaries" to "bt.2020",
-                "gamma" to "pq", "gamma" to "hlg")) {
-            properties["video-params/$key"] = value
-            assertNull(effectivePlezyShader(id, properties::get))
-            properties.clear()
-            properties["video-params/primaries"] = "bt.709"
-            assertEquals(id, effectivePlezyShader(id, properties::get))
-        }
+    @Test fun disabledAndRetiredShadersRemainOffEvenForDecodedSdr() {
         assertNull(effectivePlezyShader(null) { error("Off should not inspect video metadata") })
-        assertNull(effectivePlezyShader("plezy/quality_detail", mapOf("video-params/gamma" to "hlg")::get))
+        assertNull(effectivePlezyShader("plezy/nvscaler", mapOf("video-params/gamma" to "bt.1886")::get))
     }
 
     @Test fun originalChainOrderAndRepeatedPathsSurviveLiveEnableAndDisable() {
@@ -456,7 +392,9 @@ class MpvShaderChainTest {
             val custom = applied.single()
             assertEquals(listOf("second", "first", "second"), custom.map { it.readText() })
             assertEquals(custom[0], custom[2])
-            chain.select("chain")
+            repeat(10) { chain.select("chain") }
+            assertNull(posted.poll())
+            assertEquals(1, applied.size)
             assertEquals(custom, applied.last())
             chain.select(null)
             assertTrue(applied.last().isEmpty())
@@ -528,6 +466,8 @@ class MpvShaderChainTest {
         val previous = folder.newFolder("mpv-plezy-shaders")
         previous.resolve("b".repeat(64) + ".glsl").writeText("obsolete")
         previous.resolve("shader-987654.tmp").writeText("incomplete")
+        val previousV2 = folder.newFolder("mpv-plezy-shaders-v2")
+        previousV2.resolve("d".repeat(64) + ".glsl").writeText("obsolete")
         val active = folder.newFolder(MPV_SHADER_CACHE_DIR).resolve("c".repeat(64) + ".glsl")
         active.writeText("current")
         val oldDenoise = folder.newFile("playback-denoise-3.glsl")
@@ -538,6 +478,7 @@ class MpvShaderChainTest {
             next().invoke()
             assertFalse(generated.exists())
             assertFalse(previous.exists())
+            assertFalse(previousV2.exists())
             assertEquals("current", active.readText())
             assertFalse(oldDenoise.exists())
             assertTrue(other.isFile)
@@ -563,76 +504,25 @@ class MpvShaderChainTest {
         } finally { chain.close() }
     }
 
-    @Test fun nvScalerUsesTheFragmentShaderWhenSharedMemoryIsInsufficient() {
-        val gpu = MpvShaderGpu(3, 1024, 1024, 1024, 8192, 2048, maxSharedMemoryBytes = 16_384)
-        val chain = MpvShaderChain(folder.root, { listOf(PLEZY_NVSCALER_ASSET) },
-            { File("src/main/assets", it).inputStream() }, { gpu },
-            { posted.add(it) }, { applied.add(it) }, { failed.add(it) })
+    @Test fun textureAllocationFailureRemovesOnlyTheLibraryShader() {
+        val preset = "single"
+        val chain = newChain()
         try {
-            chain.nativeComputeStorage = true
-            chain.select(PLEZY_NVSCALER_ID)
-            next().invoke()
-            val raw = File("src/main/assets", PLEZY_NVSCALER_ASSET).readText()
-            assertEquals(plezyNvScalerGles(raw), applied.single().single().readText().substringAfter('\n'))
-            assertTrue(failed.isEmpty())
-        } finally { chain.close() }
-    }
-
-    @Test fun allocationFailureRemovesNvScalerWithoutRetryingTheTextures() {
-        val preset = PLEZY_NVSCALER_ID
-        val path = PLEZY_NVSCALER_ASSET
-        val gpu = MpvShaderGpu(3, 1024, 1024, 1024, 8192, 2048, maxSharedMemoryBytes = 32_768)
-        val chain = MpvShaderChain(folder.root, { listOf(path) }, { File("src/main/assets", it).inputStream() },
-            { gpu }, { posted.add(it) }, { applied.add(it) }, { failed.add(it) })
-        try {
-            chain.nativeComputeStorage = true
             chain.setSpatialEffects(1)
             next().invoke()
             val noise = applied.last().single()
             chain.select(preset)
             next().invoke()
-            assertTrue("//!COMPUTE " in applied.last().last().readText())
-
-            val failure = mpvShaderFailure("after dispatching compute shader: OpenGL error OUT_OF_MEMORY.")
+            assertEquals("first", applied.last().last().readText())
+            val failure = mpvShaderFailure("OpenGL error OUT_OF_MEMORY.")
             assertEquals(MpvShaderFailure.TEXTURE_ALLOCATION, failure)
             assertEquals(failure, mpvShaderFailure("Error: texture could not be created."))
+            assertEquals(MpvShaderFailure.SHADER, mpvShaderFailure("shader compile log (status=0):"))
             assertNull(mpvShaderFailure("unrelated renderer diagnostic"))
             chain.rendererFailed(requireNotNull(failure))
             next().invoke()
             assertEquals(listOf(noise), applied.last())
             assertEquals(listOf(preset), failed)
-        } finally { chain.close() }
-    }
-
-    @Test fun nativeComputeUsesTheOriginalKernelAndRetriesDriverFailuresWithTheSameAlgorithm() {
-        val gpu = MpvShaderGpu(3, 1024, 1024, 1024, 8192, 2048, maxSharedMemoryBytes = 32_768)
-        val assetPath = PLEZY_NVSCALER_ASSET
-        val original = File("src/main/assets", assetPath).readText()
-        val chain = MpvShaderChain(folder.root, { listOf(assetPath) }, { name -> File("src/main/assets", name).inputStream() },
-            { gpu }, { posted.add(it) }, { applied.add(it) }, { failed.add(it) })
-        try {
-            chain.nativeComputeStorage = true
-            chain.select(PLEZY_NVSCALER_ID)
-            next().invoke()
-            val expected = plezyComputeGles(assetPath, original) { name -> File("src/main/assets", name).readBytes() }
-            assertArrayEquals(expected, applied.last().single().readBytes())
-            val hook = applied.last().single().readText()
-            assertTrue("//!COMPUTE " in hook)
-            assertFalse("#extension " in hook)
-            assertEquals(2, hook.lineSequence().count { it.trim() == "//!SIZE 8 64" })
-            assertEquals(2, hook.lineSequence().count { it.trim() == "//!FORMAT rgba8" })
-            assertFalse("//!FORMAT rgba32f" in hook)
-            chain.rendererFailed(requireNotNull(mpvShaderFailure("shader compile log (status=0):")))
-            next().invoke()
-            next().invoke()
-            val compatible = applied.last().single().readText()
-            assertFalse("//!COMPUTE " in compatible)
-            assertFalse("Android realtime luminance detail" in compatible)
-            assertTrue(failed.isEmpty())
-            chain.select(null)
-            chain.select(PLEZY_NVSCALER_ID)
-            next().invoke()
-            assertEquals(compatible, applied.last().single().readText())
         } finally { chain.close() }
     }
 

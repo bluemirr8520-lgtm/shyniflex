@@ -323,7 +323,7 @@ class PlaybackReturnOrientationTest {
         val originalAutoRotation = Settings.System.getInt(resolver, Settings.System.ACCELEROMETER_ROTATION, 1)
         val originalUserRotation = Settings.System.getInt(resolver, Settings.System.USER_ROTATION, Surface.ROTATION_0)
         val settings = context.getSharedPreferences("gsy_settings", Context.MODE_PRIVATE)
-        val keys = setOf("playback_speed", "playback_engine", "picture_settings_v1", "continuous_playback", "picture_smooth_playback_migrated_v1")
+        val keys = setOf("playback_speed", "playback_engine", "picture_settings_v1", "continuous_playback", "picture_plezy_default_migrated_v1")
         val oldSettings = keys.associateWith { settings.all[it] }
         val records = context.getSharedPreferences("encrypted_sessions", Context.MODE_PRIVATE)
         val fixture = if (context.packageName.contains(".plex.")) OrientationPlaybackFixture(
@@ -348,7 +348,7 @@ class PlaybackReturnOrientationTest {
             instrumentation.context.assets.open("media3/gesture-av.mp4").use { input -> video.outputStream().use { output -> input.copyTo(output) } }
             settings.edit().putFloat("playback_speed", 1f).putString("playback_engine", "mpv")
                 .remove("picture_settings_v1").putBoolean("continuous_playback", false)
-                .putBoolean("picture_smooth_playback_migrated_v1", true).commit()
+                .putBoolean("picture_plezy_default_migrated_v1", true).commit()
             sessions.save(server, "synthetic-orientation-only", "화면 방향 검사")
             val item = MediaItem(1, 1, "화면 방향 합성 검사", "movie", durationMs = 6_000, viewItemId = 1, playbackPartId = 1)
             val spec = PlaybackSpec(title = item.title,

@@ -383,7 +383,7 @@ class CreditsPlaybackTest {
         assertContinuousHandoff(shaderId = null, engine = "exo")
 
     @Test fun continuousPlaybackKeepsTheSelectedShaderThroughTheNextFirstFrame() =
-        assertContinuousHandoff(shaderId = "plezy/nvscaler")
+        assertContinuousHandoff(shaderId = "plezy/quality_detail")
 
     @Test fun continuousPlaybackRestartsProgressMonitoringAndContinuesPastTheSecondEpisode() =
         withFixture(continuous = true, includeThirdEpisode = true) { fixture, scenario ->

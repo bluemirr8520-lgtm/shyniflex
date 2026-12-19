@@ -26,25 +26,24 @@ class PicturePresetStoreTest {
         assertEquals(0, replacement.settings.darkNoise)
     }
 
-    @Test fun smoothPlaybackMigrationChangesOnlyCurrentBooleanAndKeepsRawPresetData() {
+    @Test fun retiredShaderAndItsModeAreClearedWithoutChangingTheSelectedPresetOrOtherPreferences() {
         val preferences = MemoryPreferences()
         val store = PicturePresetStore(preferences)
-        val original = PictureSettings(4, 3, -2, libraryShaderId = "plezy/nvscaler", redTone = 9,
-            darkNoise = 2, shaderRealtime = false)
+        val original = PictureSettings(4, 3, -2, redTone = 9, darkNoise = 2, sharpness = 12)
         val saved = store.save("유지할 설정", original)
         val raw = JSONObject(encodePictureSettings(original)).put("balanced", true)
+            .put("libraryShaderId", "plezy/nvscaler").put("shaderRealtime", false)
             .put("futureField", JSONObject("""{"enabled":true,"values":[1,"keep",null]}""")).toString()
         val rawPresets = JSONObject(preferences.getString("picture_presets_v1", null)!!)
             .put("futurePresetField", "keep").toString()
         preferences.edit().putString("picture_settings_v1", raw).putString("picture_presets_v1", rawPresets)
             .putString("picture_selected_preset_v1", saved.id).putString("playback_engine", "mpv")
-            .putInt("resize_mode", 4).putBoolean("picture_plezy_default_migrated_v1", false).apply()
+            .putInt("resize_mode", 4).putBoolean("picture_plezy_default_migrated_v1", true).apply()
         val before = preferences.all.toMap()
-        store.migrateSmoothPlaybackOnce()
-        val expectedRaw = JSONObject(raw).put("shaderRealtime", true).toString()
-        assertEquals(before + mapOf("picture_settings_v1" to expectedRaw,
-            "picture_smooth_playback_migrated_v1" to true), preferences.all)
-        assertEquals(original.copy(shaderRealtime = true), store.readCurrent())
+        assertEquals(original, store.readCurrent())
+        val expectedRaw = JSONObject(raw).apply { remove("libraryShaderId"); remove("shaderRealtime") }.toString()
+        assertEquals(before + ("picture_settings_v1" to expectedRaw), preferences.all)
+        assertEquals(original, PicturePresetStore(preferences).readCurrent())
         assertEquals(saved, store.currentPreset())
         assertEquals(listOf(saved), store.list())
     }
@@ -53,86 +52,72 @@ class PicturePresetStoreTest {
         val removed = listOf("c4f16", "c4f32").flatMap { model ->
             listOf("neutral", "dn", "ds").map { variant -> "plezy/artcnn_${model}_$variant" }
         }
-        for (id in removed + listOf("plezy/anime4k_hq_modeCA", 12)) {
+        for (id in removed + listOf("plezy/nvscaler", "plezy/anime4k_hq_modeCA", 12)) {
             val preferences = MemoryPreferences()
-            val original = PictureSettings(4, 3, -2, darkNoise = 1, shaderRealtime = false)
-            val stored = org.json.JSONObject(encodePictureSettings(original))
+            val original = PictureSettings(4, 3, -2, darkNoise = 1)
+            val stored = JSONObject(encodePictureSettings(original))
                 .put("libraryShaderId", id).put("futureSetting", "preserved")
             preferences.edit().putString("picture_settings_v1", stored.toString()).apply()
             val store = PicturePresetStore(preferences)
             store.applyPlezyDefaultsOnce()
-            store.migrateSmoothPlaybackOnce()
             assertEquals(original, store.readCurrent())
             assertEquals(original, store.readCurrent())
-            val migrated = org.json.JSONObject(preferences.getString("picture_settings_v1", null)!!)
+            val migrated = JSONObject(preferences.getString("picture_settings_v1", null)!!)
             assertFalse(migrated.has("libraryShaderId"))
             assertEquals("preserved", migrated.getString("futureSetting"))
         }
     }
 
-    @Test fun smoothPlaybackMigrationDoesNotOverrideALaterOriginalShaderChoice() {
-        val preferences = MemoryPreferences()
-        val original = PictureSettings(4, 3, -2, libraryShaderId = "plezy/nvscaler",
-            shaderRealtime = false)
-        val store = PicturePresetStore(preferences)
-        store.writeCurrent(original)
-        store.migrateSmoothPlaybackOnce()
-        assertEquals(original.copy(shaderRealtime = true), store.readCurrent())
-        store.writeCurrent(original)
-        val beforeReopen = preferences.all
-        repeat(2) {
-            val reopened = PicturePresetStore(preferences)
-            reopened.migrateSmoothPlaybackOnce()
-            assertEquals(original, reopened.readCurrent())
-            assertEquals(beforeReopen, preferences.all)
+    @Test fun legacyShaderModeIsRemovedWithoutLosingSupportedShadersOrManualSettings() {
+        for (id in listOf(null, "plezy/quality_upscale", "plezy/quality_detail", "plezy/quality_deband")) {
+            val original = PictureSettings(4, 3, -2, libraryShaderId = id, darkNoise = 2)
+            for (mode in listOf(true, false, "false", 0, JSONObject.NULL)) {
+                val preferences = MemoryPreferences()
+                val raw = JSONObject(encodePictureSettings(original)).put("shaderRealtime", mode)
+                preferences.edit().putString("picture_settings_v1", raw.toString()).apply()
+                val store = PicturePresetStore(preferences)
+                assertEquals(original, store.readCurrent())
+                assertFalse(JSONObject(preferences.getString("picture_settings_v1", null)!!).has("shaderRealtime"))
+                val beforeReopen = preferences.all
+                assertEquals(original, PicturePresetStore(preferences).readCurrent())
+                assertEquals(beforeReopen, preferences.all)
+            }
         }
     }
 
-    @Test fun smoothPlaybackMigrationKeepsFreshAndAlreadyEnabledStorageUnchanged() {
-        val preferences = MemoryPreferences()
-        val store = PicturePresetStore(preferences)
-        store.migrateSmoothPlaybackOnce()
-        assertEquals(mapOf("picture_smooth_playback_migrated_v1" to true), preferences.all)
-        assertTrue(store.readCurrent().shaderRealtime)
-        for (value in listOf(true, null, "false", 0, JSONObject.NULL)) {
-            val other = MemoryPreferences()
-            val raw = JSONObject(encodePictureSettings(PictureSettings(brightness = 3))).apply {
-                if (value == null) remove("shaderRealtime") else put("shaderRealtime", value)
-            }.toString() + " "
-            other.edit().putString("picture_settings_v1", raw).apply()
-            PicturePresetStore(other).migrateSmoothPlaybackOnce()
-            assertEquals(raw, other.getString("picture_settings_v1", null))
-            assertTrue(other.getBoolean("picture_smooth_playback_migrated_v1", false))
+    @Test fun retiredShaderCannotTurnManualValuesIntoMigratableDefaults() {
+        val manual = PictureSettings(brightness = 8, redTone = -8, darkNoise = 1)
+        for (readFirst in listOf(false, true)) {
+            val preferences = MemoryPreferences()
+            val raw = JSONObject(encodePictureSettings(manual))
+                .put("libraryShaderId", "plezy/nvscaler").put("shaderRealtime", true)
+            preferences.edit().putString("picture_settings_v1", raw.toString()).apply()
+            val store = PicturePresetStore(preferences)
+            if (readFirst) assertEquals(manual, store.readCurrent())
+            store.applyPlezyDefaultsOnce()
+            assertEquals(manual, store.readCurrent())
+            assertEquals(manual, PicturePresetStore(preferences).readCurrent())
         }
     }
 
-    @Test fun smoothPlaybackMigrationConsumesDamagedStorageWithoutOverwritingIt() {
+    @Test fun clearingRetiredShaderPreferencesDoesNotOverwriteDamagedStorage() {
         for (raw in listOf("", "{broken", "[]", "null", """{"shaderRealtime":false""")) {
             val preferences = MemoryPreferences()
             preferences.edit().putString("picture_settings_v1", raw).apply()
-            val store = PicturePresetStore(preferences)
-            store.migrateSmoothPlaybackOnce()
+            assertEquals(PictureSettings(), PicturePresetStore(preferences).readCurrent())
             assertEquals(raw, preferences.getString("picture_settings_v1", null))
-            assertTrue(preferences.getBoolean("picture_smooth_playback_migrated_v1", false))
-            store.writeCurrent(PictureSettings(shaderRealtime = false))
-            PicturePresetStore(preferences).migrateSmoothPlaybackOnce()
-            assertFalse(store.readCurrent().shaderRealtime)
         }
-        val wrongType = MemoryPreferences()
-        wrongType.edit().putBoolean("picture_settings_v1", false).apply()
-        PicturePresetStore(wrongType).migrateSmoothPlaybackOnce()
-        assertEquals(false, wrongType.all["picture_settings_v1"])
-        assertTrue(wrongType.getBoolean("picture_smooth_playback_migrated_v1", false))
     }
 
-    @Test fun enablingRealtimeCannotTurnLegacyManualValuesIntoMigratableDefaults() {
+    @Test fun explicitLegacyModeWithNoShaderProtectsManualSettingsThatMatchOldDefaults() {
+        val manual = PictureSettings(brightness = 8, redTone = -8, darkNoise = 1)
         val preferences = MemoryPreferences()
-        val original = PictureSettings(brightness = 8, redTone = -8, darkNoise = 1, shaderRealtime = false)
-        preferences.edit().putString("picture_settings_v1", encodePictureSettings(original)).apply()
+        val raw = JSONObject(encodePictureSettings(manual)).put("shaderRealtime", false)
+        preferences.edit().putString("picture_settings_v1", raw.toString()).apply()
         val store = PicturePresetStore(preferences)
-        store.migrateSmoothPlaybackOnce()
-        assertEquals(original.copy(shaderRealtime = true), store.readCurrent())
-        assertEquals(original.copy(shaderRealtime = true), PicturePresetStore(preferences).readCurrent())
+        store.applyPlezyDefaultsOnce()
+        assertEquals(manual, store.readCurrent())
+        assertEquals(manual, PicturePresetStore(preferences).readCurrent())
     }
 
     @Test fun presetIdentityIgnoresLegacyRedWithoutChangingSavedPresetData() {
@@ -140,7 +125,7 @@ class PicturePresetStoreTest {
         val store = PicturePresetStore(preferences)
         val saved = store.save("기존 설정", PictureSettings(4, 3, -2, redTone = -8))
         val savedJson = preferences.getString("picture_presets_v1", null)
-        val active = PictureSettings(4, 3, -2, libraryShaderId = "plezy/nvscaler", redTone = 9)
+        val active = PictureSettings(4, 3, -2, libraryShaderId = "plezy/quality_detail", redTone = 9)
         store.writeCurrent(active)
         assertTrue(store.selectAppliedPreset(saved.id, active))
         assertEquals(saved, PicturePresetStore(preferences).currentPreset())
@@ -186,27 +171,12 @@ class PicturePresetStoreTest {
 
         for (custom in listOf(PictureSettings(4, 3, -2, redTone = -8),
                 PictureSettings(balanced = true, darkNoise = 2),
-                PictureSettings(balanced = true, libraryShaderId = "plezy/nvscaler"))) {
+                PictureSettings(balanced = true, libraryShaderId = "plezy/quality_detail"))) {
             val other = PicturePresetStore(MemoryPreferences())
             other.writeCurrent(custom)
             other.applyPlezyDefaultsOnce()
             assertEquals(custom.normalized(), other.readCurrent())
         }
-    }
-
-    @Test fun originalShaderModeSurvivesReopenWithoutChangingColorPresetIdentity() {
-        val preferences = MemoryPreferences()
-        val store = PicturePresetStore(preferences)
-        val original = PictureSettings(4, 3, -2, libraryShaderId = "plezy/nvscaler", shaderRealtime = false)
-        val saved = store.save("색상 설정", original)
-        store.writeCurrent(original)
-        assertTrue(store.selectAppliedPreset(saved.id, original))
-        val reopened = PicturePresetStore(preferences)
-        assertEquals(original, reopened.readCurrent())
-        assertEquals(saved, reopened.currentPreset())
-        reopened.writeCurrent(original.copy(shaderRealtime = true))
-        assertEquals(saved, reopened.currentPreset())
-        assertEquals(listOf(saved), reopened.list())
     }
 
     @Test fun onlyFreshStorageUsesNeutralDefaultsWithoutWritingPreferences() {
@@ -222,7 +192,7 @@ class PicturePresetStoreTest {
         val store = PicturePresetStore(preferences)
         for (original in listOf(PictureSettings(), PictureSettings(brightness = 5),
                 PictureSettings(brightness = 8, redTone = -8, darkNoise = 1),
-                PictureSettings(-12, 3, -22, libraryShaderId = "plezy/nvscaler", redTone = 9, darkNoise = 2),
+                PictureSettings(-12, 3, -22, libraryShaderId = "plezy/quality_detail", redTone = 9, darkNoise = 2),
                 PictureSettings(2, 4, 6, balanced = true))) {
             store.writeCurrent(original)
             val before = preferences.all
@@ -246,7 +216,7 @@ class PicturePresetStoreTest {
     @Test fun oldMigrationFlagsCannotResetCurrentSettingsOrSavedPresetIdentity() {
         val preferences = MemoryPreferences()
         val store = PicturePresetStore(preferences)
-        val original = PictureSettings(-12, 3, -22, libraryShaderId = "plezy/nvscaler", redTone = 9, darkNoise = 2)
+        val original = PictureSettings(-12, 3, -22, libraryShaderId = "plezy/quality_detail", redTone = 9, darkNoise = 2)
         val saved = store.save("기존 설정", original)
         store.writeCurrent(original)
         assertTrue(store.selectAppliedPreset(saved.id, original))
@@ -293,8 +263,7 @@ class PicturePresetStoreTest {
     @Test fun legacyBalancedSettingsAndPresetsStayDisabledAcrossReopenAndSelection() {
         for (migrated in listOf(false, true)) {
             val preferences = MemoryPreferences()
-            val active = PictureSettings(4, 2, -3, libraryShaderId = "plezy/nvscaler", darkNoise = 2,
-                shaderRealtime = false)
+            val active = PictureSettings(4, 2, -3, libraryShaderId = "plezy/quality_detail", darkNoise = 2)
             val saved = PicturePreset("custom_00000000-0000-0000-0000-000000000001", "균형 설정", active.colorsOnly())
             val legacyCurrent = JSONObject(encodePictureSettings(active)).put("balanced", true).toString()
             val legacyPresets = JSONObject(encodePicturePresets(listOf(saved))).apply {
@@ -336,7 +305,7 @@ class PicturePresetStoreTest {
     @Test fun explicitOptimizedDefaultAndOriginalResetKeepNamedPresets() {
         val store = PicturePresetStore(MemoryPreferences())
         val saved = store.save("보관할 설정", PictureSettings(-4, 5, 6, balanced = true))
-        store.writeCurrent(PictureSettings(20, 10, 30, libraryShaderId = "plezy/nvscaler", darkNoise = 2))
+        store.writeCurrent(PictureSettings(20, 10, 30, libraryShaderId = "plezy/quality_detail", darkNoise = 2))
         store.writeCurrent(defaultAndroidPicture)
         assertEquals(PictureSettings(), store.readCurrent())
         store.writeCurrent(PictureSettings())
@@ -370,7 +339,7 @@ class PicturePresetStoreTest {
         val reopened = PicturePresetStore(preferences)
         assertEquals(active, reopened.readCurrent())
         assertEquals(saved, reopened.currentPreset())
-        for (id in listOf("plezy/nvscaler", null)) {
+        for (id in listOf("plezy/quality_deband", null)) {
             val changed = active.copy(libraryShaderId = id)
             reopened.writeCurrent(changed)
             assertEquals(saved, reopened.currentPreset())

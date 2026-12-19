@@ -14,7 +14,7 @@ class AndroidQualityShadersTest {
         assertEquals(AndroidQualityMode.UPSCALE, androidQualityMode("plezy/quality_upscale"))
         assertEquals(AndroidQualityMode.DETAIL, androidQualityMode("plezy/quality_detail"))
         assertEquals(AndroidQualityMode.DEBAND, androidQualityMode("plezy/quality_deband"))
-        for (id in listOf(null, "", "quality_upscale", "plezy/nvscaler", "plezy/artcnn_c4f16_neutral"))
+        for (id in listOf(null, "", "quality_upscale", "plezy/artcnn_c4f16_neutral"))
             assertNull(androidQualityMode(id))
     }
 
@@ -70,13 +70,13 @@ class AndroidQualityShadersTest {
                 assertArrayEquals(c, cubic(Array(16) { c.copyOf() }, t, 1.0 - t), 1e-12)
             assertArrayEquals(c, detail(c, List(4) { c.copyOf() }), 1e-12)
             for (y in 0..3) for (x in 0..3)
-                assertArrayEquals(c, deband(c, List(4) { c.copyOf() }, x, y), 1e-12)
+                assertArrayEquals(c, deband(c, List(8) { c.copyOf() }, x, y), 1e-12)
         }
         // A chroma-only edge with equal Rec.709 luma must not create detail halos.
         val c = doubleArrayOf(0.5, 0.5, 0.5, 0.3)
         val chroma = doubleArrayOf(0.7, 0.5 - 0.2 * 0.2126 / 0.7152, 0.5, 0.9)
         assertArrayEquals(c, detail(c, List(4) { chroma }), 1e-12)
-        assertArrayEquals(c, deband(c, List(4) { chroma }, 1, 3), 1e-12)
+        assertArrayEquals(c, deband(c, List(8) { chroma }, 1, 3), 1e-12)
     }
 
     @Test fun cubicClampsRingingAndInterpolatesAlphaWithoutSharpeningIt() {
@@ -105,19 +105,39 @@ class AndroidQualityShadersTest {
         assertArrayEquals(c, detail(c, List(4) { doubleArrayOf(0.0, 0.0, 0.0, 1.0) }), 1e-12)
     }
 
-    @Test fun debandSmoothsSmallStepsButPreservesStrongEdgesAndHasStableZeroMeanDither() {
+    @Test fun debandSmoothsSmallStepsWithoutRepeatingAThreeOrFourPixelTile() {
         val c = doubleArrayOf(0.5, 0.4, 0.3, 0.42)
-        val near = doubleArrayOf(0.5 + 1.0/255, 0.4 + 1.0/255, 0.3 + 1.0/255, 1.0)
-        val result = deband(c, List(4) { near }, 2, 1)
+        val near = doubleArrayOf(0.5 + 2.0/255, 0.4 + 2.0/255, 0.3 + 2.0/255, 1.0)
+        val result = deband(c, listOf(c,near,c,c,c,near,c,near), 2, 1)
         assertTrue(result[0] > c[0] && result[0] < near[0])
         assertEquals(c[0] - c[1], result[0] - result[1], 1e-12)
         assertEquals(c[3], result[3], 0.0)
-        assertArrayEquals(c, deband(c, List(4) { doubleArrayOf(0.7, 0.6, 0.5, 0.0) }, 2, 1), 1e-12)
-        val pattern = (0..3).flatMap { y -> (0..3).map { x -> dither(x, y) } }
-        assertEquals(16, pattern.toSet().size)
-        assertEquals(0.0, pattern.sum(), 1e-12)
-        assertTrue(pattern.all { abs(it) < 0.25 / 255.0 })
-        for (y in 0..15) for (x in 0..15) assertEquals(dither(x, y), dither(x + 4, y + 4), 0.0)
+        val pattern = (0..127).flatMap { y -> (0..127).map { x -> dither(x, y) } }
+        assertTrue(abs(pattern.average()) < 0.01 / 255)
+        assertTrue(pattern.all { abs(it) <= 0.5 / 255.0 })
+        for (period in listOf(2, 3, 4, 8, 16)) {
+            val shifted = (0..127).flatMap { y -> (0..127).map { x -> dither(x + period, y) } }
+            assertTrue(pattern.zip(shifted).map { (a,b) -> abs(a-b) }.average() > 0.25 / 255.0)
+        }
+        val shader = androidQualityKernelGlsl(AndroidQualityMode.DEBAND)
+        assertEquals(9, Regex("qualitySample[(]").findAll(shader).count())
+        assertFalse(shader.contains("mod(pixel"))
+        assertTrue(shader.contains("qualityDither(floor(p / stepSize))"))
+    }
+
+    @Test fun compressionNoiseNearBrightAndDarkCaptionsUsesOnlySimilarColors() {
+        fun gray(code: Int) = doubleArrayOf(code / 255.0, code / 255.0, code / 255.0, 0.72)
+        for ((bg, text) in listOf(32 to 235, 180 to 5)) {
+            val glyph = gray(text)
+            val background = gray(bg)
+            val noisy = gray(bg + 4)
+            val ring = deband(noisy, List(8) { if (it % 4 == 0) glyph else background }, 0, 0)
+            assertTrue(ring[0] in background[0]..(background[0] + 2.0 / 255))
+            assertArrayEquals(glyph, deband(glyph, List(8) { background }, 0, 0), 0.0)
+            assertArrayEquals(background, deband(background, List(8) { if (it == 0) glyph else background }, 0, 0), 0.0)
+            assertArrayEquals(noisy, deband(noisy, List(8) { if (it == 0) background else glyph }, 0, 0), 0.0)
+            assertEquals(noisy[3], ring[3], 0.0)
+        }
     }
 
     @Test fun bundledMpvAssetsAreExactlyRegeneratedFromTheSharedKernel() {
@@ -176,21 +196,28 @@ class AndroidQualityShadersTest {
         return DoubleArray(4) { if (it == 3) c[it] else (c[it]+delta).coerceIn(0.0, 1.0) }
     }
     private fun dither(x: Int, y: Int): Double {
-        fun bayer2(x: Int, y: Int) = 2*x+3*y-4*x*y
-        val value = 4*bayer2(x%2,y%2)+bayer2((x/2)%2,(y/2)%2)
-        return ((value+0.5)/16-0.5)*(0.5/255)
+        fun fract(z: Double) = z - floor(z)
+        val a = fract(x*0.1031); val b = fract(y*0.11369); val c = fract(x*0.13787)
+        val sum = a*(b+19.19)+b*(c+19.19)+c*(a+19.19)
+        return (fract((a+b+2*sum)*(c+sum))-0.5) / 255.0
     }
+
     private fun deband(c: DoubleArray, neighbors: List<DoubleArray>, x: Int, y: Int): DoubleArray {
+        require(neighbors.size == 8)
         val diffs = neighbors.map { n -> (0..2).maxOf { abs(c[it]-n[it]) } }
-        val weights = diffs.map { 1-smooth(0.004, 0.012, it) }
         val range = diffs.max()
-        val guard = 1-smooth(0.012, 0.025, range)
-        val noise = dither(x,y)*smooth(0.0005,0.0039215686,range)*guard
-        return DoubleArray(4) { channel ->
-            if (channel == 3) c[channel] else {
-                val average = (2*c[channel]+neighbors.indices.sumOf { neighbors[it][channel]*weights[it] })/(2+weights.sum())
-                (c[channel]+(average-c[channel])*0.65*guard+noise).coerceIn(0.0,1.0)
+        if (range > 0.10) {
+            val weights = diffs.mapIndexed { i, d -> (if (i < 4) 2.0 else 1.0) * (1.0 - smooth(6.0/255, 18.0/255, d)) }
+            val strength = 0.78 * smooth(2.5, 7.0, weights.sum()) * smooth(0.10, 0.30, range)
+            return DoubleArray(4) { ch ->
+                val delta = neighbors.indices.sumOf { (neighbors[it][ch] - c[ch]) * weights[it] } * strength / max(1.0, weights.sum())
+                if (ch == 3) c[ch] else c[ch] + delta.coerceIn(-4.0/255, 4.0/255)
             }
+        }
+        val weight = smooth(0.0, 1.0/255, range) * (1.0-smooth(4.0/255, 10.0/255, range))
+        return DoubleArray(4) { ch ->
+            val average = (2*c[ch] + neighbors.indices.sumOf { neighbors[it][ch] * (if (it < 4) 1.0 else 1.5) }) / 12.0
+            if (ch == 3) c[ch] else (c[ch] + (average-c[ch] + dither(x,y))*weight).coerceIn(0.0,1.0)
         }
     }
 }

@@ -1,6 +1,5 @@
 package io.mirr.shynigsy.player
 
-import io.mirr.shynigsy.player.mpv.PLEZY_NVSCALER_ID
 import java.text.Normalizer
 import java.util.Locale
 import org.json.JSONArray
@@ -9,7 +8,7 @@ import org.json.JSONObject
 /** Video image adjustments only, independent of subtitles, resizing and the source file. */
 internal data class PictureSettings(val brightness: Int = 0, val contrast: Int = 0, val saturation: Int = 0,
     val libraryShaderId: String? = null, val redTone: Int = 0, val darkNoise: Int = 0,
-    val balanced: Boolean = false, val shaderRealtime: Boolean = true,
+    val balanced: Boolean = false,
     val deviceColor: DeviceColorCalibration = DeviceColorCalibration(), val colorMatching: Boolean = false,
     val sharpness: Int = 0) {
     fun normalized() = copy(brightness = brightness.coerceIn(-50, 50),
@@ -18,8 +17,8 @@ internal data class PictureSettings(val brightness: Int = 0, val contrast: Int =
         redTone = redTone.coerceIn(RED_TONE_RANGE), darkNoise = darkNoise.coerceIn(0, 2),
         libraryShaderId = libraryShaderId?.takeIf(::validLibraryShaderId),
         balanced = false, deviceColor = deviceColor.normalized())
-    /** Preset look: shader selection/execution and noise are independent; retired correction stays off. */
-    fun colorsOnly() = copy(libraryShaderId = null, darkNoise = 0, balanced = false, shaderRealtime = true,
+    /** Presets leave shader selection, noise reduction and device calibration independent. */
+    fun colorsOnly() = copy(libraryShaderId = null, darkNoise = 0, balanced = false,
         deviceColor = DeviceColorCalibration(), colorMatching = false)
     // Retain legacy redTone in storage, but do not apply the removed correction.
     val hasBuiltInEffects: Boolean get() = brightness != 0 || contrast != 0 || saturation != 0 ||
@@ -36,8 +35,7 @@ internal val RED_TONE_RANGE = -30..30
 internal val defaultAndroidPicture = PictureSettings()
 
 // Only restore shaders the current app can render. Legacy selections are cleared on read.
-internal fun validLibraryShaderId(id: String): Boolean =
-    id == PLEZY_NVSCALER_ID || androidQualityMode(id) != null
+internal fun validLibraryShaderId(id: String): Boolean = androidQualityMode(id) != null
 
 internal data class PicturePreset(val id: String, val name: String, val settings: PictureSettings)
 internal const val MAX_PICTURE_PRESETS = 20
@@ -104,10 +102,9 @@ internal fun updatedPicturePresets(previous: List<PicturePreset>, name: String, 
     return previous.toMutableList().apply { if (replacing == null) add(preset) else set(replacing, preset) }
 }
 
-internal fun encodePictureSettings(value: PictureSettings): String =
-    value.normalized().toJson().put("schema", 1)
-        .put("libraryShaderId", value.normalized().libraryShaderId).put("darkNoise", value.normalized().darkNoise)
-        .put("shaderRealtime", value.shaderRealtime).toString()
+internal fun encodePictureSettings(value: PictureSettings): String = with(value.normalized()) {
+    toJson().put("schema", 1).put("libraryShaderId", libraryShaderId).put("darkNoise", darkNoise).toString()
+}
 
 internal fun decodePictureSettings(value: String?): PictureSettings {
     if (value == null || value.length !in 1..512) return PictureSettings()
@@ -116,8 +113,7 @@ internal fun decodePictureSettings(value: String?): PictureSettings {
         require(root.strictInt("schema") == 1)
         root.toPictureSettings().copy(
             libraryShaderId = (root.opt("libraryShaderId") as? String)?.takeIf(::validLibraryShaderId),
-            darkNoise = if (root.has("darkNoise")) root.strictInt("darkNoise").coerceIn(0, 2) else 0,
-            shaderRealtime = if (root.has("shaderRealtime")) root.get("shaderRealtime") as? Boolean ?: error("shaderRealtime") else true)
+            darkNoise = if (root.has("darkNoise")) root.strictInt("darkNoise").coerceIn(0, 2) else 0)
     }.getOrDefault(PictureSettings())
 }
 

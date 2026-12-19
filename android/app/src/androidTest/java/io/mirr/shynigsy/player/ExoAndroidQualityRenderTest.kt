@@ -109,6 +109,30 @@ class ExoAndroidQualityRenderTest {
                 }
             }
             val detail = render(AndroidQualityMode.DETAIL) { x, y -> 100 + if ((x + y) % 2 == 0) 4 else -4 }
+            // A 4-code transition in a dark gradient should be spread, without moving the end levels.
+            val ramp = render(AndroidQualityMode.DEBAND) { x, _ -> if (x < 8) 18 else 22 }
+            fun rampAt(x: Int, y: Int) = ramp[(y * width + x) * 4].toInt() and 255
+            for (y in 0 until height) {
+                assertEquals(18, rampAt(0, y))
+                assertEquals(22, rampAt(15, y))
+            }
+            assertTrue((0 until height).sumOf { rampAt(8, it) - rampAt(7, it) } < 3 * height)
+            // A clean one-pixel stroke must survive while ±4-code compression ripples next to it diminish.
+            for ((background, ink) in listOf(36 to 240, 210 to 12)) {
+                val captions = render(AndroidQualityMode.DEBAND) { x, y ->
+                    when (kotlin.math.abs(x - 7)) {
+                        0 -> ink
+                        1, 2 -> background + if ((x + y) % 2 == 0) 4 else -4
+                        else -> background
+                    }
+                }
+                var residual = 0
+                for (y in 0 until height) for (x in 5..9) {
+                    val value = captions[4 * (y * width + x)].toInt() and 255
+                    if (x == 7) assertEquals(ink, value) else residual += kotlin.math.abs(value - background)
+                }
+                assertTrue("Caption noise must decrease without softening the stroke", residual < height * 4 * 4)
+            }
             val bands = render(AndroidQualityMode.DEBAND) { x, y -> 100 + if ((x + y) % 2 == 0) 1 else -1 }
             fun deviation(pixels: ByteArray): Int = (pixels.indices step 4).sumOf { kotlin.math.abs((pixels[it].toInt() and 255) - 100) }
             assertTrue("Detail must strengthen low-amplitude texture", deviation(detail) > width * height * 4)

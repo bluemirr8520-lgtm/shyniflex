@@ -11,22 +11,6 @@ private fun JSONObject.hasObsoleteShaderSelection(): Boolean {
 }
 
 internal class PicturePresetStore(private val preferences: SharedPreferences) {
-    /** Apply the chosen smooth-playback mode once, without rewriting any other saved fields. */
-    fun migrateSmoothPlaybackOnce() = synchronized(lock) {
-        if (preferences.all[SMOOTH_PLAYBACK_MIGRATED_KEY] == true) return@synchronized
-        val stored = preferences.all[CURRENT_KEY] as? String
-        val updated = stored?.let { raw -> runCatching {
-            val json = JSONObject(raw)
-            if (json.opt("shaderRealtime") == false && !json.hasObsoleteShaderSelection()) json.put("shaderRealtime", true).toString() else null
-        }.getOrNull() }
-        preferences.edit().apply {
-            if (updated != null) putString(CURRENT_KEY, updated)
-            // Consume this one-time choice even for missing/damaged data. A later repair or
-            // an explicit switch back to original shaders must not be overridden on reopen.
-            putBoolean(SMOOTH_PLAYBACK_MIGRATED_KEY, true)
-        }.apply()
-    }
-
     /** Only migrate exact previous defaults, once; preserve explicit presets and all other settings. */
     fun applyPlezyDefaultsOnce() = synchronized(lock) {
         if (preferences.getBoolean(PLEZY_DEFAULT_MIGRATION_KEY, false)) return@synchronized
@@ -35,7 +19,7 @@ internal class PicturePresetStore(private val preferences: SharedPreferences) {
         // The former balanced-only default is neutralized by decoding for every saved selection.
         val oldDefaults = setOf(PictureSettings(brightness = 8, redTone = -8, darkNoise = 1))
         preferences.edit().apply {
-            if (previous != null && previous in oldDefaults && legacyBalancedWasOff(stored) &&
+            if (previous != null && previous in oldDefaults && legacyFlagsWereDefault(stored) &&
                 !preferences.contains(SELECTED_KEY)) {
                 putString(CURRENT_KEY, encodePictureSettings(defaultAndroidPicture))
             }
@@ -46,14 +30,14 @@ internal class PicturePresetStore(private val preferences: SharedPreferences) {
     fun readCurrent(): PictureSettings = synchronized(lock) {
         val stored = preferences.all[CURRENT_KEY] ?: return@synchronized defaultAndroidPicture
         val raw = stored as? String
-        // Earlier catalogs identified presets by name. Numeric IDs were never portable
-        // between catalog versions. Remove only the retired or obsolete selection.
+        // Remove obsolete shader fields in place to preserve manual adjustments and unknown fields.
         val json = raw?.let { runCatching { JSONObject(it) }.getOrNull() }
-        if (json != null && json.hasObsoleteShaderSelection()) {
-            json.remove("libraryShaderId")
+        if (json != null && (json.hasObsoleteShaderSelection() || json.has("shaderRealtime"))) {
+            if (json.hasObsoleteShaderSelection()) json.remove("libraryShaderId")
+            json.remove("shaderRealtime")
             val migrated = json.toString()
             preferences.edit().putString(CURRENT_KEY, migrated)
-                .putBoolean(PLEZY_DEFAULT_MIGRATION_KEY, true).putBoolean(SMOOTH_PLAYBACK_MIGRATED_KEY, true).apply()
+                .putBoolean(PLEZY_DEFAULT_MIGRATION_KEY, true).apply()
             decodePictureSettings(migrated)
         } else decodePictureSettings(raw)
     }
@@ -114,12 +98,13 @@ internal class PicturePresetStore(private val preferences: SharedPreferences) {
         }.apply()
     }
 
-    // Match the original default before decoding removes the retired flag.
-    private fun legacyBalancedWasOff(stored: String?): Boolean {
+    // A retired shader or explicit switch setting must not turn a manual look into a former default.
+    private fun legacyFlagsWereDefault(stored: String?): Boolean {
         if (stored == null) return false
         return runCatching {
             val json = JSONObject(stored)
-            !json.hasObsoleteShaderSelection() && (!json.has("balanced") || json.opt("balanced") == false)
+            !json.hasObsoleteShaderSelection() && (!json.has("balanced") || json.opt("balanced") == false) &&
+                (!json.has("shaderRealtime") || json.opt("shaderRealtime") == true)
         }.getOrDefault(false)
     }
 
@@ -128,7 +113,6 @@ internal class PicturePresetStore(private val preferences: SharedPreferences) {
         const val PRESETS_KEY = "picture_presets_v1"
         const val SELECTED_KEY = "picture_selected_preset_v1"
         const val PLEZY_DEFAULT_MIGRATION_KEY = "picture_plezy_default_migrated_v1"
-        const val SMOOTH_PLAYBACK_MIGRATED_KEY = "picture_smooth_playback_migrated_v1"
         val lock = Any()
     }
 }

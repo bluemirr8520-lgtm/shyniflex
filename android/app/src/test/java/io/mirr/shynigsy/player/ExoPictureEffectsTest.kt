@@ -98,7 +98,7 @@ class ExoPictureEffectsTest {
         val first = "library:part-a"
         val second = "library:part-b"
         val color = PictureSettings(brightness = 8, darkNoise = 1)
-        val shader = PictureSettings(libraryShaderId = "plezy/nvscaler", darkNoise = 1)
+        val shader = PictureSettings(libraryShaderId = "plezy/quality_detail", darkNoise = 1)
         val noiseOnly = PictureSettings(darkNoise = 1)
         for (reason in listOf(null, ExoPictureUnsupportedReason.HDR, ExoPictureUnsupportedReason.DOLBY_VISION,
                 ExoPictureUnsupportedReason.DRM)) {

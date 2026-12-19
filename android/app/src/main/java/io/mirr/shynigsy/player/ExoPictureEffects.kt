@@ -10,7 +10,7 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.effect.RgbMatrix
 import java.util.Locale
 
-/** The installed graph is independent of slider values and of MPV-only shader preferences. */
+/** Build the graph from the active types of correction. */
 internal enum class ExoPictureGraphPlan { NONE, COLOR, SPATIAL, QUALITY, QUALITY_SPATIAL }
 
 internal fun exoPictureGraphPlan(settings: PictureSettings, bypassed: Boolean = false): ExoPictureGraphPlan = when {
@@ -22,7 +22,7 @@ internal fun exoPictureGraphPlan(settings: PictureSettings, bypassed: Boolean = 
     else -> ExoPictureGraphPlan.NONE
 }
 
-/** Shader changes replace a pass; color sliders and MPV-only choices do not change its identity. */
+/** Shader changes replace a pass while color sliders update the installed graph. */
 internal data class ExoPictureGraphIdentity(val plan: ExoPictureGraphPlan, val qualityMode: AndroidQualityMode?,
     val outputSize: Pair<Int, Int>? = null)
 
