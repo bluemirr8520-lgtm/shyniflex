@@ -1,0 +1,10 @@
+DerivedData/
+*.xcuserstate
+xcuserdata/
+*.ipa
+*.xcarchive/
+*.xcresult/
+*.mobileprovision
+.swiftpm/
+.build/
+build/

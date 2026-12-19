@@ -1,0 +1,48 @@
+name: Shyniflex iOS
+on:
+  push:
+    branches: [codex/ios-shyniflex]
+    paths:
+      - 'ios/**'
+      - '.github/workflows/ios-shyniflex.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: shyniflex-ios-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Test on iPhone, launch on iPad, and package the unsigned device IPA
+        run: bash ios/scripts/build-ci.sh
+      - name: Upload device build and corresponding source
+        uses: actions/upload-artifact@v4
+        with:
+          name: shyniflex-ios
+          if-no-files-found: error
+          path: |
+            ios/build/*.ipa
+            ios/build/*.zip
+            ios/build/*.txt
+            ios/build/tests.json
+            ios/build/*.png
+      - name: Save simulator failures
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios-diagnostics
+          if-no-files-found: ignore
+          retention-days: 3
+          path: |
+            ios/build/*.png
+            ios/build/tests.json
+            ios/build/Tests.xcresult/Info.plist

@@ -1,0 +1,59 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+output="$PWD/build"
+mkdir -p "$output"
+derived="$output/DerivedData"
+project=(-project Shyniflex.xcodeproj -scheme Shyniflex -derivedDataPath "$derived")
+xcodebuild -version
+plutil -lint Info.plist Shyniflex/PrivacyInfo.xcprivacy
+# Choose available simulators by runtime instead of hard-coding a runner image model.
+simulator() {
+    xcrun simctl list devices available -j | python3 -c '
+import sys, json
+devices = json.load(sys.stdin)["devices"]
+keys = sorted((k for k in devices if ".iOS-" in k), key=lambda k: tuple(map(int,k.split(".iOS-")[1].split("-"))), reverse=True)
+matches = [d for key in keys for d in devices[key] if d.get("isAvailable") and d["name"].startswith(sys.argv[1])]
+if not matches: raise SystemExit("No simulator: " + sys.argv[1])
+print(matches[0]["udid"])' "$1"
+}
+
+phone="$(simulator iPhone)"
+tablet="$(simulator iPad)"
+xcrun simctl boot "$phone" || xcrun simctl bootstatus "$phone" -b
+xcodebuild "${project[@]}" -configuration Debug -destination "platform=iOS Simulator,id=$phone" \
+    -parallel-testing-enabled NO -resultBundlePath "$output/Tests.xcresult" -quiet test
+xcrun xcresulttool get test-results summary --path "$output/Tests.xcresult" > "$output/tests.json"
+python3 -c 'import json; d=json.load(open("build/tests.json"));print(d);assert d["passedTests"]>0 and not d["failedTests"]'
+
+smoke() {
+    local device="$1" target="$2"
+    xcrun simctl bootstatus "$device" -b
+    xcrun simctl install "$device" "$derived/Build/Products/Debug-iphonesimulator/Shyniflex.app"
+    xcrun simctl launch --terminate-running-process "$device" io.mirr.shyniflex.ios
+    sleep 5
+    xcrun simctl io "$device" screenshot "$output/$target.png"
+    xcrun simctl terminate "$device" io.mirr.shyniflex.ios
+    xcrun simctl shutdown "$device"
+}
+smoke "$phone" iPhone
+smoke "$tablet" iPad
+
+# Produce a device build; no development team, certificate, profile or signing secret is used.
+xcodebuild "${project[@]}" -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' \
+    CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO -quiet build
+app="$derived/Build/Products/Release-iphoneos/Shyniflex.app"
+test "$(plutil -extract CFBundleIdentifier raw -o - "$app/Info.plist")" = io.mirr.shyniflex.ios
+test "$(plutil -extract DTPlatformName raw -o - "$app/Info.plist")" = iphoneos
+xcrun lipo -verify_arch arm64 "$app/Shyniflex"
+test ! -e "$app/embedded.mobileprovision"
+mkdir -p "$output/Payload"
+ditto "$app" "$output/Payload/Shyniflex.app"
+version="$(plutil -extract CFBundleShortVersionString raw -o - "$app/Info.plist")"
+cd "$output"
+ditto -c -k --norsrc --keepParent Payload "Shyniflex-$version-unsigned.ipa"
+unzip -tq "Shyniflex-$version-unsigned.ipa"
+git -C ../.. archive --format=zip -o "$output/Shyniflex-$version-source.zip" HEAD -- ios LICENSE THIRD_PARTY_NOTICES.md .github/workflows/ios-shyniflex.yml
+git rev-parse HEAD > commit.txt
+shasum -a 256 *.ipa *.zip > SHA256SUMS.txt
+cat SHA256SUMS.txt
