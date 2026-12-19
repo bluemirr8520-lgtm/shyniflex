@@ -71,7 +71,7 @@ private final class HLSFrameView: UIView {
         metal.opacity = 0
         layer.addSublayer(metal)
         item.add(output)
-        let timer = CADisplayLink(target: self, selector: #selector(display(_:)))
+        let timer = CADisplayLink(target: self, selector: #selector(presentVideoFrame(_:)))
         timer.preferredFramesPerSecond = 60
         timer.add(to: .main, forMode: .common)
         link = timer
@@ -100,7 +100,7 @@ private final class HLSFrameView: UIView {
         CATransaction.commit()
     }
 
-    @objc private func display(_ link: CADisplayLink) {
+    @objc private func presentVideoFrame(_ link: CADisplayLink) {
         guard let item, let context, let queue, window != nil, !bounds.isEmpty,
               UIApplication.shared.applicationState == .active, item.status == .readyToPlay else { return }
         let time = output.itemTime(forHostTime: link.targetTimestamp)

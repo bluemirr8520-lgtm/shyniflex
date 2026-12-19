@@ -12,7 +12,7 @@ final class PictureTests: XCTestCase {
     }
 
     @MainActor
-    func testManualControlsClampPersistAndResetIndependently() throws {
+    func testManualControlsClampPersistAndResetIndependently() async throws {
         let storage = try XCTUnwrap(UserDefaults(suiteName: suite))
         let model = PlaybackPicture(defaults: storage)
         XCTAssertEqual(model.tuning, PictureTuning())
@@ -26,7 +26,7 @@ final class PictureTests: XCTestCase {
     }
 
     @MainActor
-    func testNamedPresetsSurviveRelaunchAndRemovalKeepsCurrentPicture() throws {
+    func testNamedPresetsSurviveRelaunchAndRemovalKeepsCurrentPicture() async throws {
         let storage = try XCTUnwrap(UserDefaults(suiteName: suite))
         let model = PlaybackPicture(defaults: storage)
         for preset in PlaybackPicture.presets {
