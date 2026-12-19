@@ -22,8 +22,10 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Test on iPhone, launch on iPad, and package the unsigned device IPA
-        run: bash ios/scripts/build-ci.sh
+      - name: Package the unsigned arm64 device IPA and matching source
+        run: bash ios/scripts/build-ci.sh device
+      - name: Test on iPhone and launch on iPad
+        run: bash ios/scripts/build-ci.sh simulator
       - name: Upload device build and corresponding source
         uses: actions/upload-artifact@v4
         with:
