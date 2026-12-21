@@ -768,6 +768,15 @@ class NativePlayerActivity : AppCompatActivity() {
         } else preparePlayback(resumeWhenVisible)
     }
 
+    private fun updatePlaybackHeading(currentEpisode: io.mirr.shynigsy.data.MediaItem? = null) {
+        val heading = spec.playbackHeading(currentEpisode)
+        playerView.findViewById<TextView>(R.id.player_title).text = heading.title
+        playerView.findViewById<TextView>(R.id.player_episode).apply {
+            text = heading.episode
+            visibility = if (heading.episode.isEmpty()) View.GONE else View.VISIBLE
+        }
+    }
+
     private fun buildViews() {
         val root = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
         playerView = layoutInflater.inflate(R.layout.shyniflix_player, root, false) as PlayerView
@@ -782,7 +791,7 @@ class NativePlayerActivity : AppCompatActivity() {
         playerView.setControllerAutoShow(false)
         playerView.setControllerHideOnTouch(false)
         playerView.hideController()
-        playerView.findViewById<TextView>(R.id.player_title).text = spec.controllerTitle
+        updatePlaybackHeading()
         playerView.findViewById<ImageButton>(R.id.player_back).setOnClickListener { leavePlayer() }
         playerView.findViewById<ImageButton>(R.id.player_settings).setOnClickListener { showSettings() }
         playerView.findViewById<ImageButton>(R.id.player_resize).setOnClickListener { cycleResizeMode() }
@@ -3879,6 +3888,7 @@ class NativePlayerActivity : AppCompatActivity() {
                         currentCoroutineContext().ensureActive()
                         if (isCurrent() && !closeLockedSpoilerPlayback()) {
                             playbackNeighbors = neighbors
+                            neighbors.currentEpisode?.let { updatePlaybackHeading(it) }
                             updateNavigationButtons()
                             // Some home rows also omit showId. Neighbor inspection has now filled
                             // the exact-part cache, so retry once using its verified parent metadata.
@@ -4298,7 +4308,7 @@ class NativePlayerActivity : AppCompatActivity() {
         }
         spec = refreshed.copy(resumeMs = previous.position)
         lastDuration = maxOf(0L, refreshed.durationMs, if (sameSource) previous.duration else 0L)
-        playerView.findViewById<TextView>(R.id.player_title).text = spec.controllerTitle
+        updatePlaybackHeading()
         externalSubtitleId = subtitle?.takeUnless { it.isEmbedded }?.id
         embeddedServerSubtitleId = subtitle?.takeIf { it.isEmbedded }?.id
         pendingAudioPreference = previous.audio; pendingTextPreference = nativeText
@@ -4340,7 +4350,7 @@ class NativePlayerActivity : AppCompatActivity() {
                 subtitlePolicyContentKey = subtitlePlaybackContentKey(spec)
                 subtitlesEnabled = previous.subtitleEnabled; subtitleManuallySelected = previous.subtitleManual
                 restoredLocalSubtitleId = previous.localSubtitle.takeIf { subtitlesEnabled }
-                playerView.findViewById<TextView>(R.id.player_title).text = spec.controllerTitle
+                updatePlaybackHeading()
                 clearExternalSubtitle()
                 externalSubtitleId = previous.subtitle?.takeUnless { it.isEmbedded }?.id
                 embeddedServerSubtitleId = previous.subtitle?.takeIf { it.isEmbedded }?.id

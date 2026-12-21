@@ -2015,7 +2015,8 @@ class ShyniClient(
                 else row.stringOrNull("ppkey"))
                 ?.trim()?.takeIf { it.isNotEmpty() && it.length <= 200 && it.none { character -> character.isISOControl() } }
             return CastMember(name, row.stringOrNull(if (neutral) "subtitle" else "role").orEmpty().take(300),
-                portrait(row.stringOrNull(if (neutral) "image_url" else "thumb")), tmdb, ppkey)
+                portrait(row.stringOrNull(if (neutral) "image_url" else "thumb")), tmdb, ppkey,
+                gender = row.castGender(tmdbPerson = tmdb != null))
         }
         val neutralRows = mutableListOf<JSONObject>()
         var hasNeutralCast = false
@@ -2059,7 +2060,7 @@ class ShyniClient(
             }
         } else extraActors
         val members = linkedMapOf<String, CastMember>()
-        for (person in parsed) {
+        for (person in parsed.withCastGenders(if (hasNeutralCast) extraActors else emptyList())) {
             val previous = members[person.key]
             members[person.key] = if (previous == null) person else previous.copy(
                 role = (previous.role.split(" / ") + person.role.split(" / ")).filter { it.isNotBlank() }

@@ -11,9 +11,15 @@
             android:src="@drawable/ic_player_back" android:contentDescription="뒤로" />
         <LinearLayout android:layout_width="0dp" android:layout_height="wrap_content"
             android:layout_weight="1" android:layout_marginStart="12dp" android:orientation="vertical">
-            <TextView android:id="@+id/player_title" android:layout_width="match_parent"
-                android:layout_height="wrap_content" android:textColor="#FFFFFF" android:textSize="18sp"
-                android:fontFamily="sans-serif-medium" android:maxLines="1" android:ellipsize="end" />
+            <LinearLayout android:layout_width="wrap_content" android:layout_height="wrap_content"
+                android:orientation="horizontal" android:gravity="center_vertical">
+                <TextView android:id="@+id/player_title" android:layout_width="0dp" android:layout_weight="1"
+                    android:layout_height="wrap_content" android:textColor="#FFFFFF" android:textSize="18sp"
+                    android:fontFamily="sans-serif-medium" android:maxLines="1" android:ellipsize="end" />
+                <TextView android:id="@+id/player_episode" android:layout_width="wrap_content"
+                    android:layout_height="wrap_content" android:layout_marginStart="10dp" android:visibility="gone"
+                    android:textColor="#E6FFFFFF" android:textSize="15sp" android:maxLines="1" />
+            </LinearLayout>
             <TextView android:id="@+id/player_mode" android:layout_width="wrap_content"
                 android:layout_height="wrap_content" android:textColor="#D6FFFFFF" android:textSize="12sp"
                 android:maxLines="1" android:importantForAccessibility="yes" />

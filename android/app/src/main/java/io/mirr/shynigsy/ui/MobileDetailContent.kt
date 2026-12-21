@@ -4,6 +4,7 @@ import android.os.Build
 import androidx.activity.compose.LocalActivity
 import androidx.activity.compose.LocalOnBackPressedDispatcherOwner
 import androidx.compose.foundation.background
+import androidx.compose.foundation.focusable
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
@@ -27,10 +28,13 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
@@ -43,6 +47,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.view.WindowCompat
+import io.mirr.shynigsy.isTelevision
 import io.mirr.shynigsy.data.MediaItem
 import io.mirr.shynigsy.data.MediaVersion
 import io.mirr.shynigsy.data.resolutionFolders
@@ -59,18 +64,21 @@ internal fun MobileDetailContent(
     onSelectSeason: (MediaItem) -> Unit, onSelectVersion: (Int?) -> Unit,
     onWatchOptions: (MediaItem) -> Unit, artwork: @Composable (MediaItem, Modifier) -> Unit,
     backdrop: @Composable (MediaItem, Modifier) -> Unit, modifier: Modifier,
-    fileInformation: (@Composable () -> Unit)?, hasDiscovery: Boolean, discovery: @Composable () -> Unit,
+    fileInformation: (@Composable () -> Unit)?, hasDiscovery: Boolean,
+    remote: DetailRemoteFocus?, discoveryTargets: List<String>, onWatchedChange: (MediaItem, Boolean) -> Unit,
+    discovery: @Composable () -> Unit,
 ) {
     val identity = compactMediaIdentity(item)
     val list = rememberLazyListState()
     val coroutineScope = rememberCoroutineScope()
     val backDispatcher = LocalOnBackPressedDispatcherOwner.current?.onBackPressedDispatcher
-    val cast = rememberDetailCastAction()
+    val cast = if (remote == null) rememberDetailCastAction() else null
     var rate by rememberSaveable(identity) { mutableStateOf(false) }
     var more by rememberSaveable(identity) { mutableStateOf(false) }
     var resolutionDialog by rememberSaveable(identity) { mutableStateOf(false) }
     val target = if (item.playable) item else children.firstOrNull { it.playable && !it.watched && it.resumeMs > 0 }
         ?: children.firstOrNull { it.playable && !it.watched } ?: children.firstOrNull { it.playable }
+    val episodes = remember(children) { children.filter { it.type == "episode" } }
     val selectedSeason = seasons.firstOrNull { it.id == selectedSeasonId } ?: seasons.firstOrNull()
     val resolutions = remember(versions) { resolutionFolders(versions) }
     val quality = (resolutions.firstOrNull { folder -> folder.versions.any { it.partId == selectedPartId } }
@@ -84,7 +92,20 @@ internal fun MobileDetailContent(
     val background = MaterialTheme.colorScheme.background
     val lightNavigation = background.luminance() > .45f
     val topOffset = with(LocalDensity.current) { (WindowInsets.statusBars.asPaddingValues().calculateTopPadding() + 56.dp).roundToPx() }
-    fun jumpTo(index: Int) {
+    val headingIndex = if (error == null) 1 else 2
+    if (remote != null) DetailRemoteNavigation(remote, list, ready = !busy,
+        canPlay = target != null, episodes = episodes, season = selectedSeason, headingIndex = headingIndex,
+        discoveryTargets = discoveryTargets, hasFiles = fileInformation != null)
+    fun jumpTo(section: DetailSection) {
+        if (remote != null) {
+            remote.jump = section
+            return
+        }
+        val index = when (section) {
+            DetailSection.EPISODES -> headingIndex
+            DetailSection.FILES -> list.layoutInfo.totalItemsCount - 2
+            DetailSection.DISCOVERY -> list.layoutInfo.totalItemsCount - 1
+        }
         coroutineScope.launch { list.scrollToItem(index.coerceAtLeast(0), scrollOffset = -topOffset) }
     }
     val window = LocalActivity.current?.window
@@ -103,14 +124,21 @@ internal fun MobileDetailContent(
         }
     }
     BoxWithConstraints(modifier.fillMaxSize().background(background)) {
+        val gutter = when {
+            remote != null -> (maxWidth * .05f).coerceIn(32.dp, 72.dp)
+            maxWidth >= 600.dp -> (maxWidth * .04f).coerceIn(24.dp, 48.dp)
+            else -> 16.dp
+        }
         val heroHeight = minOf(maxWidth * 1.29f, maxHeight * .62f, 580.dp).coerceAtLeast(244.dp)
         val pageInsets = WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal)
         val bottom = WindowInsets.safeDrawing.asPaddingValues().calculateBottomPadding()
+        val back = onBack ?: { backDispatcher?.onBackPressed(); Unit }
         LazyColumn(Modifier.fillMaxSize().testTag("compact-detail"), state = list,
             contentPadding = PaddingValues(bottom = bottom + 20.dp)) {
             item(key = "header") {
                 Column {
-                    MobileDetailHero(item, heroHeight, metadata, backdrop, if (ratingScope != null) ({ rate = true }) else null) {
+                    MobileDetailHero(item, heroHeight, gutter, metadata, backdrop, remote, back,
+                        if (ratingScope != null) ({ rate = true }) else null) {
                         val actionLabel = when {
                             target?.watched == true -> "다시 재생"
                             canRestart -> "이어보기"
@@ -122,7 +150,10 @@ internal fun MobileDetailContent(
                             if (season != null) "S${season}E$number" else "${number}화"
                         } else null
                         Button(onClick = { target?.let { onPlay(it, it.watched) } }, enabled = !busy && target != null,
-                            modifier = Modifier.heightIn(min = 48.dp).testTag("compact-detail-play")
+                            modifier = Modifier.heightIn(min = 48.dp)
+                                .then(if (remote != null) Modifier.focusRequester(remote.play)
+                                    .onFocusChanged { if (it.isFocused) remote.last = null } else Modifier)
+                                .detailActionFocus().testTag("compact-detail-play")
                                 .semantics { if (episodeLabel != null) contentDescription = "$episodeLabel $actionLabel" },
                             colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFEDEEEF), contentColor = DetailControl,
                                 disabledContainerColor = DetailControl, disabledContentColor = Color.White.copy(alpha = .52f)),
@@ -132,8 +163,8 @@ internal fun MobileDetailContent(
                             Text(episodeLabel ?: actionLabel, fontWeight = FontWeight.Bold, fontSize = 15.sp, lineHeight = 20.sp)
                         }
                         if (!item.playable && children.isNotEmpty()) {
-                            DetailAction("회차 보기", Icons.AutoMirrored.Rounded.List, Modifier.testTag("detail-episode-list")) {
-                                jumpTo(if (error == null) 1 else 2)
+                            DetailAction("회차 보기", Icons.AutoMirrored.Rounded.List, Modifier.testTag("detail-episode-list"), enabled = !busy) {
+                                jumpTo(DetailSection.EPISODES)
                             }
                         } else if (canRestart && target != null) {
                             DetailAction("처음부터 보기", Icons.Rounded.Replay, Modifier.testTag("detail-play-from-start"),
@@ -153,51 +184,69 @@ internal fun MobileDetailContent(
                                 if (hasResolutionChoice) DropdownMenuItem(text = { Text("해상도 선택") },
                                     modifier = Modifier.testTag("compact-detail-resolution"), enabled = !busy,
                                     onClick = { closeAnd { resolutionDialog = true } })
-                                if (children.isNotEmpty()) DropdownMenuItem(text = { Text("회차 보기") },
+                                if (children.isNotEmpty()) DropdownMenuItem(text = { Text("회차 보기") }, enabled = !busy,
                                     modifier = Modifier.testTag("compact-detail-episodes-jump"),
-                                    onClick = { closeAnd { jumpTo(if (error == null) 1 else 2) } })
-                                if (fileInformation != null) DropdownMenuItem(text = { Text("파일 정보") },
-                                    onClick = { closeAnd { jumpTo(list.layoutInfo.totalItemsCount - 2) } })
-                                if (hasDiscovery) DropdownMenuItem(text = { DetailDiscoveryLabel() },
+                                    onClick = { closeAnd { jumpTo(DetailSection.EPISODES) } })
+                                if (fileInformation != null) DropdownMenuItem(text = { Text("파일 정보") }, enabled = !busy,
+                                    onClick = { closeAnd { jumpTo(DetailSection.FILES) } })
+                                if (hasDiscovery) DropdownMenuItem(text = { DetailDiscoveryLabel() }, enabled = !busy,
                                     modifier = Modifier.testTag("compact-detail-discovery-jump"),
-                                    onClick = { closeAnd { jumpTo(list.layoutInfo.totalItemsCount - 1) } })
+                                    onClick = { closeAnd { jumpTo(DetailSection.DISCOVERY) } })
                                 if (onRefresh != null) DropdownMenuItem(text = { Text("새로고침") },
                                     enabled = !busy, onClick = { closeAnd(onRefresh) })
                             }
                         }
                     }
-                    Column(Modifier.fillMaxWidth().windowInsetsPadding(pageInsets).padding(horizontal = 16.dp)) {
+                    Column(Modifier.fillMaxWidth().windowInsetsPadding(pageInsets).padding(horizontal = gutter)) {
                         if (item.summary.isNotBlank()) MobileDetailSynopsis(item.summary)
                         Spacer(Modifier.height(16.dp))
                     }
                 }
             }
             if (error != null) item(key = "error") {
-                Text(error, Modifier.windowInsetsPadding(pageInsets).padding(horizontal = 16.dp)
+                Text(error, Modifier.windowInsetsPadding(pageInsets).padding(horizontal = gutter)
                     .testTag("compact-detail-error"), color = MaterialTheme.colorScheme.error)
             }
             if (!item.playable) {
-                mobileDetailEpisodes(children, seasons, selectedSeason, busy, onSelectSeason, onOpen,
-                    onWatchOptions, onPlay, artwork)
-                if (children.none { it.type == "episode" }) item(key = "episode-status") {
+                mobileDetailEpisodes(episodes, seasons, selectedSeason, busy, onSelectSeason, onOpen,
+                    onWatchOptions, onPlay, artwork, gutter, remote, onWatchedChange)
+                if (episodes.isEmpty()) item(key = "episode-status") {
                     Text(if (busy) "회차를 불러오는 중입니다" else "표시할 회차가 없습니다",
-                        Modifier.windowInsetsPadding(pageInsets).padding(horizontal = 16.dp)
+                        Modifier.windowInsetsPadding(pageInsets).padding(horizontal = gutter)
                             .testTag(if (busy) "compact-episodes-loading" else "compact-episodes-empty"),
                         color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 14.sp)
                 }
             }
             if (fileInformation != null) item(key = "file-information") {
-                Box(Modifier.windowInsetsPadding(pageInsets).padding(horizontal = 16.dp, vertical = 8.dp)) { fileInformation() }
+                Box(Modifier.windowInsetsPadding(pageInsets).padding(horizontal = gutter, vertical = 8.dp)
+                    .then(if (remote != null) Modifier.focusRequester(remote.files)
+                        .onFocusChanged { if (it.hasFocus) remote.last = "files" } else Modifier)) {
+                    fileInformation()
+                }
             }
             item(key = "discovery") {
-                Box(Modifier.windowInsetsPadding(pageInsets).padding(horizontal = 16.dp, vertical = 8.dp)) { discovery() }
+                Column(Modifier.windowInsetsPadding(pageInsets).padding(horizontal = gutter, vertical = 8.dp)) {
+                    if (remote != null) {
+                        // Keep the focused heading when results arrive so Down reaches the
+                        // new cards (or Retry) without focus jumping back to the header.
+                        var focused by remember { mutableStateOf(false) }
+                        if (focused || discoveryTargets.isEmpty() && (hasDiscovery || remote.jump == DetailSection.DISCOVERY)) {
+                            Box(Modifier.padding(bottom = 8.dp).focusRequester(remote.discoveryHeading)
+                                .onFocusChanged { focused = it.isFocused }.focusable()
+                                .testTag("compact-detail-discovery-heading").semantics { heading() }) {
+                                DetailDiscoveryLabel(active = focused)
+                            }
+                        }
+                    }
+                    discovery()
+                }
             }
         }
-        Row(Modifier.align(Alignment.TopCenter).fillMaxWidth().statusBarsPadding()
+        if (remote == null) Row(Modifier.align(Alignment.TopCenter).fillMaxWidth().statusBarsPadding()
             .windowInsetsPadding(pageInsets).padding(horizontal = 10.dp, vertical = 3.dp),
             horizontalArrangement = Arrangement.SpaceBetween) {
             FloatingDetailAction("뒤로", Icons.AutoMirrored.Rounded.ArrowBack, Modifier.testTag("compact-detail-back"),
-                onBack ?: { backDispatcher?.onBackPressed(); Unit })
+                back)
             if (cast != null) FloatingDetailAction("화면 전송", Icons.Outlined.Cast, Modifier.testTag("compact-detail-cast"), cast)
         }
     }
@@ -210,7 +259,7 @@ internal fun MobileDetailContent(
                     onSelectVersion(it)
                 }
             }
-        }, confirmButton = { TextButton(onClick = { resolutionDialog = false }) { Text("닫기") } })
+        }, confirmButton = { TextButton(modifier = Modifier.detailActionFocus(), onClick = { resolutionDialog = false }) { Text("닫기") } })
 }
 
 private fun mobileDetailMetadata(item: MediaItem, season: MediaItem?, quality: String?): List<String> {
@@ -227,7 +276,8 @@ private fun mobileDetailMetadata(item: MediaItem, season: MediaItem?, quality: S
 
 @Composable
 private fun MobileDetailHero(
-    item: MediaItem, height: Dp, metadata: List<String>, backdrop: @Composable (MediaItem, Modifier) -> Unit,
+    item: MediaItem, height: Dp, gutter: Dp, metadata: List<String>,
+    backdrop: @Composable (MediaItem, Modifier) -> Unit, remote: DetailRemoteFocus?, back: () -> Unit,
     onRate: (() -> Unit)?, actions: @Composable RowScope.() -> Unit,
 ) {
     val background = MaterialTheme.colorScheme.background
@@ -237,22 +287,27 @@ private fun MobileDetailHero(
         Box(Modifier.matchParentSize().background(Brush.verticalGradient(
             0f to Color.Black.copy(alpha = .46f), .22f to Color.Transparent, .45f to Color.Black.copy(alpha = .14f),
             .71f to Color.Black.copy(alpha = .70f), .87f to Color.Black.copy(alpha = .86f), 1f to background)))
+        if (remote != null) {
+            FloatingDetailAction("뒤로", Icons.AutoMirrored.Rounded.ArrowBack,
+                Modifier.align(Alignment.TopStart).padding(start = gutter, top = 20.dp)
+                    .focusRequester(remote.back).testTag("compact-detail-back"), back)
+        }
         Column(Modifier.fillMaxWidth().windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal))
             .padding(top = height * .35f, bottom = 20.dp)) {
-            Text(title, Modifier.padding(horizontal = 16.dp).testTag("compact-detail-title"),
+            Text(title, Modifier.padding(horizontal = gutter).testTag("compact-detail-title"),
                 color = Color.White, fontWeight = FontWeight.Bold, letterSpacing = (-.9).sp,
                 fontSize = if (title.length > 18) 29.sp else 36.sp,
                 lineHeight = if (title.length > 18) 36.sp else 43.sp)
             if (metadata.isNotEmpty() || onRate != null) {
                 Row(Modifier.fillMaxWidth().padding(top = 6.dp).horizontalScroll(rememberScrollState())
-                    .padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically,
+                    .padding(horizontal = gutter), verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(7.dp)) {
                     metadata.forEachIndexed { index, label ->
                         Text(label, (if (index == 0) Modifier.testTag("compact-detail-metadata") else Modifier)
                             .background(DetailControl.copy(alpha = .86f), CircleShape).padding(horizontal = 11.dp, vertical = 6.dp),
                             color = Color.White, fontSize = 12.sp, lineHeight = 18.sp, fontWeight = FontWeight.SemiBold)
                     }
-                    if (onRate != null) Box(Modifier.heightIn(min = 48.dp).clip(CircleShape)
+                    if (onRate != null) Box(Modifier.heightIn(min = 48.dp).detailActionFocus().clip(CircleShape)
                         .clickable(role = Role.Button, onClick = onRate).testTag("compact-detail-rating"),
                         contentAlignment = Alignment.Center) {
                         Row(Modifier.background(DetailControl.copy(alpha = .86f), CircleShape)
@@ -264,7 +319,7 @@ private fun MobileDetailHero(
                     }
                 }
             }
-            Row(Modifier.fillMaxWidth().padding(top = 8.dp).horizontalScroll(rememberScrollState()).padding(horizontal = 16.dp),
+            Row(Modifier.fillMaxWidth().padding(top = 8.dp).horizontalScroll(rememberScrollState()).padding(horizontal = gutter),
                 horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically,
                 content = actions)
         }
@@ -278,12 +333,14 @@ private fun MobileDetailSynopsis(summary: String) {
     Column(Modifier.fillMaxWidth().padding(top = 24.dp)) {
         Text("줄거리", color = MaterialTheme.colorScheme.onBackground, fontSize = 20.sp, lineHeight = 27.sp,
             fontWeight = FontWeight.Bold, modifier = Modifier.semantics { heading() })
-        Text(summary, Modifier.padding(top = 12.dp, start = 4.dp, end = 4.dp).testTag("compact-detail-summary"),
+        val tv = LocalContext.current.isTelevision()
+        Text(summary, Modifier.padding(top = 12.dp, start = 4.dp, end = 4.dp)
+            .tvOnlyFocus().focusable(enabled = tv).testTag("compact-detail-summary"),
             color = MaterialTheme.colorScheme.onBackground.copy(alpha = .90f), fontSize = 15.sp,
             lineHeight = 23.sp, maxLines = if (expanded) Int.MAX_VALUE else 4, overflow = TextOverflow.Ellipsis,
             onTextLayout = { if (!expanded) clipped = it.hasVisualOverflow })
         if (clipped || expanded) TextButton(onClick = { expanded = !expanded },
-            modifier = Modifier.testTag("compact-summary-toggle"), contentPadding = PaddingValues(0.dp)) {
+            modifier = Modifier.detailActionFocus().testTag("compact-summary-toggle"), contentPadding = PaddingValues(0.dp)) {
             Text(if (expanded) "접기" else "줄거리 더 보기")
         }
     }
@@ -292,7 +349,7 @@ private fun MobileDetailSynopsis(summary: String) {
 @Composable
 private fun DetailAction(label: String, image: ImageVector, modifier: Modifier = Modifier,
     enabled: Boolean = true, active: Boolean = false, onClick: () -> Unit) {
-    IconButton(onClick = onClick, modifier = modifier.size(48.dp), enabled = enabled) {
+    IconButton(onClick = onClick, modifier = modifier.size(48.dp).detailActionFocus(), enabled = enabled) {
         Box(Modifier.size(45.dp).background(if (active) Color.White else DetailControl, CircleShape),
             contentAlignment = Alignment.Center) {
             Icon(image, label, Modifier.size(21.dp),
@@ -303,7 +360,7 @@ private fun DetailAction(label: String, image: ImageVector, modifier: Modifier =
 
 @Composable
 private fun FloatingDetailAction(label: String, image: ImageVector, modifier: Modifier, onClick: () -> Unit) {
-    IconButton(onClick = onClick, modifier = modifier.size(48.dp)) {
+    IconButton(onClick = onClick, modifier = modifier.size(48.dp).detailActionFocus()) {
         Box(Modifier.size(38.dp).background(Color.Black.copy(alpha = .45f), CircleShape),
             contentAlignment = Alignment.Center) { Icon(image, label, Modifier.size(21.dp), tint = Color.White) }
     }

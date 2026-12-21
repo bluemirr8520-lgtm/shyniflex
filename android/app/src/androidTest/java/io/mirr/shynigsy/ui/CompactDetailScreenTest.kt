@@ -6,9 +6,11 @@ import androidx.compose.foundation.Image
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.darkColorScheme
+import androidx.compose.runtime.Composable
 import androidx.compose.runtime.State
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.layout.ContentScale
@@ -21,6 +23,9 @@ import androidx.compose.ui.platform.LocalInputModeManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.test.DeviceConfigurationOverride
+import androidx.compose.ui.test.ExperimentalTestApi
+import androidx.compose.ui.test.ForcedSize
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.assertIsNotEnabled
@@ -42,8 +47,11 @@ import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.pressKey
+import androidx.compose.ui.unit.DpSize
+import androidx.compose.ui.unit.dp
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import io.mirr.shynigsy.DetailDiscoveryState
 import io.mirr.shynigsy.data.MediaDetails
 import io.mirr.shynigsy.data.CastMember
 import io.mirr.shynigsy.data.Library
@@ -59,6 +67,7 @@ import org.junit.runner.RunWith
 import java.io.File
 
 /** Synthetic artwork and callbacks only: no account, server, or media Activity. */
+@OptIn(ExperimentalTestApi::class)
 @RunWith(AndroidJUnit4::class)
 class CompactDetailScreenTest {
     @get:Rule val screen = createComposeRule()
@@ -140,6 +149,8 @@ class CompactDetailScreenTest {
         var options: MediaItem? = null
         render(series(), onOpen = { opened = it }, onWatched = { item, value -> changed = item to value },
             onWatchOptions = { options = it }, television = true)
+        screen.onNodeWithTag("detail-episode-list").performClick()
+        screen.onNodeWithTag(rowTag(episode)).assertIsFocused().assertIsDisplayed()
         screen.onNodeWithTag(watchTag(episode), useUnmergedTree = true).performClick()
         screen.runOnIdle { assertEquals(episode to true, changed); assertNull(opened); assertNull(options) }
         screen.onNodeWithTag(rowTag(episode)).performTouchInput { longClick() }
@@ -213,7 +224,7 @@ class CompactDetailScreenTest {
         val episodes = (1..80).map { number -> episode.copy(id = 20 + number, episodeNumber = number, title = "합성 $number 회차") }
         var opened: MediaItem? = null
         var plays = 0
-        render(series(episodes), overviewFirst = true, onOpen = { opened = it }, onPlay = { _, _ -> plays++ })
+        render(series(episodes), onOpen = { opened = it }, onPlay = { _, _ -> plays++ })
         screen.onNodeWithTag("compact-detail-art", useUnmergedTree = true).assertIsDisplayed()
         screen.onNodeWithTag(artTag(show), useUnmergedTree = true).assertIsDisplayed()
         screen.onNodeWithTag("compact-detail-metadata", useUnmergedTree = true).assertTextContains("시즌 1", substring = true)
@@ -249,53 +260,111 @@ class CompactDetailScreenTest {
         screen.runOnIdle { assertEquals(0, plays) }
     }
 
-    @Test fun tvHomeOverviewKeepsInitialFocusAboveEpisodesUntilTheUserChoosesThem() {
+    @Test fun tvStartsAtPlayAndRemoteJumpsToEpisodesWithoutPlaying() {
         val episodes = (1..80).map { number -> episode.copy(id = 20 + number, episodeNumber = number, title = "합성 $number 회차") }
         var opened: MediaItem? = null
         var plays = 0
-        render(series(episodes), overviewFirst = true, television = true,
+        render(series(episodes), television = true,
             onOpen = { opened = it }, onPlay = { _, _ -> plays++ })
-        screen.onNodeWithTag("compact-detail-episodes-jump").assertIsFocused().assertIsDisplayed()
-        screen.onNodeWithTag("compact-detail-art", useUnmergedTree = true).assertIsDisplayed()
-        screen.onNodeWithTag("compact-detail-summary").assertIsDisplayed()
-        assertSplitDetail(episodes.first())
-        screen.onNodeWithTag("compact-detail-episodes-jump").performKeyInput { pressKey(Key.DirectionCenter) }
+        assertSingleOverview()
+        screen.onNodeWithTag("compact-detail-play").assertIsFocused()
+            .performKeyInput { pressKey(Key.DirectionRight) }
+        screen.onNodeWithTag("detail-episode-list").assertIsFocused().performKeyInput { pressKey(Key.DirectionCenter) }
         screen.onNodeWithTag(rowTag(episodes.first())).assertIsDisplayed().assertIsFocused()
-        screen.runOnIdle { assertNull("Jumping to the list must not open or play an episode", opened); assertEquals(0, plays) }
+        screen.runOnIdle { assertNull(opened); assertEquals(0, plays) }
         screen.onNodeWithTag(rowTag(episodes.first())).performKeyInput { pressKey(Key.DirectionCenter) }
         screen.runOnIdle { assertEquals(episodes.first(), opened); assertEquals(0, plays) }
     }
 
-    @Test fun tabletPlacesArtworkAndSummaryLeftOfEpisodes() {
-        render(series(listOf(episode)), tablet = true)
-        assertSplitDetail(episode)
+    @Test fun tvSeasonChangesRestoreFocusAfterBusyAndHandleEmptySeasons() {
+        val initial = series()
+        val detail = mutableStateOf(initial)
+        val busy = mutableStateOf(false)
+        var requested: MediaItem? = null
+        render(initial, detailState = detail, busy = busy, television = true,
+            onSeason = { requested = it; busy.value = true })
+        screen.onNodeWithTag("detail-episode-list").performClick()
+        screen.onNodeWithTag(seasonTag(special)).performSemanticsAction(SemanticsActions.RequestFocus) { assertTrue(it()) }
+        screen.onNodeWithTag(seasonTag(special)).assertIsFocused().performKeyInput { pressKey(Key.DirectionCenter) }
+        screen.onNodeWithTag(seasonTag(special)).assertIsNotEnabled()
+        screen.runOnIdle {
+            assertEquals(special, requested)
+            detail.value = series(emptyList()).copy(selectedSeasonId = special.id)
+            busy.value = false
+        }
+        screen.onNodeWithTag(seasonTag(special)).assertIsSelected().assertIsFocused()
+            .performKeyInput { pressKey(Key.DirectionRight) }
+        screen.onNodeWithTag(seasonTag(regular)).assertIsFocused().performKeyInput { pressKey(Key.DirectionCenter) }
+        screen.onNodeWithTag(seasonTag(regular)).assertIsNotEnabled()
+        screen.runOnIdle {
+            assertEquals(regular, requested)
+            detail.value = initial
+            busy.value = false
+        }
+        screen.onNodeWithTag(rowTag(episode)).assertIsDisplayed().assertIsFocused()
     }
 
-    @Test fun tabletKeepsEveryCastCardInLeftOverviewAndEpisodesVisibleOnRight() {
+    @Test fun tvDiscoveryJumpCanReachRetryWhileNoCardsAreAvailable() {
+        val episodes = (1..60).map { episode.copy(id = 20 + it, episodeNumber = it) }
+        val frame = mutableStateOf(DetailDiscoveryState(show, relatedLoading = true))
+        render(series(episodes), television = true, discovery = frame)
+        screen.onNodeWithTag("compact-detail-more").performClick()
+        screen.onNodeWithTag("compact-detail-discovery-jump").performClick()
+        screen.onNodeWithTag("compact-detail-discovery-heading").assertIsDisplayed().assertIsFocused()
+        screen.runOnIdle { frame.value = DetailDiscoveryState(show, relatedError = "목록을 불러올 수 없습니다") }
+        screen.onNodeWithTag("compact-detail-discovery-heading").assertIsFocused()
+            .performKeyInput { pressKey(Key.DirectionDown) }
+        screen.onNodeWithText("다시 시도").assertIsDisplayed().assertIsFocused()
+    }
+
+    @Test fun tvReturnsToTheLastEpisodeAfterOpeningItsDetail() {
+        val second = episode.copy(id = 22, episodeNumber = 2, title = "두 번째 회차")
+        val original = series(listOf(episode, second))
+        val detail = mutableStateOf(original)
+        render(original, detailState = detail, television = true, onOpen = { detail.value = MediaDetails(it) })
+        screen.onNodeWithTag("detail-episode-list").performClick()
+        screen.onNodeWithTag(rowTag(episode)).assertIsFocused().performKeyInput { pressKey(Key.DirectionDown) }
+        screen.onNodeWithTag(rowTag(second)).assertIsFocused().performKeyInput { pressKey(Key.DirectionCenter) }
+        screen.onNodeWithTag("compact-detail-title").assertTextEquals(second.title)
+        screen.runOnIdle { detail.value = original }
+        screen.onNodeWithTag(rowTag(second)).assertIsDisplayed().assertIsFocused()
+    }
+
+    @Test fun tabletUsesOneScrollablePageForOverviewAndEpisodes() {
+        var played: MediaItem? = null
+        render(series(), tablet = true, onPlay = { item, _ -> played = item })
+        assertSingleOverview()
+        screen.onNodeWithTag("detail-episode-list").performClick()
+        scrollToRow(episode)
+        screen.onNodeWithTag(rowTag(episode)).assertIsDisplayed()
+        screen.onNodeWithTag("mobile-episode-play-${compactMediaIdentity(episode)}").performClick()
+        screen.runOnIdle { assertEquals(episode, played) }
+    }
+
+    @Test fun tabletCanJumpPastLongEpisodeListToWrappedCast() {
         val cast = (0..11).map { CastMember("합성 배우 $it", "역할", ppkey = "person-$it") }
+        val episodes = (1..60).map { episode.copy(id = 20 + it, episodeNumber = it) }
         var selected: CastMember? = null
         var played = 0
-        render(series(listOf(episode)).copy(castMembers = cast), tablet = true,
+        render(series(episodes).copy(castMembers = cast), tablet = true,
             onActor = { selected = it }, onPlay = { _, _ -> played++ })
-        val firstEpisode = screen.onNodeWithTag(rowTag(episode)).assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+        screen.onNodeWithTag("compact-detail-more").performClick()
+        screen.onNodeWithTag("compact-detail-discovery-jump").performClick()
+        screen.onNodeWithTag("detail-cast").assertIsDisplayed()
+        screen.onNodeWithTag(rowTag(episodes.first())).assertDoesNotExist()
         screen.onNodeWithTag("detail-cast-11").performScrollTo().assertIsDisplayed().performClick()
-        val overview = screen.onNodeWithTag("detail-overview-pane").fetchSemanticsNode().boundsInRoot
-        val lastActor = screen.onNodeWithTag("detail-cast-11").fetchSemanticsNode().boundsInRoot
-        assertTrue("Cast stays inside the left overview", lastActor.left >= overview.left && lastActor.right <= overview.right)
-        val stillVisible = screen.onNodeWithTag(rowTag(episode)).assertIsDisplayed().fetchSemanticsNode().boundsInRoot
-        assertEquals("Scrolling cast must not scroll the episode list", firstEpisode.top, stillVisible.top, 1f)
         screen.runOnIdle { assertEquals(cast.last(), selected); assertEquals(0, played) }
     }
 
-    private fun assertSplitDetail(firstEpisode: MediaItem) {
-        val overview = screen.onNodeWithTag("detail-overview-pane").fetchSemanticsNode().boundsInRoot
-        val actions = screen.onNodeWithTag("detail-actions-pane").fetchSemanticsNode().boundsInRoot
-        val artwork = screen.onNodeWithTag("compact-detail-art", useUnmergedTree = true).fetchSemanticsNode().boundsInRoot
-        val summary = screen.onNodeWithTag("compact-detail-summary").fetchSemanticsNode().boundsInRoot
-        val episode = screen.onNodeWithTag(rowTag(firstEpisode)).fetchSemanticsNode().boundsInRoot
-        assertEquals(overview.width, actions.width, 1f)
-        assertTrue(artwork.right <= overview.right && summary.right <= overview.right)
-        assertTrue(overview.right < actions.left && actions.left <= episode.left)
+    private fun assertSingleOverview() {
+        val page = screen.onNodeWithTag("compact-detail").assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+        val art = screen.onNodeWithTag("compact-detail-art", useUnmergedTree = true).assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+        val play = screen.onNodeWithTag("compact-detail-play").assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+        val summary = screen.onNodeWithTag("compact-detail-summary").assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+        assertTrue("The backdrop spans the page", art.width >= page.width * .9f)
+        assertTrue("Synopsis follows the play controls", play.bottom <= summary.top)
+        screen.onNodeWithTag("detail-overview-pane").assertDoesNotExist()
+        screen.onNodeWithTag("detail-actions-pane").assertDoesNotExist()
     }
 
     @Suppress("DEPRECATION")
@@ -313,9 +382,9 @@ class CompactDetailScreenTest {
         onVersion: (Int?) -> Unit = {},
         onWatchOptions: (MediaItem) -> Unit = {},
         onWatched: (MediaItem, Boolean) -> Unit = { _, _ -> },
-        overviewFirst: Boolean = false,
         television: Boolean = false,
         tablet: Boolean = false,
+        discovery: State<DetailDiscoveryState>? = null,
         onActor: (CastMember) -> Unit = {},
     ) {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
@@ -325,24 +394,34 @@ class CompactDetailScreenTest {
             uiMode = (uiMode and Configuration.UI_MODE_TYPE_MASK.inv()) or Configuration.UI_MODE_TYPE_TELEVISION
         }) else base
         screen.mainClock.autoAdvance = true
-        screen.setContent {
+        val content: @Composable () -> Unit = {
             inputModeManager = LocalInputModeManager.current
             val configuration = Configuration(LocalConfiguration.current).apply {
                 smallestScreenWidthDp = if (tablet) 600 else 360
             }
             CompositionLocalProvider(LocalContext provides context, LocalConfiguration provides configuration) {
-            MaterialTheme(colorScheme = darkColorScheme(), typography = CompactTypography, shapes = CompactShapes) {
-                Surface {
-                CompactDetailContent(detailState?.value ?: detail, versions, selectedPart?.value,
-                    busy?.value ?: false, error?.value, unlocked?.value ?: false,
-                    onPlay, onOpen, onSeason, onVersion, onWatchOptions, onWatched,
-                    artwork = { item, modifier -> Image(painterResource(R.drawable.cinema_paradiso_backdrop), null,
-                        modifier.testTag(artTag(item)), contentScale = ContentScale.Crop) },
-                    overviewFirst = overviewFirst, ratingScope = "device-test-account",
-                    libraries = listOf(Library(7, "합성 TV", "tv")), onSelectActor = onActor)
+                MaterialTheme(colorScheme = darkColorScheme(), typography = CompactTypography, shapes = CompactShapes) {
+                    Surface {
+                        val current = detailState?.value ?: detail
+                        rememberSaveableStateHolder().SaveableStateProvider(compactMediaIdentity(current.item)) {
+                            CompactDetailContent(current, versions, selectedPart?.value,
+                                busy?.value ?: false, error?.value, unlocked?.value ?: false,
+                                onPlay, onOpen, onSeason, onVersion, onWatchOptions, onWatched,
+                                artwork = { item, modifier -> Image(painterResource(R.drawable.cinema_paradiso_backdrop), null,
+                                    modifier.testTag(artTag(item)), contentScale = ContentScale.Crop) },
+                                ratingScope = "device-test-account",
+                                discovery = discovery?.value,
+                                libraries = listOf(Library(7, "합성 TV", "tv")), onSelectActor = onActor)
+                        }
+                    }
                 }
             }
-            }
+        }
+        screen.setContent {
+            if (television || tablet) {
+                val size = DpSize(1280.dp, if (television) 720.dp else 800.dp)
+                DeviceConfigurationOverride(DeviceConfigurationOverride.ForcedSize(size)) { content() }
+            } else content()
         }
         screen.waitForIdle()
     }
