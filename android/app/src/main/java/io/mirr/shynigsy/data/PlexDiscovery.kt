@@ -20,8 +20,9 @@ internal fun plexCast(row: JSONObject, client: PlexClient): List<CastMember> =
             client.resource("/photo/:/transcode")?.newBuilder()?.addQueryParameter("url", it.toString())
                 ?.addQueryParameter("width", "160")?.addQueryParameter("height", "220")?.build()
         }
-        CastMember(name, role.stringOrNull("role").orEmpty(), portrait?.toString(), ppkey = role.intOrNull("id")?.toString())
-    }.distinctBy { it.key }
+        CastMember(name, role.stringOrNull("role").orEmpty(), portrait?.toString(),
+            ppkey = role.intOrNull("id")?.toString(), gender = role.castGender())
+    }.withCastGenders().distinctBy { it.key }
 
 internal fun plexFiles(row: JSONObject): List<MediaFileInfo> = row.optJSONArray("Media")?.objects().orEmpty().flatMap { media ->
     media.optJSONArray("Part")?.objects().orEmpty().mapNotNull { part ->

@@ -21,6 +21,7 @@ import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.captureToImage
+import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.longClick
 import androidx.compose.ui.test.onNodeWithTag
@@ -29,6 +30,7 @@ import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performTouchInput
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
@@ -72,6 +74,10 @@ class DetailDiscoveryUiTest {
         screen.onNodeWithTag("detail-cast").performScrollTo()
         screen.onNodeWithTag("detail-cast-placeholder-0", useUnmergedTree = true).assertIsDisplayed()
         screen.onNodeWithTag("detail-cast-placeholder-1", useUnmergedTree = true).assertExists()
+        val portrait = screen.onNodeWithTag("detail-cast-portrait-0", useUnmergedTree = true).fetchSemanticsNode().size
+        assertEquals(portrait.width, portrait.height)
+        assertEquals(portrait, screen.onNodeWithTag("detail-cast-placeholder-0", useUnmergedTree = true)
+            .fetchSemanticsNode().size)
         screen.onNodeWithTag("detail-cast-1").assertIsNotEnabled()
         screen.onNodeWithTag("detail-cast-0").performClick().assertIsSelected()
         screen.onNodeWithTag("detail-actor-scope").assertDoesNotExist()
@@ -240,7 +246,9 @@ class DetailDiscoveryUiTest {
             detail.value = MediaDetails(show, children = listOf(parent), castMembers = listOf(actor))
             frame.value = DetailDiscoveryState(show, relatedLoading = true)
         }
-        val episode = screen.onNodeWithTag("compact-episode-${compactMediaIdentity(parent)}").assertIsDisplayed()
+        val row = "compact-episode-${compactMediaIdentity(parent)}"
+        screen.onNodeWithTag("compact-detail").performScrollToNode(hasTestTag(row))
+        val episode = screen.onNodeWithTag(row).assertIsDisplayed()
             .fetchSemanticsNode().boundsInRoot
         // A short viewport can omit the lazy footer entirely; if composed, it follows the episode.
         screen.onAllNodesWithTag("detail-cast").fetchSemanticsNodes().firstOrNull()?.let { cast ->
@@ -257,10 +265,11 @@ class DetailDiscoveryUiTest {
         var opened = 0
         var played = 0
         render(frame, detail = detail, onOpen = { opened++ }, onPlay = { _, _ -> played++ })
-        screen.onNodeWithTag("compact-episode-${compactMediaIdentity(episodes.first())}").assertExists()
+        screen.onNodeWithTag("detail-episode-list").assertIsDisplayed()
         screen.onNodeWithTag("compact-detail-more").performClick()
         screen.onNodeWithTag("compact-detail-discovery-jump").assertIsDisplayed().performClick()
         screen.onNodeWithTag("detail-cast").assertIsDisplayed()
+        screen.onNodeWithTag("compact-episode-${compactMediaIdentity(episodes.first())}").assertDoesNotExist()
         screen.runOnIdle { assertEquals(0, opened); assertEquals(0, played) }
     }
 

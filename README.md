@@ -1,10 +1,18 @@
 # shyniflex
 
+## PLEXMINI 1.0.54 시리즈 재생과 작품 상세
+
+시리즈를 재생할 때 화면을 한 번 누르면 작품명 옆에 시즌과 회차가 함께 표시됩니다. 영화는 제목만 표시됩니다.
+
+태블릿과 Android TV의 작품 상세에서 휴대폰처럼 배경 이미지와 재생 버튼 아래로 줄거리, 회차, 출연진과 관련 작품을 스크롤할 수 있습니다. 출연진 사진은 원형으로 표시되며, TV에서 ‘회차 보기’를 선택하면 리모컨 초점도 회차로 이동합니다.
+
+출연진 사진이 없거나 불러오지 못하면 앱에 내장된 캐릭터 그림이 표시됩니다. 서버에 성별 정보가 없으면 모자와 안경을 쓴 캐릭터를 사용합니다.
+
+**PLEXMINI 1.0.54**(빌드 55) [설치 파일과 대응 소스](https://github.com/bluemirr8520-lgtm/shyniflex/releases/tag/plexmini-renewed-v1.0.54)
+
 ## PLEXMINI 1.0.53 TV 시작 화면
 
 Android TV에서 앱을 열 때 검색창이 잠깐 나타나던 문제를 수정했습니다. 검색은 리모컨으로 직접 선택하면 열립니다.
-
-**PLEXMINI 1.0.53**(빌드 54) [설치 파일과 대응 소스](https://github.com/bluemirr8520-lgtm/shyniflex/releases/tag/plexmini-renewed-v1.0.53)
 
 ## PLEXMINI 1.0.52 그라데이션 개선
 

@@ -90,7 +90,7 @@ private fun PlexSessionBrowser(appName: String, model: PlexBrowseModel, play: (M
         else -> null
     }
     val home = page is PlexPage.Home
-    val mobileDetail = !television && page is PlexPage.Detail
+    val showingDetail = page is PlexPage.Detail
     val search = page is PlexPage.Search
     val title = when (page) {
         is PlexPage.Detail -> page.item.title
@@ -107,12 +107,12 @@ private fun PlexSessionBrowser(appName: String, model: PlexBrowseModel, play: (M
     BackHandler(enabled = !home && menu == null && watchItem == null) { model.back() }
     val screens = rememberSaveableStateHolder()
     Scaffold(
-        contentWindowInsets = if (mobileDetail || (!television && home)) WindowInsets(0, 0, 0, 0)
+        contentWindowInsets = if (showingDetail || (!television && home)) WindowInsets(0, 0, 0, 0)
             else WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Top),
         topBar = {
-            if (!home && !mobileDetail && !television) {
+            if (!home && !showingDetail && !television) {
                 PlezyBrowseHeader(title, model::back, if (search) null else ({ menu = BrowserMenu.LIBRARIES }), model::reload)
-            } else if (!home && !mobileDetail) {
+            } else if (!home && !showingDetail) {
                 Row(Modifier.fillMaxWidth().statusBarsPadding().padding(start = 28.dp, end = 36.dp, top = 16.dp),
                     verticalAlignment = Alignment.CenterVertically) {
                     IconButton(onClick = model::back, modifier = Modifier.tvOnlyFocus()) {
@@ -125,7 +125,7 @@ private fun PlexSessionBrowser(appName: String, model: PlexBrowseModel, play: (M
             }
         },
         bottomBar = {
-            if (!television && (!mobileDetail || tablet)) {
+            if (!television && !showingDetail) {
                 Row(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.background)
                     .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom)),
                     verticalAlignment = Alignment.CenterVertically) {

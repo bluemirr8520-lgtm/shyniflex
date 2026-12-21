@@ -244,6 +244,22 @@ class PlexClientTest {
         assertEquals(85, verifiedCreditsNextEpisode(spec, neighbors)?.id)
     }
 
+    @Test fun sparseChildrenAndPlaybackRetainTheSeriesNameFromTheShow() = runBlocking {
+        val show = MediaItem(500, 9, "작품 제목", "show")
+        container("Metadata", JSONObject("""{"ratingKey":502,"type":"season","title":"시즌 2","index":2}"""))
+        val season = client.children(show).single()
+        val row = episode(85, 2, 2).apply {
+            remove("grandparentTitle"); remove("grandparentRatingKey"); remove("parentIndex")
+        }
+        container("Metadata", row)
+        val listed = client.children(season).single()
+        container("Metadata", row)
+        val playing = client.playback(listed)
+        assertEquals("작품 제목", playing.controllerTitle)
+        assertEquals(2, playing.sourceItem?.seasonNumber)
+        assertEquals(2, playing.sourceItem?.episodeNumber)
+    }
+
     @Test fun autoNextUsesKnownSeasonAndKeepsIdentityWhenPlexOmitsRepeatedParentFields() = runBlocking {
         val first = episode(84, 2, 1).apply { remove("parentIndex") }
         container("Metadata", first)
@@ -252,7 +268,7 @@ class PlexClientTest {
         val seasonTwo = JSONObject("""{"ratingKey":502,"type":"season","title":"S2","index":2}""")
         container("Metadata", seasonOne, seasonTwo)
         val next = episode(85, 2, 2).apply {
-            remove("parentRatingKey"); remove("grandparentRatingKey"); remove("parentIndex")
+            remove("parentRatingKey"); remove("grandparentRatingKey"); remove("parentIndex"); remove("grandparentTitle")
         }
         container("Metadata", first, next)
         val neighbors = client.neighbors(original, includePrevious = false)
@@ -266,6 +282,7 @@ class PlexClientTest {
         container("Metadata", next)
         val nextPlayback = client.playback(target)
         assertEquals(500, nextPlayback.viewItemId)
+        assertEquals("Show", nextPlayback.controllerTitle)
         assertEquals(2, nextPlayback.sourceItem?.seasonNumber)
         assertEquals(server.url("/plex/library/parts/1085/video.mkv").toString(), nextPlayback.url)
     }

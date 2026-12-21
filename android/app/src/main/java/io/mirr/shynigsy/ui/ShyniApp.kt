@@ -187,7 +187,7 @@ fun ShyniApp(
     val onWatchOptions: (MediaItem) -> Unit = { if (canChangeWatchState(it)) watchOptions = it }
     val detail = state.detailStack.lastOrNull()
     val completedEpisodePending = state.completedEpisodePending?.takeIf { !it.isSpoiler || state.spoilerUnlocked }
-    val mobileDetail = state.loggedIn && !tv && detail != null && completedEpisodePending == null
+    val showingDetail = state.loggedIn && detail != null && completedEpisodePending == null
     LaunchedEffect(state.loggedIn) {
         if (!state.loggedIn) {
             studyPreferencesOpen = false
@@ -229,10 +229,10 @@ fun ShyniApp(
     MaterialTheme(colorScheme = MaterialTheme.colorScheme, typography = CompactTypography, shapes = CompactShapes) {
         Scaffold(
             containerColor = AppBackground,
-            contentWindowInsets = if (mobileDetail) WindowInsets(0, 0, 0, 0)
+            contentWindowInsets = if (showingDetail) WindowInsets(0, 0, 0, 0)
                 else androidx.compose.material3.ScaffoldDefaults.contentWindowInsets,
             topBar = {
-                if (state.loggedIn && completedEpisodePending == null && !mobileDetail) {
+                if (state.loggedIn && completedEpisodePending == null && !showingDetail) {
                     // The home hero owns its transparent cinema header on phones.
                     if (tv || detail != null || state.library != null || state.searchOpen) {
                     Column(Modifier.statusBarsPadding()) {
@@ -258,7 +258,7 @@ fun ShyniApp(
                 )
             },
             bottomBar = {
-                if (state.loggedIn && !tv && completedEpisodePending == null && !mobileDetail) {
+                if (state.loggedIn && !tv && completedEpisodePending == null && !showingDetail) {
                     CinemaHomeBottomNavigation(
                         homeSelected = !mobileMoreOpen && !libraryPickerOpen && detail == null && state.library == null && !state.searchOpen,
                         searchSelected = !mobileMoreOpen && !libraryPickerOpen && detail == null && state.searchOpen,
@@ -1108,6 +1108,7 @@ internal fun WatchedOptionsDialog(item: MediaItem, onDismiss: () -> Unit, onSetW
 internal fun Poster(item: MediaItem, viewModel: AppViewModel, modifier: Modifier = Modifier,
     contentScale: ContentScale = ContentScale.Crop, transparentBackground: Boolean = false,
     imageUrl: String? = item.poster, imageAlignment: Alignment = Alignment.Center,
+    placeholder: androidx.compose.ui.graphics.painter.Painter? = null,
     onArtworkSettled: () -> Unit = {}) {
     val context = LocalContext.current
     val artworkSettled by rememberUpdatedState(onArtworkSettled)
@@ -1124,8 +1125,9 @@ internal fun Poster(item: MediaItem, viewModel: AppViewModel, modifier: Modifier
             .build()
     }
     Box(if (transparentBackground) modifier else modifier.background(Panel), contentAlignment = Alignment.Center) {
-        Icon(Icons.Rounded.Movie, null, tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(38.dp))
+        if (placeholder == null) Icon(Icons.Rounded.Movie, null, tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(38.dp))
         AsyncImage(model = request, contentDescription = "${item.title} 포스터",
+            placeholder = placeholder, error = placeholder,
             modifier = Modifier.fillMaxSize(), contentScale = contentScale, alignment = imageAlignment,
             onSuccess = { artworkSettled() }, onError = { artworkSettled() })
     }

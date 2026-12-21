@@ -32,6 +32,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.mirr.shynigsy.data.MediaItem
@@ -40,7 +41,7 @@ import java.time.format.DateTimeFormatter
 import java.time.format.FormatStyle
 
 internal fun LazyListScope.mobileDetailEpisodes(
-    children: List<MediaItem>,
+    episodes: List<MediaItem>,
     seasons: List<MediaItem>,
     selectedSeason: MediaItem?,
     busy: Boolean,
@@ -49,29 +50,36 @@ internal fun LazyListScope.mobileDetailEpisodes(
     onWatchOptions: (MediaItem) -> Unit,
     onPlay: (MediaItem, Boolean) -> Unit,
     artwork: @Composable (MediaItem, Modifier) -> Unit,
+    gutter: Dp, remote: DetailRemoteFocus?, onWatchedChange: (MediaItem, Boolean) -> Unit,
 ) {
-    val episodes = children.filter { it.type == "episode" }
     item(key = "mobile-episode-count", contentType = "episode-count") {
         Column(Modifier.fillMaxWidth().windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal))
             .padding(top = 16.dp, bottom = 8.dp)) {
-            Row(Modifier.padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically,
+            Row(Modifier.padding(horizontal = gutter), verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("에피소드", Modifier.semantics { heading() }, color = MaterialTheme.colorScheme.onBackground,
                     fontWeight = FontWeight.Bold, fontSize = 20.sp, lineHeight = 27.sp)
                 if (episodes.isNotEmpty()) Text("${episodes.size}개", Modifier.testTag("mobile-episode-count"),
                     color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 14.sp, lineHeight = 20.sp)
             }
-            if (seasons.isNotEmpty()) MobileSeasonChips(seasons, selectedSeason, busy, onSelectSeason)
+            if (seasons.isNotEmpty()) MobileSeasonChips(seasons, selectedSeason, busy, onSelectSeason, gutter, remote)
         }
     }
     items(episodes, key = ::compactMediaIdentity, contentType = { "episode" }) { episode ->
-        MobileEpisodeRow(episode, busy, onOpen, onWatchOptions, onPlay, artwork)
+        if (remote != null) {
+            Box(Modifier.fillMaxWidth().padding(horizontal = gutter, vertical = 4.dp)) {
+                CompactEpisodeRow(episode, busy, onOpen, onWatchOptions, artwork,
+                    modifier = remote.episodeModifier(compactMediaIdentity(episode)),
+                    onWatchedChange = onWatchedChange, television = true)
+            }
+        } else MobileEpisodeRow(episode, busy, onOpen, onWatchOptions, onPlay, artwork, gutter)
     }
 }
 
 @Composable
 private fun MobileSeasonChips(
     seasons: List<MediaItem>, current: MediaItem?, busy: Boolean, onSelect: (MediaItem) -> Unit,
+    gutter: Dp, remote: DetailRemoteFocus?,
 ) {
     val selectedIndex = seasons.indexOfFirst { it.id == current?.id }.coerceAtLeast(0)
     val state = rememberLazyListState(initialFirstVisibleItemIndex = selectedIndex)
@@ -80,7 +88,7 @@ private fun MobileSeasonChips(
     }
     val colors = MaterialTheme.colorScheme
     LazyRow(Modifier.fillMaxWidth().padding(top = 10.dp).selectableGroup().testTag("compact-seasons"), state = state,
-        contentPadding = PaddingValues(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        contentPadding = PaddingValues(horizontal = gutter), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         items(seasons, key = ::compactMediaIdentity) { season ->
             val selected = season.id == current?.id
             val label = when (season.seasonNumber) {
@@ -88,8 +96,14 @@ private fun MobileSeasonChips(
                 null -> season.title
                 else -> "시즌 ${season.seasonNumber}"
             }
-            Box(Modifier.heightIn(min = 48.dp).clip(CircleShape)
-                .selectable(selected = selected, enabled = !busy, role = Role.Tab, onClick = { onSelect(season) })
+            Box(Modifier.heightIn(min = 48.dp)
+                .then(remote?.seasonModifier(selected) ?: Modifier).detailActionFocus().clip(CircleShape)
+                .selectable(selected = selected, enabled = !busy, role = Role.Tab, onClick = {
+                    // A blocking season request disables these chips and clears TV focus.
+                    // Queue one jump for the new list, including the empty-season fallback.
+                    if (!selected) remote?.jump = DetailSection.EPISODES
+                    onSelect(season)
+                })
                 .testTag("compact-season-${compactMediaIdentity(season)}"), contentAlignment = Alignment.Center) {
                 Text(label, Modifier.background(if (selected) colors.onBackground else colors.onBackground.copy(alpha = .075f),
                     CircleShape).padding(horizontal = 16.dp, vertical = 8.dp),
@@ -108,6 +122,7 @@ private fun MobileEpisodeRow(
     onWatchOptions: (MediaItem) -> Unit,
     onPlay: (MediaItem, Boolean) -> Unit,
     artwork: @Composable (MediaItem, Modifier) -> Unit,
+    gutter: Dp,
 ) {
     val identity = compactMediaIdentity(item)
     val config = LocalConfiguration.current
@@ -127,7 +142,7 @@ private fun MobileEpisodeRow(
     val foreground = MaterialTheme.colorScheme.onBackground
     val secondary = foreground.copy(alpha = .64f)
     Box(Modifier.fillMaxWidth().windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal))
-        .padding(horizontal = 16.dp)) {
+        .padding(horizontal = gutter)) {
         Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
             .combinedClickable(enabled = !busy, onClick = { onOpen(item) },
                 onLongClickLabel = "시청 상태 변경", onLongClick = { onWatchOptions(item) })

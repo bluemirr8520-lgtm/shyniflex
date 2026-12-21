@@ -56,22 +56,31 @@ class PlexIndividualFileSelectorTest {
         screen.runOnIdle { assertEquals(12, selected.value); assertEquals(12, played) }
     }
 
-    @Test fun tabletKeepsIndividualFileChoicesInTheActionPane() {
+    @Test fun tabletOpensTheFileDialogAndKeepsTheChosenDisc() {
         render(1280, 800)
-        screen.onNodeWithTag("individual-file-12").performScrollTo().performClick().assertIsSelected()
-        screen.onNodeWithTag("individual-file-11").assertIsNotSelected()
+        screen.onNodeWithTag("individual-file-selector").assertDoesNotExist()
+        screen.onNodeWithTag("compact-detail-file-choice").performScrollTo().performClick()
+        screen.onNodeWithTag("individual-file-11").assertIsSelected()
+        screen.onNodeWithTag("individual-file-12").performScrollTo().assertIsNotSelected().performClick()
+        screen.onNodeWithTag("individual-file-selector").assertDoesNotExist()
+        screen.onNodeWithTag("compact-detail-file-choice").assertTextContains(files[1].label)
         screen.onNodeWithTag("compact-detail-play").performScrollTo().performClick()
         screen.runOnIdle { assertEquals(12, played) }
     }
 
     @Test fun televisionRemoteSelectsTheSecondFileWithoutChangingResolution() {
         render(1280, 720, television = true)
-        screen.onNodeWithTag("individual-file-11").performScrollTo()
         screen.runOnIdle { inputMode.requestInputMode(InputMode.Keyboard) }
+        screen.onNodeWithTag("compact-detail-play").assertIsFocused()
+        screen.onNodeWithTag("compact-detail-file-choice").performScrollTo()
+            .performSemanticsAction(SemanticsActions.RequestFocus) { it() }
+            .assertIsFocused().performKeyInput { pressKey(Key.DirectionCenter) }
         screen.onNodeWithTag("individual-file-11").performSemanticsAction(SemanticsActions.RequestFocus) { it() }
             .assertIsFocused().performKeyInput { pressKey(Key.DirectionDown) }
         screen.onNodeWithTag("individual-file-12").assertIsFocused()
-            .performKeyInput { pressKey(Key.DirectionCenter) }.assertIsSelected()
+            .performKeyInput { pressKey(Key.DirectionCenter) }
+        screen.onNodeWithTag("individual-file-selector").assertDoesNotExist()
+        screen.onNodeWithTag("compact-detail-file-choice").assertTextContains(files[1].label)
         screen.onNodeWithTag("compact-detail-play").performScrollTo().performClick()
         screen.runOnIdle { assertEquals(12, played) }
     }
@@ -88,6 +97,7 @@ class PlexIndividualFileSelectorTest {
     private fun render(width: Int, height: Int, television: Boolean = false) {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         check(instrumentation.targetContext.packageName.endsWith(".debug") ||
+            instrumentation.targetContext.packageName == "io.mirr.shyniflex.plex.renewed.tvqa" ||
             instrumentation.targetContext.packageName.endsWith(".spoilerqa"))
         instrumentation.setInTouchMode(!television)
         screen.setContent {

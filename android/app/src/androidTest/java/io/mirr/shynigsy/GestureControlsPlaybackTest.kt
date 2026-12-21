@@ -406,9 +406,10 @@ class GestureControlsPlaybackTest {
 
     @Test fun skipGesturesKeepControlsHiddenAndOnlySingleTapShowsThem() = withFixture(false,
         sourceItem = MediaItem(1, 1, "제스처 회귀 검사", "episode", viewItemId = 1,
-            showTitle = "합성 작품 제목")) { scenario ->
+            showTitle = "합성 작품 제목", seasonNumber = 2, episodeNumber = 6)) { scenario ->
         fun assertTitleHidden() = scenario.onActivity { activity ->
             assertFalse("The work title follows the hidden controller", activity.findViewById<View>(R.id.player_title).isShown)
+            assertFalse(activity.findViewById<View>(R.id.player_episode).isShown)
         }
         var view: PlayerView? = null
         var gesture: Media3GestureView? = null
@@ -452,6 +453,10 @@ class GestureControlsPlaybackTest {
             val title = activity.findViewById<TextView>(R.id.player_title)
             assertTrue("A single tap reveals the upper work title", title.isShown)
             assertEquals("The header must show the work rather than its episode title", "합성 작품 제목", title.text.toString())
+            val episode = activity.findViewById<TextView>(R.id.player_episode)
+            assertTrue(episode.isShown)
+            assertEquals("시즌 2 6화", episode.text.toString())
+            assertTrue(title.right <= episode.left)
         }
         if (InstrumentationRegistry.getArguments().getString("capturePlayer") == "true") {
             val instrumentation = InstrumentationRegistry.getInstrumentation()
@@ -478,6 +483,7 @@ class GestureControlsPlaybackTest {
         drag(overlay, .82f, .47f, .45f) {
             assertFalse("A skip gesture hides controls while the finger is still down", nativeView.isControllerFullyVisible)
             assertFalse("A skip gesture also hides the work title", nativeView.findViewById<View>(R.id.player_title).isShown)
+            assertFalse(nativeView.findViewById<View>(R.id.player_episode).isShown)
             assertFalse("A skip gesture also hides the lock button while the finger is still down",
                 nativeView.rootView.findViewById<View>(R.id.player_lock).isShown)
             assertFalse("A skip gesture immediately hides subtitle selection",

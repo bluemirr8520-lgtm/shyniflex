@@ -2,6 +2,14 @@ package io.mirr.shynigsy.ui
 
 import android.view.KeyEvent
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.layout.Arrangement
@@ -18,9 +26,8 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Person
-import androidx.compose.material3.Icon
+import androidx.compose.foundation.Image
+import androidx.compose.ui.res.painterResource
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -45,11 +52,20 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.mirr.shynigsy.DetailDiscoveryState
 import io.mirr.shynigsy.canDiscoverActorWorks
+import io.mirr.shynigsy.R
+import io.mirr.shynigsy.data.CastGender
 import io.mirr.shynigsy.data.CastMember
 import io.mirr.shynigsy.data.Library
 import io.mirr.shynigsy.data.MediaItem
 import io.mirr.shynigsy.detailDiscoveryKey
 import io.mirr.shynigsy.visibleDetailWorks
+
+@Composable
+internal fun castIllustration(actor: CastMember) = painterResource(when (actor.gender) {
+    CastGender.MALE -> R.drawable.cast_male
+    CastGender.FEMALE -> R.drawable.cast_female
+    CastGender.UNKNOWN -> R.drawable.cast_neutral
+})
 
 internal fun discoveryActorTarget(actor: CastMember) = "cast:${actor.key}"
 internal fun discoveryWorkTarget(section: String, item: MediaItem) = "$section:${detailDiscoveryKey(item)}"
@@ -106,22 +122,32 @@ internal fun DetailDiscoverySections(
                 cast.forEachIndexed { index, actor -> key(actor.key) {
                     val supported = canDiscoverActorWorks(actor, parent, libraries, spoilerUnlocked)
                     val selected = frame?.selectedActor?.key == actor.key
+                    var focused by remember { mutableStateOf(false) }
                     CompactMenuAction(onClick = { onActor(actor) },
                         modifier = targetModifier(discoveryActorTarget(actor)).width(88.dp)
+                            .onFocusChanged { focused = it.isFocused }
                             .testTag("detail-cast-$index").semantics { this.selected = selected },
                         enabled = !busy && supported, selected = selected,
                         contentPadding = PaddingValues(6.dp)) {
                         Column(horizontalAlignment = Alignment.CenterHorizontally,
                             verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                            if (!actor.portrait.isNullOrBlank()) portrait(actor, Modifier.size(72.dp, 96.dp).clearAndSetSemantics { })
-                            else Box(Modifier.size(72.dp, 96.dp).testTag("detail-cast-placeholder-$index")
-                                .background(MaterialTheme.colorScheme.surfaceContainer),
+                            val outline = if (focused || selected) Modifier.border(
+                                if (focused) 3.dp else 2.dp, MaterialTheme.colorScheme.primary, CircleShape)
+                                else Modifier
+                            Box(Modifier.size(72.dp).clip(CircleShape)
+                                .background(MaterialTheme.colorScheme.surfaceContainer)
+                                .then(outline).testTag("detail-cast-portrait-$index"),
                                 contentAlignment = Alignment.Center) {
-                                Icon(Icons.Rounded.Person, null, Modifier.size(30.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                                if (!actor.portrait.isNullOrBlank()) {
+                                    portrait(actor, Modifier.fillMaxSize().clearAndSetSemantics { })
+                                } else {
+                                    Image(castIllustration(actor), null, Modifier.fillMaxSize()
+                                        .testTag("detail-cast-placeholder-$index"))
+                                }
                             }
-                            Text(actor.name, fontSize = 12.sp, maxLines = 2, overflow = TextOverflow.Ellipsis,
+                            Text(actor.name, textAlign = TextAlign.Center, fontSize = 12.sp, maxLines = 2, overflow = TextOverflow.Ellipsis,
                                 color = LocalContentColor.current)
-                            if (actor.role.isNotBlank()) Text(actor.role, fontSize = 10.sp, maxLines = 2,
+                            if (actor.role.isNotBlank()) Text(actor.role, textAlign = TextAlign.Center, fontSize = 10.sp, maxLines = 2,
                                 overflow = TextOverflow.Ellipsis, color = MaterialTheme.colorScheme.onSurfaceVariant)
                             if (!supported) Text("작품 정보 없음", fontSize = 10.sp,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant)

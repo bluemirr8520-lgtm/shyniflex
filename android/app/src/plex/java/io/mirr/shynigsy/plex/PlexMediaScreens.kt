@@ -216,12 +216,14 @@ internal fun PlexDetails(detail: PlexPage.Detail, model: PlexBrowseModel, play: 
         childrenLoading = model.busy || detail.childrenLoading,
         spoilerUnlocked = false, onPlay = play, onOpenItem = model::openItem, onSelectSeason = model::selectSeason,
         onSelectVersion = model::selectVersion, onWatchOptions = onWatch, onWatchedChange = model::setWatched,
-        artwork = { item, modifier -> PlexMediaArtwork(item, model, modifier) }, overviewFirst = true,
+        artwork = { item, modifier -> PlexMediaArtwork(item, model, modifier) },
         onBack = model::back, onRefreshDetail = model::reload, ratingScope = model.libraryOrderScope,
         backdropArtwork = { item, modifier -> PlexArtwork(item.backdrop ?: item.thumbnail ?: item.poster, model,
             modifier, backdrop = true, alignment = Alignment.Center) },
         discovery = discovery.state, libraries = model.libraries, onSelectActor = discovery.selectActor,
-        onRetryRelated = discovery.retryRelated, portrait = { actor, modifier -> PlexArtwork(actor.portrait, model, modifier) },
+        onRetryRelated = discovery.retryRelated, portrait = { actor, modifier ->
+            PlexArtwork(actor.portrait, model, modifier, placeholder = castIllustration(actor))
+        },
         fileInformation = if (detail.item.playable) ({
             val files = detail.files.filter { detail.selectedPartId == null || it.partId == detail.selectedPartId }
             FileInformationSection(files, model.busy, model.error, onRetry = model::reload)
@@ -236,7 +238,8 @@ internal fun PlexMediaArtwork(item: MediaItem, model: PlexBrowseModel, modifier:
 
 @Composable
 internal fun PlexArtwork(url: String?, model: PlexBrowseModel, modifier: Modifier, backdrop: Boolean = false,
-    alignment: Alignment = if (backdrop) Alignment.CenterEnd else Alignment.Center) {
+    alignment: Alignment = if (backdrop) Alignment.CenterEnd else Alignment.Center,
+    placeholder: androidx.compose.ui.graphics.painter.Painter? = null) {
     val context = LocalContext.current
     val request = remember(model.artworkSession, url) {
         val headers = url?.let(model::headersFor).orEmpty()
@@ -247,8 +250,9 @@ internal fun PlexArtwork(url: String?, model: PlexBrowseModel, modifier: Modifie
     }
     Box(if (backdrop) modifier else modifier.background(MaterialTheme.colorScheme.surfaceContainer),
         contentAlignment = Alignment.Center) {
-        if (!backdrop) CinemaIcon(CinemaGlyph.Movie, null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
+        if (placeholder == null && !backdrop) CinemaIcon(CinemaGlyph.Movie, null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
         if (request != null) AsyncImage(request, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop,
-            alignment = alignment)
+            alignment = alignment, placeholder = placeholder, error = placeholder)
+        else if (placeholder != null) androidx.compose.foundation.Image(placeholder, null, Modifier.fillMaxSize())
     }
 }

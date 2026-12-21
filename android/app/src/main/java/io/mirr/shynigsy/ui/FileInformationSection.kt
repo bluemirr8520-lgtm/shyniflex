@@ -43,7 +43,7 @@ internal fun FileInformationSection(
     television: Boolean = LocalContext.current.isTelevision(),
 ) {
     Column(modifier.fillMaxWidth().testTag("detail-file-information"), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
+        Row(Modifier.informationFocus(television), verticalAlignment = Alignment.CenterVertically) {
             Icon(Icons.Rounded.Description, null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.primary)
             Spacer(Modifier.width(6.dp))
             Text("파일 정보", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.semantics { heading() })

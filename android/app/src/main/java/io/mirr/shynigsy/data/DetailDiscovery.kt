@@ -7,6 +7,7 @@ data class CastMember(
     val portrait: String? = null,
     val tmdbId: Int? = null,
     val ppkey: String? = null,
+    val gender: CastGender = CastGender.UNKNOWN,
 ) {
     private val lookupPpkey: String? get() = ppkey?.trim()?.takeIf {
         it.isNotEmpty() && it.length <= 200 && it.none { character -> character.isISOControl() }

@@ -8,6 +8,24 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class PlexDiscoveryTest {
+    @Test fun onlyExplicitGenderOnTheSamePlexActorAffectsThePortrait() {
+        val client = PlexClient("https://media.example/pms", "test-token", "test-device")
+        val row = JSONObject("""{
+            "Role":[
+                {"id":1,"tag":"번역 이름","role":"남성"},
+                {"id":1,"tag":"Original","gender":"F"},
+                {"id":2,"tag":"번역 이름","gender":1},
+                {"id":3,"tag":"Another","personGender":"남성"},
+                {"id":4,"tag":"Other","role":"여성"}
+            ]
+        }""")
+        val actors = plexCast(row, client)
+        assertEquals(listOf(CastGender.FEMALE, CastGender.UNKNOWN, CastGender.MALE, CastGender.UNKNOWN),
+            actors.map { it.gender })
+        assertEquals("번역 이름", actors.first().name)
+        assertEquals("ppkey:1", actors.first().key)
+    }
+
     @Test fun rolesAndFileInformationUsePmsIdentifiersAndFileBasenames() {
         val client = PlexClient("https://media.example/pms", "test-token", "test-device")
         val row = JSONObject("""{

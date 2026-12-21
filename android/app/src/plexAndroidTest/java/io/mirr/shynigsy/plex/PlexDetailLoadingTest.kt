@@ -1,12 +1,22 @@
 package io.mirr.shynigsy.plex
 
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertIsSelected
+import androidx.compose.ui.test.hasTestTag
+import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollToNode
 import androidx.lifecycle.ViewModelProvider
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import io.mirr.shynigsy.data.MediaItem
 import io.mirr.shynigsy.data.SessionStore
+import io.mirr.shynigsy.ui.compactMediaIdentity
 import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
@@ -64,13 +74,16 @@ class PlexDetailLoadingTest {
                     scenario.onActivity { ViewModelProvider(it)[PlexBrowseModel::class.java]
                         .openItem(MediaItem(10, 1, "Series", "show")) }
                     assertTrue(oldStarted.await(5, TimeUnit.SECONDS))
+                    lateinit var nextSeasonTag: String
                     scenario.onActivity {
                         val model = ViewModelProvider(it)[PlexBrowseModel::class.java]
                         val detail = model.page as PlexPage.Detail
                         assertFalse("Season choices are usable before the old children return", model.busy)
                         assertTrue(detail.childrenLoading)
-                        model.selectSeason(detail.seasons.single { season -> season.id == 22 })
+                        nextSeasonTag = "compact-season-${compactMediaIdentity(detail.seasons.single { it.id == 22 })}"
                     }
+                    screen.onNodeWithTag("compact-detail").performScrollToNode(hasTestTag("compact-seasons"))
+                    screen.onNodeWithTag(nextSeasonTag).assertIsEnabled().assertIsDisplayed().performClick()
                     screen.waitUntil(5_000) {
                         var ready = false
                         scenario.onActivity {
@@ -82,6 +95,11 @@ class PlexDetailLoadingTest {
                     releaseOld.countDown()
                     assertTrue(oldReturned.await(5, TimeUnit.SECONDS))
                     screen.waitForIdle()
+                    screen.onNodeWithTag("compact-detail").performScrollToNode(hasTestTag("compact-seasons"))
+                    screen.onNodeWithTag(nextSeasonTag).assertIsSelected()
+                    screen.onNodeWithTag("compact-detail").performScrollToNode(hasText("New episode"))
+                    screen.onNodeWithText("New episode").assertIsDisplayed()
+                    screen.onNodeWithText("Old episode").assertDoesNotExist()
                     scenario.onActivity {
                         val model = ViewModelProvider(it)[PlexBrowseModel::class.java]
                         val detail = model.page as PlexPage.Detail

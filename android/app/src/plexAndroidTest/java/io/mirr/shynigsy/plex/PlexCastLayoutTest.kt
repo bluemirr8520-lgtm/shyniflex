@@ -46,27 +46,39 @@ class PlexCastLayoutTest {
     @get:Rule val screen = createAndroidComposeRule<ComponentActivity>()
     private val show = MediaItem(100, 7, "합성 시리즈", "show", summary = "출연진 화면 배치 검사")
     private val episode = MediaItem(101, 7, "첫 회차", "episode", showId = 100, episodeNumber = 1)
-    private val actors = (0..12).map { CastMember("합성 배우 $it", "배역 $it", ppkey = "fixture-person-$it") }
+    private val actors = (0..15).map { CastMember("합성 배우 $it", "배역 $it", ppkey = "fixture-person-$it") }
     private lateinit var inputModeManager: InputModeManager
 
     @Test fun phoneShowsAllCastInLeftAlignedRowsAndKeepsActorClick() {
         var selected: CastMember? = null
         render(420, 900, onActor = { selected = it })
         assertWrappedCast()
-        screen.onNodeWithTag("detail-cast-12").performScrollTo().assertIsDisplayed().performClick()
+        screen.onNodeWithTag("detail-cast-${actors.lastIndex}").performScrollTo().assertIsDisplayed().performClick()
         screen.runOnIdle { assertEquals(actors.last(), selected) }
     }
 
-    @Test fun tabletKeepsCastLeftOfEpisodeListAndWrapsWithoutHorizontalScrolling() {
+    @Test fun tabletUsesOneVerticalPageForHeroEpisodesAndWrappedCast() {
         render(1280, 800)
+        assertSingleOverview()
+        val episodeTag = "compact-episode-${compactMediaIdentity(episode)}"
+        screen.onNodeWithTag("detail-episode-list").performClick()
+        screen.onNodeWithTag("compact-detail").performScrollToNode(hasTestTag(episodeTag))
+        screen.onNodeWithTag(episodeTag).assertIsDisplayed()
         assertWrappedCast()
-        screen.onNodeWithTag("detail-cast-12").performScrollTo().assertIsDisplayed()
-        val overview = screen.onNodeWithTag("detail-overview-pane").fetchSemanticsNode().boundsInRoot
-        val actions = screen.onNodeWithTag("detail-actions-pane").fetchSemanticsNode().boundsInRoot
-        val actor = screen.onNodeWithTag("detail-cast-12").fetchSemanticsNode().boundsInRoot
-        assertTrue("Cast stays inside the left overview pane", actor.left >= overview.left && actor.right <= overview.right)
-        assertTrue("Cast stays left of episode actions", actor.right < actions.left)
-        screen.onNodeWithTag("compact-episode-${compactMediaIdentity(episode)}").assertIsDisplayed()
+        val episodeBounds = screen.onNodeWithTag(episodeTag).assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+        val firstActor = screen.onNodeWithTag("detail-cast-0").fetchSemanticsNode().boundsInRoot
+        assertTrue("Cast follows the episode", firstActor.top >= episodeBounds.bottom)
+        screen.onNodeWithTag("detail-cast-${actors.lastIndex}").performScrollTo().assertIsDisplayed()
+    }
+
+    @Test fun televisionRemoteJumpsFromHeroToEpisodeRow() {
+        render(1280, 720, television = true)
+        assertSingleOverview()
+        screen.onNodeWithTag("compact-detail-play").assertIsFocused()
+            .performKeyInput { pressKey(Key.DirectionRight) }
+        screen.onNodeWithTag("detail-episode-list").assertIsFocused()
+            .performKeyInput { pressKey(Key.DirectionCenter) }
+        screen.onNodeWithTag("compact-episode-${compactMediaIdentity(episode)}").assertIsDisplayed().assertIsFocused()
     }
 
     @Test fun televisionRemoteCanMoveDownCastRowsAndSelectAnActor() {
@@ -116,15 +128,28 @@ class PlexCastLayoutTest {
     private fun checkTestPackage() {
         check(InstrumentationRegistry.getInstrumentation().targetContext.packageName in setOf(
             "io.mirr.shyniflex.plex.debug", "io.mirr.shyniflex.plex.renewed.debug",
+            "io.mirr.shyniflex.plex.renewed.spoilerqa",
             "io.mirr.shyniflex.plex.renewed.tvqa"))
     }
 
+    private fun assertSingleOverview() {
+        val page = screen.onNodeWithTag("compact-detail").fetchSemanticsNode().boundsInRoot
+        val art = screen.onNodeWithTag("compact-detail-art", useUnmergedTree = true).assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+        val play = screen.onNodeWithTag("compact-detail-play").assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+        val summary = screen.onNodeWithTag("compact-detail-summary").assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+        assertTrue("The backdrop spans the page", art.width >= page.width * .9f)
+        assertTrue("Synopsis follows the play controls", play.bottom <= summary.top)
+        screen.onNodeWithTag("detail-overview-pane").assertDoesNotExist()
+        screen.onNodeWithTag("detail-actions-pane").assertDoesNotExist()
+    }
+
     private fun assertWrappedCast() {
+        screen.onNodeWithTag("compact-detail").performScrollToNode(hasTestTag("detail-cast"))
         screen.onNodeWithTag("detail-cast-0").performScrollTo().assertIsDisplayed()
         val cast = screen.onNodeWithTag("detail-cast").fetchSemanticsNode()
         assertFalse("Cast no longer requires horizontal scrolling", cast.config.contains(SemanticsProperties.HorizontalScrollAxisRange))
         val first = screen.onNodeWithTag("detail-cast-0").fetchSemanticsNode()
-        val last = screen.onNodeWithTag("detail-cast-12").fetchSemanticsNode()
+        val last = screen.onNodeWithTag("detail-cast-${actors.lastIndex}").fetchSemanticsNode()
         assertEquals("Rows align to the left of the available area", cast.positionInRoot.x, first.positionInRoot.x, 1f)
         assertTrue("Cast wraps into multiple rows", last.positionInRoot.y > first.positionInRoot.y)
         for (index in actors.indices) {

@@ -341,11 +341,16 @@ class PlexClient(server: String, token: String, deviceId: String) {
     suspend fun children(item: MediaItem): List<MediaItem> = allChildren(item.id, item.libraryId).map { child ->
         // A season's children endpoint identifies the parent even when Plex omits the
         // repeated parent fields from each row. Explicit row values remain authoritative.
-        if (item.type == "show" && child.type == "season" && child.showId == null) {
-            child.copy(showId = item.id, viewItemId = item.id)
+        if (item.type == "show" && child.type == "season" && child.libraryId == item.libraryId &&
+            (child.showId == null || child.showId == item.id)) {
+            child.copy(showId = item.id, viewItemId = item.id, showTitle = child.showTitle ?: item.title)
         } else if (item.type == "season" && child.type == "episode") {
             val show = child.showId ?: item.showId
             child.copy(showId = show, viewItemId = show ?: child.viewItemId,
+                showTitle = child.showTitle ?: item.showTitle?.takeIf {
+                    child.libraryId == item.libraryId && show == item.showId &&
+                        (child.folderKey == null || child.folderKey == "/library/metadata/${item.id}/children")
+                },
                 seasonNumber = child.seasonNumber ?: item.seasonNumber,
                 folderKey = child.folderKey ?: "/library/metadata/${item.id}/children")
         } else child
@@ -406,6 +411,7 @@ class PlexClient(server: String, token: String, deviceId: String) {
             (folderKey != null && listed.folderKey != null && folderKey != listed.folderKey)) return this
         val show = showId ?: listed.showId
         return copy(showId = show, viewItemId = show ?: viewItemId, folderKey = folderKey ?: listed.folderKey,
+            showTitle = showTitle ?: listed.showTitle,
             seasonNumber = seasonNumber ?: listed.seasonNumber, episodeNumber = episodeNumber ?: listed.episodeNumber)
     }
 
@@ -835,7 +841,11 @@ class PlexClient(server: String, token: String, deviceId: String) {
         if (candidates.isEmpty()) return PlaybackNeighbors(currentEpisode = item)
         suspend fun seasonEpisodes(index: Int): List<MediaItem> {
             val parent = seasons[index]
-            return children(parent.copy(showId = parent.showId ?: show)).filter {
+            val season = parent.copy(showId = parent.showId ?: show,
+                showTitle = parent.showTitle ?: item.showTitle?.takeIf {
+                    parent.libraryId == item.libraryId && (parent.showId == null || parent.showId == show)
+                })
+            return children(season).filter {
                 it.type == "episode" && it.showId == show && it.libraryId == item.libraryId &&
                     it.folderKey == "/library/metadata/${parent.id}/children"
             }.map { if (it.episodeNumber == null) detail(it) else it }
