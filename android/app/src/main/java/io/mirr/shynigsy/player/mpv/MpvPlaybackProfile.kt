@@ -76,9 +76,15 @@ data class MpvPlaybackProfile(
                 mime in device.hardwareVideoMimeTypes && (mime != "video/av01" || device.sdk >= 29)
             }.values.toList()
             return MpvPlaybackProfile(
-                // The native manual documents Android direct MediaCodec RGB/10-bit loss.
-                // Copy mode preserves the normal GPU color path and authored subtitle rendering.
-                hardwareDecoder = if (hardwareCodecs.isEmpty()) "no" else "mediacodec-copy",
+                // Some HEVC Main10 decoders reject a CPU-readable buffer but accept
+                // a Surface. Keep working copy decoders first. Qualify the second
+                // method by codec so H.264, VP9 and AV1 retain their old order.
+                hardwareDecoder = when {
+                    hardwareCodecs.isEmpty() -> "no"
+                    device.sdk >= 30 && "hevc" in hardwareCodecs ->
+                        "mediacodec-copy,hevc_mediacodec-mediacodec"
+                    else -> "mediacodec-copy"
+                },
                 hardwareCodecs = hardwareCodecs,
                 forwardCacheMiB = budget - back,
                 backCacheMiB = back,

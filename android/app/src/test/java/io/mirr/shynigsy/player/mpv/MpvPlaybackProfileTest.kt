@@ -44,6 +44,20 @@ class MpvPlaybackProfileTest {
         assertFalse(profile.mpvOptions().values.contains("all"))
     }
 
+    @Test fun hevcRetriesWithSurfaceBeforeSoftwareWithoutReplacingWorkingDecoders() {
+        val chain = "mediacodec-copy,hevc_mediacodec-mediacodec"
+        for (sdk in listOf(30, 36)) {
+            val profile = MpvPlaybackProfile.choose(device(sdk = sdk))
+            assertEquals(chain, profile.hardwareDecoder)
+            assertEquals(chain, profile.mpvOptions()["hwdec"])
+            assertEquals("h264,hevc,av1", profile.mpvOptions()["hwdec-codecs"])
+        }
+        assertEquals("mediacodec-copy", MpvPlaybackProfile.choose(device(sdk = 29)).hardwareDecoder)
+        assertEquals("mediacodec-copy", MpvPlaybackProfile.choose(
+            device(mimes = setOf("video/avc", "video/av01"))).hardwareDecoder)
+        assertEquals("no", MpvPlaybackProfile.choose(device(), preferSoftwareDecode = true).mpvOptions()["hwdec"])
+    }
+
     @Test fun softwareHintAndMissingHardwareKeepBundledSoftwareDecoderAvailable() {
         assertEquals("no", MpvPlaybackProfile.choose(device(), preferSoftwareDecode = true).hardwareDecoder)
         val missing = MpvPlaybackProfile.choose(device(mimes = emptySet()))
