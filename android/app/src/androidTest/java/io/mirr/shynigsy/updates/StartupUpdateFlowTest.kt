@@ -32,13 +32,15 @@ class StartupUpdateFlowTest {
         assertEquals(1, source.checks.get())
     }
 
-    @Test fun startupDownloadsInBackgroundAndConsumesOneInstallerAttempt() = fixture(holdDownload = true) {
+    @Test fun startupAnnouncesTheVersionBeforeDownloadCompletesAndInstallsOnce() = fixture(holdDownload = true) {
         main { model.checkOnStartup() }
-        awaitPhase(UpdatePhase.DOWNLOADING)
-        assertFalse(model.state.value.visible)
+        await { model.state.value.phase == UpdatePhase.DOWNLOADING && model.state.value.percent == 50 }
+        assertTrue(model.state.value.visible)
+        assertEquals("synthetic", model.state.value.version)
+        assertEquals(50, model.state.value.percent)
         source.downloadGate.complete(Unit)
         awaitPhase(UpdatePhase.READY)
-        assertFalse(model.state.value.visible)
+        assertTrue(model.state.value.visible)
         assertTrue(model.state.value.automaticInstallPending)
         var attempt = 0L
         main {

@@ -41,6 +41,8 @@ class UpdateReadyCacheTest {
                 })[UpdateViewModel::class.java]
                 model.checkOnStartup()
                 assertEquals(UpdatePhase.READY, model.state.value.phase)
+                assertTrue(model.state.value.visible)
+                assertEquals("fixture", model.state.value.version)
                 assertTrue(model.state.value.automaticInstallPending)
             }
             assertTrue(fixture.delete())
