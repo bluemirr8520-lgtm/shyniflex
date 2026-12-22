@@ -44,6 +44,36 @@ class PlaybackNeighborsTest {
         {"id":90,"metadata_item_id":23,"part_index":2,"file_path":"/fixture/series/episode-b.mp4"},
         {"id":91,"metadata_item_id":23,"part_index":3,"file_path":"/fixture/series/episode-c.mp4"}]}"""
 
+    @Test fun autoplayAcceptsBoundMetadataIdAliasOnEpisodeHeaders() = runBlocking {
+        responses["/libraries/9/media_info/90"] = """{"item":{"metadata_item_id":23,"view_item_id":601},
+            "parts":[{"id":90}]}"""
+        responses["/libraries/9/shows/5/episodes"] = """[
+            {"id":23,"view_item_id":601,"season_number":1,"episode_number":1},
+            {"id":24,"view_item_id":602,"season_number":1,"episode_number":2}]"""
+        responses["/libraries/9/media_info/item/24"] = """{"item":{"metadata_item_id":24,"view_item_id":602},
+            "parts":[{"id":91}]}"""
+        val current = spec(episode())
+        val target = continuousPlaybackTarget(true, current, client.continuousPlaybackNeighbors(current))
+        assertEquals(24, target?.id)
+        assertEquals(602, target?.viewItemId)
+        assertEquals(91, target?.navigationPartId)
+    }
+
+    @Test fun autoplayRejectsMissingConflictingAndMalformedEpisodeHeaders() = runBlocking {
+        responses["/libraries/9/media_info/90"] = info(23, 90, "/fixture/current.mp4")
+        responses["/libraries/9/shows/5/episodes"] = """[
+            {"id":23,"view_item_id":601,"season_number":1,"episode_number":1},
+            {"id":24,"view_item_id":602,"season_number":1,"episode_number":2}]"""
+        for (header in listOf("null", "{}", """{"id":24,"metadata_item_id":25}""",
+                """{"metadata_item_id":24.5}""", """{"id":24.5,"metadata_item_id":24}""",
+                """{"metadata_item_id":24,"view_item_id":601}""")) {
+            client = ShyniClient(server.url("/").toString(), "account", deviceId = "device")
+            responses["/libraries/9/media_info/item/24"] = """{"item":$header,
+                "parts":[{"id":91,"metadata_item_id":24}]}"""
+            assertNull(header, client.continuousPlaybackNeighbors(spec(episode())).nextEpisode)
+        }
+    }
+
     @Test fun authenticatedAlternatePhysicalVersionCanFindTheNextEpisode() = runBlocking {
         // The card identifies representative 23, but the selected source belongs to 47.
         responses["/libraries/9/media_info/90"] = """{"item":{"id":23,"library_view_id":9,"view_item_id":601},

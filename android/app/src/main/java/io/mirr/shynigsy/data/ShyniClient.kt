@@ -659,8 +659,22 @@ class ShyniClient(
         val privateCatalog = current.isSpoiler
         val capturedPrivateGrant = if (privateCatalog) spoilerGrant() else null
         authorization()
-        val currentInfo = partMediaInfo(spec, validate = authorization,
+        // Some server versions name the episode header's ID metadata_item_id.
+        // Validate both aliases before using either one, without mutating the
+        // shared media-info cache or relaxing identity checks for other clients.
+        fun canonicalEpisodeInfo(info: JSONObject): JSONObject? {
+            val item = info.optJSONObject("item") ?: return null
+            val id = item.exactPositiveInt("id") ?: item.exactPositiveInt("metadata_item_id") ?: return null
+            if ((!item.isNull("id") && item.exactPositiveInt("id") != id) ||
+                (!item.isNull("metadata_item_id") && item.exactPositiveInt("metadata_item_id") != id)) return null
+            if (!item.isNull("id")) return info
+            return JSONObject(info.toString()).apply { getJSONObject("item").put("id", id) }
+        }
+        val currentResponse = partMediaInfo(spec, validate = authorization,
             expectedToken = account, spoilerToken = capturedPrivateGrant?.token)
+        val currentInfo = if (current.type == "episode") {
+            canonicalEpisodeInfo(currentResponse) ?: return@withContext PlaybackNeighbors()
+        } else currentResponse
         val originalBoundShowId = currentInfo.optJSONObject("item")?.let { row ->
             val id = row.exactPositiveInt("id") ?: row.exactPositiveInt("metadata_item_id")
             row.exactPositiveInt("show_id")?.takeIf {
@@ -884,12 +898,13 @@ class ShyniClient(
         suspend fun verified(candidates: List<MediaItem>): MediaItem? {
             if (folder == null) return null
             for (candidate in candidates.take(8)) {
-                val info = try {
+                val response = try {
                     mediaInfo("$libraryId:item:${candidate.id}:view:${candidate.viewItemId}",
                         "/libraries/$libraryId/media_info/item/${candidate.id}?library_view_id=$libraryId&view_item_id=${candidate.viewItemId}", privateCatalog,
                         validate = authorization, expectedToken = account, spoilerToken = capturedPrivateGrant?.token)
                 } catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
                 catch (_: Exception) { continue }
+                val info = if (current.type == "episode") canonicalEpisodeInfo(response) ?: continue else response
                 if (current.type == "episode") {
                     val item = info.optJSONObject("item") ?: continue
                     if (item.exactPositiveInt("id") != candidate.id ||
@@ -987,10 +1002,10 @@ class ShyniClient(
                 samePosition.singleOrNull { it.id == preferredId } ?: return null
             }
             val candidates = listOf(next)
-            suspend fun infoFor(candidate: MediaItem, view: Int): JSONObject = mediaInfo(
+            suspend fun infoFor(candidate: MediaItem, view: Int): JSONObject? = canonicalEpisodeInfo(mediaInfo(
                 "$libraryId:item:${candidate.id}:view:$view",
                 "/libraries/$libraryId/media_info/item/${candidate.id}?library_view_id=$libraryId&view_item_id=$view",
-                privateCatalog, validate = authorization, expectedToken = account, spoilerToken = capturedPrivateGrant?.token)
+                privateCatalog, validate = authorization, expectedToken = account, spoilerToken = capturedPrivateGrant?.token))
 
             // Some show catalogues omit individual View IDs. Look up the
             // candidate in its one known season, without guessing its View.
@@ -1065,7 +1080,7 @@ class ShyniClient(
                             candidate.copy(viewItemId = ownView) to infoFor(candidate, ownView)
                         } else {
                             val commonView = current.viewItemId ?: continue
-                            val commonInfo = infoFor(candidate, commonView)
+                            val commonInfo = infoFor(candidate, commonView) ?: continue
                             val commonItem = commonInfo.optJSONObject("item") ?: continue
                             if (commonItem.exactPositiveInt("id") != candidate.id ||
                                 commonItem.exactPositiveInt("view_item_id") != commonView ||
@@ -1079,7 +1094,8 @@ class ShyniClient(
                     if (error.status == 401 || error.status == 403) throw error
                     continue
                 } catch (_: Exception) { continue }
-                val (boundCandidate, info) = resolved
+                val (boundCandidate, response) = resolved
+                val info = response ?: continue
                 val item = info.optJSONObject("item") ?: continue
                 if (item.exactPositiveInt("id") != boundCandidate.id ||
                     (!item.isNull("view_item_id") && item.exactPositiveInt("view_item_id") != boundCandidate.viewItemId) ||

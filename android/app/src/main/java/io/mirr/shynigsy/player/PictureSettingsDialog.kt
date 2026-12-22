@@ -45,6 +45,8 @@ internal class PictureSettingsDialog(
     private var pageShownAt = Long.MAX_VALUE
     private var generation = 0
     private var dismissed = false
+    var editingHdr = false
+        private set
     private var pageBack: (() -> Unit)? = null
     private val shaderCatalog by lazy { BundledShaderCatalog.from(context) }
     private var supportLabel: TextView? = null
@@ -86,9 +88,42 @@ internal class PictureSettingsDialog(
     fun show() {
         if (dialog.isShowing || dismissed) return
         showControls()
+        showPanel("picture-brightness")
+    }
+
+    fun showHdr(initial: HdrPictureSettings, onChange: (HdrPictureSettings) -> Unit) {
+        if (dialog.isShowing || dismissed) return
+        editingHdr = true
+        var hdr = initial.normalized()
+        fun save(next: HdrPictureSettings) {
+            hdr = next.normalized()
+            onChange(hdr)
+        }
+        fun controls() {
+            beginPage("HDR 영상 보정", if (hdr.enabled) {
+                if (television) "좌우로 조절 · HDR 영상에만 저장됩니다." else "HDR 영상에만 저장됩니다."
+            } else "켜면 MPV에서 HDR 밝기와 색상을 조절할 수 있습니다.")
+            action(if (hdr.enabled) "HDR 보정  ·  켬" else "HDR 보정  ·  끔", "hdr-enable") {
+                save(hdr.copy(enabled = !hdr.enabled))
+                controls()
+            }
+            if (hdr.enabled) {
+                stepper("밝기", "hdr-brightness", -20..20, { hdr.brightness }) { save(hdr.copy(brightness = it)) }
+                stepper("명암", "hdr-contrast", -20..20, { hdr.contrast }) { save(hdr.copy(contrast = it)) }
+                stepper("채도", "hdr-saturation", -20..20, { hdr.saturation }) { save(hdr.copy(saturation = it)) }
+            }
+            action("닫기", "hdr-close") { dismiss() }
+            finishPage("hdr-enable")
+        }
+        controls()
+        showPanel("hdr-enable")
+    }
+
+    private fun showPanel(initialFocus: String) {
         dialog.show()
         pageShownAt = SystemClock.uptimeMillis()
         dialog.window?.apply {
+            if (editingHdr) setDimAmount(0f)
             setGravity(if (television) Gravity.END or Gravity.CENTER_VERTICAL else Gravity.BOTTOM)
             setLayout(minOf(dp(360), context.resources.displayMetrics.widthPixels - dp(24)),
                 WindowManager.LayoutParams.WRAP_CONTENT)
@@ -97,7 +132,7 @@ internal class PictureSettingsDialog(
             clearFlags(WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM)
             setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
         }
-        focus("picture-brightness")
+        focus(initialFocus)
     }
 
     fun dismiss() {
@@ -200,12 +235,17 @@ internal class PictureSettingsDialog(
         }
 
     fun refreshShaderSelection() {
-        if (dialog.isShowing && !dismissed) showControls("picture-library")
+        if (!editingHdr && dialog.isShowing && !dismissed) showControls("picture-library")
     }
 
     private fun adjustment(label: String, tagName: String, range: IntRange,
         read: (PictureSettings) -> Int, enabled: Boolean = true, change: (PictureSettings, Int) -> PictureSettings) {
-        val valueText = text(signed(read(value)), 14f).apply { gravity = Gravity.CENTER; tag = "$tagName-value" }
+        stepper(label, tagName, range, { read(value) }, enabled) { apply(change(value, it)) }
+    }
+
+    private fun stepper(label: String, tagName: String, range: IntRange,
+        read: () -> Int, enabled: Boolean = true, set: (Int) -> Unit) {
+        val valueText = text(signed(read()), 14f).apply { gravity = Gravity.CENTER; tag = "$tagName-value" }
         val row = LinearLayout(context).apply {
             id = View.generateViewId(); tag = tagName
             orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
@@ -214,12 +254,12 @@ internal class PictureSettingsDialog(
             setPadding(dp(4), 0, 0, 0)
             highlight(this)
         }
-        fun updateDescription() { row.contentDescription = "$label, ${signed(read(value))}, 좌우로 조절" }
+        fun updateDescription() { row.contentDescription = "$label, ${signed(read())}, 좌우로 조절" }
         fun changeBy(delta: Int) {
-            val next = (read(value) + delta).coerceIn(range)
-            if (next == read(value)) return
-            apply(change(value, next))
-            valueText.text = signed(read(value))
+            val next = (read() + delta).coerceIn(range)
+            if (next == read()) return
+            set(next)
+            valueText.text = signed(read())
             updateDescription()
         }
         row.addView(text(label, 14f), LinearLayout.LayoutParams(0, -2, 1f))
