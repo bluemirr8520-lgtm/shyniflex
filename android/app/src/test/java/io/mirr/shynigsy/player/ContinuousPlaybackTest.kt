@@ -50,7 +50,7 @@ class ContinuousPlaybackTest {
 
     @Test fun finalEpisodeAndCancelledOrDeniedLookupsDoNotOpenAnotherItem() = runBlocking {
         var reads = 0
-        assertNull(resolveContinuousEpisode(spec, null, { true }) { reads++; PlaybackNeighbors() })
+        assertNull(resolveContinuousEpisode(spec, null, { true }) { reads++; PlaybackNeighbors(finalEpisode = true) })
         assertNull(resolveContinuousEpisode(spec, PlaybackNeighbors(nextEpisode = next), { false }) {
             error("Stale episode lookup")
         })
@@ -62,6 +62,75 @@ class ContinuousPlaybackTest {
         }
         assertEquals(403, (denied.exceptionOrNull() as io.mirr.shynigsy.data.ApiException).status)
         assertEquals(2, reads)
+    }
+
+    @Test fun emptyEpisodeMetadataIsRetriedButNeverTreatedAsAFinale() = runBlocking {
+        var reads = 0
+        val recovered = resolveContinuousEpisode(spec, PlaybackNeighbors(finalEpisode = true), { true }) {
+            if (++reads == 1) PlaybackNeighbors() else PlaybackNeighbors(nextEpisode = next)
+        }
+        assertEquals(next, recovered)
+        assertEquals(2, reads)
+        val missing = runCatching {
+            resolveContinuousEpisode(spec, null, { true }) {
+                reads++
+                PlaybackNeighbors(next = next)
+            }
+        }
+        assertTrue(missing.exceptionOrNull() is EpisodeLookupIncomplete)
+        assertEquals(4, reads)
+    }
+
+    @Test fun staleOrCancelledEpisodeLookupCannotStartANewVideo() = runBlocking {
+        var valid = true
+        var reads = 0
+        assertNull(resolveContinuousEpisode(spec, null, { valid }) {
+            reads++
+            valid = false
+            PlaybackNeighbors(nextEpisode = next)
+        })
+        assertEquals(1, reads)
+        val recovered = resolveContinuousEpisode(spec, null, { true }) {
+            if (++reads == 2) throw java.io.IOException(java.net.SocketTimeoutException())
+            PlaybackNeighbors(nextEpisode = next)
+        }
+        assertEquals(next, recovered)
+        assertEquals(3, reads)
+    }
+
+    @Test fun retryAfterPreparationFailureReadsFreshMetadataOnlyOnExplicitChoice() = runBlocking {
+        val replacement = next.copy(navigationPartId = 104, playbackPartId = 104)
+        val requests = mutableListOf<Int?>()
+        var reads = 0
+        var choices = 0
+        val prepared = prepareNextEpisode(spec, PlaybackNeighbors(nextEpisode = next), { true },
+            lookup = { reads++; PlaybackNeighbors(nextEpisode = replacement) },
+            retry = { choices++; true }) { item ->
+            requests += item.playbackPartId
+            if (item == next) throw java.io.IOException("expired decision")
+            spec.copy(itemId = item.id, sourceItem = item, partId = requireNotNull(item.playbackPartId))
+        }
+        assertEquals(104, prepared?.partId)
+        assertEquals(listOf(91, 104), requests)
+        assertEquals(1, choices)
+        assertEquals(1, reads)
+        assertNull(prepareNextEpisode(spec, null, { true },
+            lookup = { PlaybackNeighbors(finalEpisode = true) },
+            retry = { error("No prompt at a confirmed finale") }) { error("No extra playback") })
+    }
+
+    @Test fun cancelledRetryAndChangedSourceNeverLaunchTheNextEpisode() = runBlocking {
+        var currentSource = true
+        val cached = PlaybackNeighbors(nextEpisode = next)
+        assertNull(prepareNextEpisode(spec, cached, { true }, lookup = { error("cancelled") },
+            retry = { false }) { throw java.io.IOException("unavailable") })
+        assertNull(prepareNextEpisode(spec, cached, { currentSource }, lookup = { error("cached") },
+            retry = { error("stale") }) { currentSource = false; spec })
+        val cancelled = runCatching {
+            prepareNextEpisode(spec, cached, { true }, lookup = { error("cached") },
+                retry = { error("No prompt after cancellation") }) { throw kotlinx.coroutines.CancellationException() }
+        }
+        assertTrue(cancelled.exceptionOrNull() is kotlinx.coroutines.CancellationException)
     }
 
     @Test fun duplicateNaturalEndEventsCannotStartConcurrentHandoffs() {

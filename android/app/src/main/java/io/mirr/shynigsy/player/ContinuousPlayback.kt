@@ -11,32 +11,71 @@ import io.mirr.shynigsy.data.PlaybackSpec
 internal fun continuousPlaybackTarget(enabled: Boolean, spec: PlaybackSpec, neighbors: PlaybackNeighbors?): MediaItem? =
     if (enabled) verifiedCreditsNextEpisode(spec, neighbors) else null
 
-/** Only repeat a transient failure of the read-only episode lookup. Never repeat
- * a playback decision, or substitute a file when the server has no verified next episode. */
+internal class EpisodeLookupIncomplete : Exception()
+
+private fun transientEpisodeRead(error: Exception): Boolean {
+    val status = when (error) {
+        is ApiException -> error.status
+        else -> 0
+    }
+    if (status != 0) return status in setOf(408, 500, 502, 503, 504)
+    if (error !is ApiException && error !is java.io.IOException) return false
+    return generateSequence<Throwable>(error) { it.cause }.take(5).any {
+        it is java.net.SocketException || it is java.net.SocketTimeoutException || it is java.io.EOFException
+    }
+}
+
+/** Only the read-only lookup may repeat. Empty metadata is not evidence of a series finale. */
 internal suspend fun resolveContinuousEpisode(
     spec: PlaybackSpec, cached: PlaybackNeighbors?, stillCurrent: () -> Boolean,
     lookup: suspend () -> PlaybackNeighbors,
 ): MediaItem? {
     if (!stillCurrent()) return null
     continuousPlaybackTarget(true, spec, cached)?.let { return it }
-    return withTimeout(16_000) {
-        val neighbors = try {
-            lookup()
-        } catch (error: Exception) {
-            val transient = when (error) {
-                is ApiException -> error.status in setOf(408, 500, 502, 503, 504) ||
-                    (error.status == 0 && error.cause is java.net.SocketException) ||
-                    (error.status == 0 && error.cause is java.net.SocketTimeoutException)
-                is java.net.SocketTimeoutException, is java.net.SocketException, is java.io.EOFException -> true
-                else -> false
+    return withTimeout<MediaItem?>(16_000) {
+        repeat(2) { attempt ->
+            if (attempt > 0) {
+                delay(400)
+                if (!stillCurrent()) return@withTimeout null
             }
-            if (!transient) throw error
-            delay(400)
+            val neighbors = try {
+                lookup()
+            } catch (error: Exception) {
+                if (attempt > 0 || !transientEpisodeRead(error)) throw error
+                return@repeat
+            }
             if (!stillCurrent()) return@withTimeout null
-            lookup()
+            continuousPlaybackTarget(true, spec, neighbors)?.let { return@withTimeout it }
+            if (neighbors.finalEpisode && neighbors.nextEpisode == null) return@withTimeout null
         }
-        continuousPlaybackTarget(true, spec, neighbors).takeIf { stillCurrent() }
+        throw EpisodeLookupIncomplete()
     }
+}
+
+/** Retry from fresh metadata without queuing another completion for the finished episode.
+ * Only an explicit user retry may repeat a failed playback decision. */
+internal suspend fun prepareNextEpisode(
+    spec: PlaybackSpec,
+    cached: PlaybackNeighbors?,
+    stillCurrent: () -> Boolean,
+    lookup: suspend () -> PlaybackNeighbors,
+    retry: suspend (Exception) -> Boolean,
+    prepare: suspend (MediaItem) -> PlaybackSpec,
+): PlaybackSpec? {
+    var initial = cached
+    while (stillCurrent()) {
+        try {
+            val target = resolveContinuousEpisode(spec, initial, stillCurrent, lookup) ?: return null
+            if (!stillCurrent()) return null
+            return withTimeout(20_000) { prepare(target) }.takeIf { stillCurrent() }
+        } catch (error: Exception) {
+            if (error is kotlinx.coroutines.CancellationException && error !is kotlinx.coroutines.TimeoutCancellationException)
+                throw error
+            if (!stillCurrent() || !retry(error)) return null
+            initial = null
+        }
+    }
+    return null
 }
 
 /** A frame observed during MPV probing counts only once that same engine settles. */

@@ -300,6 +300,8 @@ class NativePlayerActivity : AppCompatActivity() {
     private var continuousPrevious: ConversionRestore? = null
     private var continuousLoadingOverlay: View? = null
     private var playbackNeighbors: PlaybackNeighbors? = null
+    private var neighborVideoSize: Pair<Int, Int>? = null
+    private var retryEpisodeStart: (() -> Unit)? = null
     private var neighborsJob: Job? = null
     private var navigationLoading = false
     private var playbackMetadataJob: Job? = null
@@ -1969,12 +1971,27 @@ class NativePlayerActivity : AppCompatActivity() {
                     pictureSettings = pictureSettings.copy(libraryShaderId = null)
                     pictureStore.writeCurrent(pictureSettings)
                     created.setPictureSettings(renderPictureSettings())
-                    pictureDialog?.refreshShaderSelection()
+                    pictureDialog?.takeUnless { it.editingHdr }?.refreshShaderSelection()
                     toast("이 기기에서 셰이더를 적용할 수 없어 셰이더 모음을 껐습니다.")
                 }
             }
             created.onHdrSaturationUnavailable = {
                 if (player === created) toast("이 기기의 HDR 출력에서는 채도 조절을 적용할 수 없습니다.")
+            }
+            created.onHdrShaderUnavailable = { id ->
+                if (player === created && !exiting && !isDestroyed) {
+                    val hdr = hdrPictureStore.read()
+                    if (hdr.enabled && hdr.libraryShaderId == id) {
+                        applyHdrPicture(created, hdr.copy(libraryShaderId = null))
+                        pictureDialog?.takeIf { it.editingHdr }?.refreshShaderSelection()
+                        toast("이 기기에서 적용할 수 없어 HDR 셰이더를 껐습니다.")
+                    }
+                }
+            }
+            created.onHdrSpatialUnavailable = {
+                if (player === created && !exiting && !isDestroyed) {
+                    toast("이 영상에서는 HDR 선명도 보정과 노이즈 감소를 일시 중단합니다.")
+                }
             }
             created.onDeviceColorUnavailable = {
                 if (player === created && ::spec.isInitialized) {
@@ -2004,6 +2021,7 @@ class NativePlayerActivity : AppCompatActivity() {
         if (created is MpvPlayer) originalChapterSource(spec)?.let { chapterCreditsCaptureGate.bind(created, it) }
         playbackMetadataGate.reset()
         playbackNeighbors = null
+        neighborVideoSize = null
         updateNavigationButtons()
         applyResizeMode()
         mpvSubtitleController.reset()
@@ -2298,6 +2316,7 @@ class NativePlayerActivity : AppCompatActivity() {
         val wasContinuousHandoff = continuousPrevious != null
         conversionRestore = null
         continuousPrevious = null
+        retryEpisodeStart = null
         continuousPlaybackGate.reset()
         dismissContinuousLoading(restoreFocus = true)
         conversionLoading = false
@@ -3940,10 +3959,27 @@ class NativePlayerActivity : AppCompatActivity() {
         spoilerRotationJob?.cancel(); spoilerRotationJob = null
     }
 
+    /** Source dimensions can disappear at EOF. Never mistake a converted stream for the source file. */
+    private fun episodeSourceSize(active: Player): Pair<Int, Int>? {
+        if (spec.sourceItem?.type != "episode" || spec.isServerConversion) return null
+        fun size(width: Int, height: Int) = if (width > 0 && height > 0) width to height else null
+        (active as? ExoPlayer)?.videoFormat?.let { size(it.width, it.height) }?.let { return it }
+        for (group in active.currentTracks.groups) {
+            if (group.type != C.TRACK_TYPE_VIDEO) continue
+            for (index in 0 until group.length) {
+                if (!group.isTrackSelected(index)) continue
+                val format = group.getTrackFormat(index)
+                size(format.width, format.height)?.let { return it }
+            }
+        }
+        return active.videoSize.let { size(it.width, it.height) }
+    }
+
     private fun refreshPlaybackMetadata(readyPlayer: Player) {
         if (player !== readyPlayer || exiting || isDestroyed || closeLockedSpoilerPlayback()) return
         val revision = playbackMetadataGate.takePending() ?: return
         val current = spec
+        neighborVideoSize = episodeSourceSize(readyPlayer)
         fun isCurrent() = player === readyPlayer && !exiting && !isDestroyed && playbackMetadataGate.isCurrent(revision)
         playbackMetadataJob = scope.launch {
             loadPlaybackMetadataInOrder(
@@ -3962,7 +3998,9 @@ class NativePlayerActivity : AppCompatActivity() {
                 },
                 loadNeighbors = {
                     if (isCurrent() && current.sourceItem != null && !closeLockedSpoilerPlayback()) {
-                        val neighbors = client.playbackNeighbors(current)
+                        neighborVideoSize = episodeSourceSize(readyPlayer) ?: neighborVideoSize
+                        val neighbors = client.playbackNeighbors(current,
+                            decodedHeight = neighborVideoSize?.let { minOf(it.first, it.second) })
                         currentCoroutineContext().ensureActive()
                         if (isCurrent() && !closeLockedSpoilerPlayback()) {
                             playbackNeighbors = neighbors
@@ -4402,6 +4440,24 @@ class NativePlayerActivity : AppCompatActivity() {
         if (exiting || isDestroyed) return
         if (continuousPrevious != null) {
             // The old item has already ended: never reopen its tail on auto-next failure.
+            val retry = retryEpisodeStart
+            if (retry != null && continuousPrevious === previous && previous.spec.sourceItem?.type == "episode") {
+                // Keep the original completion receipt. The failed player belongs to
+                // the next episode and must not report progress against the old one.
+                handler.removeCallbacks(ticker)
+                prepared = false
+                releasePlayer()
+                spec = previous.spec
+                lastPosition = previous.duration
+                lastDuration = previous.duration
+                completed = true
+                refreshing = true
+                conversionLoading = false
+                handler.post {
+                    if (!exiting && !isDestroyed && continuousPrevious === previous && retryEpisodeStart === retry) retry()
+                }
+                return
+            }
             continuousPrevious = null
             spec = previous.spec; lastPosition = previous.duration; lastDuration = previous.duration
             completed = true; refreshing = false; conversionLoading = false
@@ -4639,7 +4695,7 @@ class NativePlayerActivity : AppCompatActivity() {
 
     private fun pictureSettingsLabel(): String {
         if ((player as? MpvPlayer)?.hdrPictureSupported() == true) {
-            return if (hdrPictureStore.read().enabled) "HDR · 켬" else "HDR · 끔"
+            return if (hdrPictureStore.enabled) "HDR · 켬" else "HDR · 끔"
         }
         val color = pictureStore.currentPreset(pictureSettings)?.name ?: "사용자 조절"
         return listOfNotNull(color,
@@ -4647,11 +4703,28 @@ class NativePlayerActivity : AppCompatActivity() {
             if (pictureSettings.darkNoise != 0) "어두운 화면 노이즈 감소" else null).joinToString(" · ")
     }
 
+    private fun applyHdrPicture(mpv: MpvPlayer, value: HdrPictureSettings) {
+        if (exiting || isDestroyed || player !== mpv) return
+        hdrPictureStore.write(value)
+        mpv.setHdrPictureSettings(value)
+    }
+
     private fun showPictureSettings() {
         if (exiting || isFinishing || isDestroyed) return
         dismissColorConsistency()
         stopColorSampler()
         dismissPictureSettings()
+        val mpv = player as? MpvPlayer
+        if (mpv != null && mpv.hdrPictureSupported()) {
+            pictureDialog = PictureSettingsDialog(this, television, hdrPictureStore.presets,
+                current = { hdrPictureStore.presets.readCurrent() },
+                onApply = { applyHdrPicture(mpv, it.asHdr(enabled = true)) },
+                hdrEnabled = { hdrPictureStore.enabled },
+                onHdrEnabledChange = { applyHdrPicture(mpv, hdrPictureStore.read().copy(enabled = it)) },
+                supportNote = { "HDR 설정과 프리셋은 SDR과 따로 저장됩니다." })
+            pictureDialog?.show()
+            return
+        }
         pictureDialog = PictureSettingsDialog(this, television, pictureStore, current = { pictureSettings },
             onApply = { value ->
                 if (!exiting && !isDestroyed) {
@@ -4660,15 +4733,7 @@ class NativePlayerActivity : AppCompatActivity() {
                     applyPictureToPlayer()
                 }
             }, supportNote = { "이 설정은 SDR 영상에 적용됩니다. HDR 보정은 MPV에서 지원되는 HDR 영상을 재생할 때 사용할 수 있습니다." })
-        val mpv = player as? MpvPlayer
-        if (mpv != null && mpv.hdrPictureSupported()) {
-            pictureDialog?.showHdr(hdrPictureStore.read()) { value ->
-                if (!exiting && !isDestroyed && player === mpv) {
-                    hdrPictureStore.write(value)
-                    mpv.setHdrPictureSettings(value)
-                }
-            }
-        } else pictureDialog?.show()
+        pictureDialog?.show()
     }
 
     private fun dismissPictureSettings() {
@@ -5704,6 +5769,7 @@ class NativePlayerActivity : AppCompatActivity() {
 
     private fun finishCompletedPlaybackNow(alreadyQueued: Boolean = false) {
         if (exiting || endingAfterCompletion || isDestroyed) return
+        retryEpisodeStart = null
         tvFrameRate.restore(window)
         cancelCloudSourceLifecycle()
         capturePosition()
@@ -5725,6 +5791,31 @@ class NativePlayerActivity : AppCompatActivity() {
         if (!alreadyQueued) submitProgress(ProgressUpdate(spec, lastPosition, lastDuration, "completed", watchedMs))
         returnToCaller(spec.sourceItem?.takeIf { it.type == "episode" && it.id == spec.itemId &&
             it.libraryId == spec.libraryId && it.viewItemId == spec.viewItemId }?.toJson())
+    }
+
+    private suspend fun retryNextEpisode(error: Exception?): Boolean {
+        if (exiting || isFinishing || isDestroyed || !visible || !activityStarted) return false
+        val message = when (error) {
+            null -> "다음 회차의 재생을 시작하지 못했습니다."
+            is EpisodeLookupIncomplete -> "다음 회차와 재생할 파일을 확인하지 못했습니다."
+            is TimeoutCancellationException -> "서버 응답 시간이 초과되었습니다."
+            else -> "다음 회차를 불러오지 못했습니다."
+        }
+        val decision = CompletableDeferred<Boolean>()
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("연속재생")
+            .setMessage(message)
+            .setPositiveButton("다시 시도") { _, _ -> decision.complete(true) }
+            .setNegativeButton("회차 목록으로") { _, _ -> decision.complete(false) }
+            .setOnCancelListener { decision.complete(false) }
+            .create()
+        return try {
+            dialog.show()
+            if (television) dialog.getButton(AlertDialog.BUTTON_POSITIVE).requestFocus()
+            decision.await()
+        } finally {
+            dialog.dismiss()
+        }
     }
 
     /** Complete the old item exactly once, then prepare only an independently verified next episode. */
@@ -5754,11 +5845,22 @@ class NativePlayerActivity : AppCompatActivity() {
             return
         }
         val account = client.token
-        val currentNeighbors = playbackNeighbors
+        val sourceSize = episodeSourceSize(active) ?: neighborVideoSize
+        val currentNeighbors = playbackNeighbors.takeIf { sourceSize == neighborVideoSize }
         handler.removeCallbacks(ticker); cancelPlaybackMetadata(); neighborsJob?.cancel()
         refreshing = true; navigationLoading = true; conversionResumeWhenVisible = true
         active.pause(); playerView.hideController(); hideLockControl(); hideSegmentActions(); updatePlaybackButtons()
         showContinuousLoading()
+        retryEpisodeStart = {
+            loadNextEpisode(previous, epoch, account, sourceSize, null, failedStart = true)
+        }
+        loadNextEpisode(previous, epoch, account, sourceSize, currentNeighbors)
+    }
+
+    private fun loadNextEpisode(previous: ConversionRestore, epoch: Long, account: String?,
+        sourceSize: Pair<Int, Int>?, currentNeighbors: PlaybackNeighbors?, failedStart: Boolean = false) {
+        val active = player
+        navigationLoading = true
         neighborsJob = scope.launch {
             var replaced = false
             try {
@@ -5766,26 +5868,21 @@ class NativePlayerActivity : AppCompatActivity() {
                     client.token == account && playbackAuthentication.isCurrent(epoch) &&
                     samePlaybackPresenceSource(previous.spec, spec) && !closeLockedSpoilerPlayback() &&
                     getSharedPreferences("gsy_settings", MODE_PRIVATE).getBoolean("continuous_playback", false)
-                val target = resolveContinuousEpisode(previous.spec, currentNeighbors, ::current) {
-                    client.continuousPlaybackNeighbors(previous.spec)
-                }
-                if (!current()) return@launch
-                if (target == null) {
-                    if (previous.spec.sourceItem?.isSpoiler == false)
-                        Log.i("ShyniflexPlayback", "stage=continuous_next outcome=no_verified_episode")
-                    return@launch
-                }
-                val next = withTimeout(20_000) {
+                if (failedStart && (!current() || !retryNextEpisode(null))) return@launch
+                val next = prepareNextEpisode(previous.spec, currentNeighbors, ::current,
+                    lookup = { client.continuousPlaybackNeighbors(previous.spec,
+                        decodedHeight = sourceSize?.let { minOf(it.first, it.second) }) },
+                    retry = ::retryNextEpisode) { target ->
                     client.prepareContinuousEpisode(target, previous.spec,
                         { currentPlaybackNetwork(this@NativePlayerActivity) }, ::rememberHlsTransport)
-                }
+                } ?: return@launch
                 if (!current()) return@launch
                 if (previous.spec.sourceItem?.isSpoiler == false)
                     Log.i("ShyniflexPlayback", "stage=continuous_next outcome=prepared")
                 conversionRestore = previous; conversionLoading = true; refreshing = false
                 replaced = true
                 applyConversionPlayback(next, previous.copy(position = 0, playing = true))
-                handler.postDelayed(conversionTimeout, 45_000)
+                if (conversionRestore === previous) handler.postDelayed(conversionTimeout, 45_000)
             } catch (_: TimeoutCancellationException) {
                 if (!exiting && !isDestroyed) toast("서버 응답 시간이 초과되어 다음 회차를 재생하지 못했습니다.")
             } catch (_: kotlinx.coroutines.CancellationException) {

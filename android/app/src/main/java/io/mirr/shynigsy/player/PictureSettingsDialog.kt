@@ -37,6 +37,8 @@ internal class PictureSettingsDialog(
     private val current: () -> PictureSettings,
     private val onApply: (PictureSettings) -> Unit,
     private val supportNote: () -> String? = { null },
+    private val hdrEnabled: (() -> Boolean)? = null,
+    private val onHdrEnabledChange: (Boolean) -> Unit = {},
 ) {
     private val colors = CinemaAppearancePreferences(context).read().let {
         cinemaColorScheme(androidx.compose.ui.graphics.Color(it.backgroundArgb), it.style)
@@ -45,8 +47,7 @@ internal class PictureSettingsDialog(
     private var pageShownAt = Long.MAX_VALUE
     private var generation = 0
     private var dismissed = false
-    var editingHdr = false
-        private set
+    val editingHdr get() = hdrEnabled != null
     private var pageBack: (() -> Unit)? = null
     private val shaderCatalog by lazy { BundledShaderCatalog.from(context) }
     private var supportLabel: TextView? = null
@@ -87,36 +88,9 @@ internal class PictureSettingsDialog(
 
     fun show() {
         if (dialog.isShowing || dismissed) return
-        showControls()
-        showPanel("picture-brightness")
-    }
-
-    fun showHdr(initial: HdrPictureSettings, onChange: (HdrPictureSettings) -> Unit) {
-        if (dialog.isShowing || dismissed) return
-        editingHdr = true
-        var hdr = initial.normalized()
-        fun save(next: HdrPictureSettings) {
-            hdr = next.normalized()
-            onChange(hdr)
-        }
-        fun controls() {
-            beginPage("HDR 영상 보정", if (hdr.enabled) {
-                if (television) "좌우로 조절 · HDR 영상에만 저장됩니다." else "HDR 영상에만 저장됩니다."
-            } else "켜면 MPV에서 HDR 밝기와 색상을 조절할 수 있습니다.")
-            action(if (hdr.enabled) "HDR 보정  ·  켬" else "HDR 보정  ·  끔", "hdr-enable") {
-                save(hdr.copy(enabled = !hdr.enabled))
-                controls()
-            }
-            if (hdr.enabled) {
-                stepper("밝기", "hdr-brightness", -20..20, { hdr.brightness }) { save(hdr.copy(brightness = it)) }
-                stepper("명암", "hdr-contrast", -20..20, { hdr.contrast }) { save(hdr.copy(contrast = it)) }
-                stepper("채도", "hdr-saturation", -20..20, { hdr.saturation }) { save(hdr.copy(saturation = it)) }
-            }
-            action("닫기", "hdr-close") { dismiss() }
-            finishPage("hdr-enable")
-        }
-        controls()
-        showPanel("hdr-enable")
+        val initial = if (hdrEnabled?.invoke() == false) "hdr-enable" else "picture-brightness"
+        showControls(initial)
+        showPanel(initial)
     }
 
     private fun showPanel(initialFocus: String) {
@@ -163,7 +137,23 @@ internal class PictureSettingsDialog(
 
     private fun showControls(focusTag: String = "picture-brightness") {
         value = current().normalized()
-        beginPage("영상 보정", if (television) "좌우로 조절 · 위아래로 이동" else "조절한 값은 이 기기에 저장됩니다.")
+        val enabled = hdrEnabled?.invoke()
+        beginPage(if (editingHdr) "HDR 영상 보정" else "영상 보정", when {
+            enabled == false -> "켜면 밝기·명암·채도·선명도와 셰이더, 노이즈 감소를 조절할 수 있습니다. 꺼도 설정은 유지됩니다."
+            television -> "좌우로 조절 · 위아래로 이동"
+            else -> "조절한 값은 이 기기에 저장됩니다."
+        })
+        if (enabled != null) {
+            action(if (enabled) "HDR 보정  ·  켬" else "HDR 보정  ·  끔", "hdr-enable") {
+                onHdrEnabledChange(!enabled)
+                showControls(if (enabled) "hdr-enable" else "picture-brightness")
+            }
+            if (!enabled) {
+                action("닫기", "picture-close") { dismiss() }
+                finishPage("hdr-enable")
+                return
+            }
+        }
         selectedPresetLabel = text("", 12f, secondary = true).apply {
             tag = "picture-selected-preset"; setPadding(dp(4), 0, dp(4), dp(8))
             content.addView(this, matchWrap())
@@ -203,7 +193,8 @@ internal class PictureSettingsDialog(
     }
 
     private fun showShaderLibrary() {
-        beginPage("셰이더", "MPV와 ExoPlayer에서 한 번에 하나를 적용합니다. HDR·Dolby Vision·보호된 영상에는 적용하지 않습니다.")
+        beginPage("셰이더", if (editingHdr) "HDR 영상에 한 번에 하나만 적용합니다. 화면이 끊기면 셰이더를 꺼 보세요."
+            else "SDR 영상에 한 번에 하나만 적용합니다. Dolby Vision·보호된 영상에는 적용하지 않습니다.")
         pageBack = { showControls("picture-library") }
         action(if (value.libraryShaderId == null) "✓ 끔" else "끔", "shader-off") {
             apply(value.copy(libraryShaderId = null), store.currentPreset(value)?.id)
@@ -229,13 +220,20 @@ internal class PictureSettingsDialog(
         finishPage(value.libraryShaderId ?: "shader-off")
     }
 
-    private fun shaderLabel(shader: BundledShader, title: String): CharSequence =
-        SpannableString("$title\n${shader.descriptionKo}").apply {
+    private fun shaderLabel(shader: BundledShader, title: String): CharSequence {
+        val description = if (editingHdr) when (androidQualityMode(shader.id)) {
+            AndroidQualityMode.UPSCALE -> "원본 해상도보다 확대할 때만 윤곽을 또렷하게 합니다."
+            AndroidQualityMode.DETAIL -> "HDR 영상의 세부 윤곽을 또렷하게 합니다."
+            AndroidQualityMode.DEBAND -> "색이 부드럽게 변하는 부분에 생기는 띠를 줄입니다."
+            null -> shader.descriptionKo
+        } else shader.descriptionKo
+        return SpannableString("$title\n$description").apply {
             setSpan(RelativeSizeSpan(0.92f), title.length + 1, length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
         }
+    }
 
     fun refreshShaderSelection() {
-        if (!editingHdr && dialog.isShowing && !dismissed) showControls("picture-library")
+        if (dialog.isShowing && !dismissed) showControls("picture-library")
     }
 
     private fun adjustment(label: String, tagName: String, range: IntRange,
@@ -288,7 +286,8 @@ internal class PictureSettingsDialog(
     }
 
     private fun showPresets(focusTag: String? = null) {
-        beginPage()
+        if (editingHdr) beginPage("HDR 프리셋", "밝기·명암·채도·선명도를 불러옵니다. 셰이더와 노이즈 감소는 그대로 유지됩니다.")
+        else beginPage()
         pageBack = { showControls("picture-presets") }
         val selectedId = store.currentPreset(value)?.id
         fun label(preset: PicturePreset): CharSequence {

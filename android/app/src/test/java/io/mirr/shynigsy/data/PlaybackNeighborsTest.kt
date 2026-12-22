@@ -400,6 +400,112 @@ class PlaybackNeighborsTest {
         assertNull(client.continuousPlaybackNeighbors(spec(episode())).nextEpisode)
     }
 
+    @Test fun bothCachedAndEofLookupsPreferTheActiveSourceResolutionOverTheFirstPart() = runBlocking {
+        responses["/libraries/9/media_info/90"] = """{"item":{"id":23},"parts":[
+            {"id":89,"resolution":"720p"},{"id":90,"width":3840,"height":2160}]}"""
+        responses["/libraries/9/shows/5/episodes"] = """[
+            {"id":23,"season_number":1,"episode_number":1},
+            {"id":24,"view_item_id":601,"season_number":1,"episode_number":2}]"""
+        responses["/libraries/9/media_info/item/24"] = """{"item":{"id":24},"parts":[
+            {"id":91,"resolution":"1280x720"},{"id":92,"resolution_label":"UHD"}]}"""
+        val current = spec(episode().copy(resolutionLabel = "720p"))
+        for (neighbors in listOf(client.playbackNeighbors(current, decodedHeight = 1080),
+            client.continuousPlaybackNeighbors(current, decodedHeight = 1080))) {
+            val next = continuousPlaybackTarget(true, current, neighbors)
+            assertEquals(92, next?.navigationPartId)
+            assertEquals(92, next?.playbackPartId)
+            assertEquals("4K", next?.resolutionLabel)
+            assertFalse(neighbors.finalEpisode)
+        }
+    }
+
+    @Test fun nearestResolutionUsesOnlyKnownPartsAndIgnoresTranscodedFrameSize() = runBlocking {
+        responses["/libraries/9/media_info/90"] = info(23, 90, "/current.mp4")
+        responses["/libraries/9/shows/5/episodes"] = """[
+            {"id":23,"season_number":1,"episode_number":1},
+            {"id":24,"view_item_id":601,"season_number":1,"episode_number":2}]"""
+        responses["/libraries/9/media_info/item/24"] = """{"item":{"id":24},"parts":[{"id":91},{"id":92},{"id":93}]}"""
+        responses["/playback/versions"] = """{"options":[
+            {"part_id":99,"metadata_item_id":24,"resolution_label":"1080p"},
+            {"part_id":91,"metadata_item_id":24,"resolution_label":"480p"},
+            {"part_id":92,"metadata_item_id":24,"resolution":"720"},
+            {"part_id":93,"metadata_item_id":24,"resolution":"2160p"}]}"""
+        val current = spec(episode().copy(resolutionLabel = "4K"))
+        assertEquals(92, client.continuousPlaybackNeighbors(current, decodedHeight = 1080).nextEpisode?.navigationPartId)
+        assertEquals(92, client.continuousPlaybackNeighbors(current, decodedHeight = 1440).nextEpisode?.navigationPartId)
+        assertEquals(93, client.continuousPlaybackNeighbors(current.copy(conversionHeight = 480),
+            decodedHeight = 480).nextEpisode?.navigationPartId)
+    }
+
+    @Test fun versionPoolMatchesSourceAcrossMergedEpisodesAndMissingViewHints() = runBlocking {
+        responses["/libraries/9/media_info/90"] = info(23, 90, "/current.mp4")
+        responses["/libraries/9/shows/5/episodes"] = """[
+            {"id":23,"season_number":1,"episode_number":1},
+            {"id":24,"season_number":1,"episode_number":2},
+            {"id":26,"season_number":1,"episode_number":2}]"""
+        responses["/libraries/9/media_info/item/26"] = info(26, 92, "/next.mp4")
+        val options = """{"options":[{"part_id":91,"metadata_item_id":24,"resolution_label":"4K"},
+            {"part_id":92,"metadata_item_id":26,"resolution":"1920×1080"}],
+            "source_info":{"part_id":91,"metadata_item_id":24}}"""
+        val current = spec(episode())
+        responses["/playback/versions"] = options
+        assertNull(client.continuousPlaybackNeighbors(current, decodedHeight = 1080).nextEpisode)
+        responses["/playback/versions"] = options.replaceFirst("{", """{"view_item_id":601,""")
+        val next = continuousPlaybackTarget(true, current, client.continuousPlaybackNeighbors(current, decodedHeight = 1080))
+        assertEquals(26, next?.id)
+        assertEquals(92, next?.navigationPartId)
+        assertEquals(601, next?.viewItemId)
+    }
+
+    @Test fun mergedEpisodeResolvesAnAlternatePartAndAdvancesAgainFromItsRepresentative() = runBlocking {
+        responses["/libraries/9/media_info/90"] = info(23, 90, "/current.mp4")
+        responses["/libraries/9/shows/5/episodes"] = """[
+            {"id":23,"season_number":1,"episode_number":1},
+            {"id":24,"view_item_id":601,"season_number":1,"episode_number":2},
+            {"id":25,"view_item_id":601,"season_number":1,"episode_number":3}]"""
+        responses["/libraries/9/media_info/item/24"] = """{"item":{"id":24,"view_item_id":601},"parts":[
+            {"id":91,"metadata_item_id":24,"resolution":"720p"},
+            {"id":92,"metadata_item_id":48,"resolution":"1080p"}]}"""
+        val current = spec(episode())
+        responses["/playback/versions"] = """{"options":[{"part_id":92,"metadata_item_id":999}]}"""
+        assertEquals(91, client.continuousPlaybackNeighbors(current, decodedHeight = 1080).nextEpisode?.navigationPartId)
+        responses["/playback/versions"] = """{"options":[{"part_id":92,"metadata_item_id":48}]}"""
+        val second = requireNotNull(continuousPlaybackTarget(true, current,
+            client.continuousPlaybackNeighbors(current, decodedHeight = 1080)))
+        assertEquals(24, second.id)
+        assertEquals(92, second.navigationPartId)
+        responses["/libraries/9/media_info/92"] = info(48, 92, "/second.mp4")
+        responses["/libraries/9/media_info/item/25"] = info(25, 93, "/third.mp4")
+        val following = spec(second).copy(partId = 92)
+        assertEquals(93, continuousPlaybackTarget(true, following,
+            client.continuousPlaybackNeighbors(following))?.navigationPartId)
+    }
+
+    @Test fun physicalOwnerOnHeaderStillNeedsTheExactVersionBinding() = runBlocking {
+        responses["/libraries/9/media_info/90"] = """{"item":{"id":47,"view_item_id":601},"parts":[{"id":90}]}"""
+        responses["/libraries/9/shows/5/episodes"] = """[
+            {"id":23,"season_number":1,"episode_number":1},
+            {"id":24,"view_item_id":601,"season_number":1,"episode_number":2}]"""
+        responses["/libraries/9/media_info/item/24"] = info(24, 91, "/next.mp4")
+        responses["/playback/versions"] = """{"options":[{"part_id":90,"metadata_item_id":48}]}"""
+        assertNull(client.continuousPlaybackNeighbors(spec(episode())).nextEpisode)
+        responses["/playback/versions"] = """{"options":[{"part_id":90,"metadata_item_id":47}]}"""
+        assertEquals(24, client.continuousPlaybackNeighbors(spec(episode())).nextEpisode?.id)
+    }
+
+    @Test fun onlyACompleteVerifiedCatalogCanReportTheFinalEpisode() = runBlocking {
+        responses["/libraries/9/media_info/90"] = info(23, 90, "/current.mp4")
+        val last = """{"id":23,"season_number":1,"episode_number":1}"""
+        val path = "/libraries/9/shows/5/episodes"
+        for (catalog in listOf("[]", "[$last,null]", """{"total":2,"episodes":[$last]}""", """{"has_more":true,"episodes":[$last]}""",
+            """[$last,{"id":24,"season_number":1}]""", """[$last,{"id":24,"season_number":1,"episode_number":2}]""")) {
+            responses[path] = catalog
+            assertFalse(catalog, client.continuousPlaybackNeighbors(spec(episode())).finalEpisode)
+        }
+        responses[path] = """{"total":1,"episodes":[$last]}"""
+        assertTrue(client.continuousPlaybackNeighbors(spec(episode())).finalEpisode)
+    }
+
     @Test fun nextEpisodeVersionsNeedAnAuthenticatedSharedVersionPool() = runBlocking {
         responses["/libraries/9/media_info/90"] = info(23, 90, "/fixture/current.mp4")
         responses["/libraries/9/shows/5/episodes"] = """[
@@ -491,6 +597,19 @@ class PlaybackNeighborsTest {
         assertNull(adjacent.previous)
         assertNull(adjacent.next)
         assertEquals(91, adjacent.nextEpisode?.navigationPartId)
+    }
+
+    @Test fun eofLookupRefreshesIncompleteCachedFileDataOnRetry() = runBlocking {
+        val current = spec(episode())
+        responses["/libraries/9/media_info/90"] = info(23, 90, "/season/first.mp4")
+        responses["/libraries/9/shows/5/episodes"] = """[
+            {"id":23,"season_number":1,"episode_number":1},
+            {"id":24,"view_item_id":601,"season_number":1,"episode_number":2}]"""
+        responses["/libraries/9/media_info/item/24"] = """{"item":{"id":24},"parts":[]}"""
+        assertNull(client.continuousPlaybackNeighbors(current).nextEpisode)
+        responses["/libraries/9/media_info/item/24"] = info(24, 92, "/season/second.mp4")
+        val recovered = client.continuousPlaybackNeighbors(current)
+        assertEquals(92, continuousPlaybackTarget(true, current, recovered)?.navigationPartId)
     }
 
     @Test fun eofLookupOnlyRequestsTheCurrentPartSeriesAndNextEligiblePart() = runBlocking {

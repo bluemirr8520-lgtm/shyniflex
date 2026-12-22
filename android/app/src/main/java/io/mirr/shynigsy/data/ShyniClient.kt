@@ -381,7 +381,15 @@ class ShyniClient(
     }
 
     private data class PhysicalPart(val partId: Int, val metadataId: Int, val folderKey: String?,
-        val fileName: String, val partIndex: Int?)
+        val fileName: String, val partIndex: Int?, val height: Int?)
+
+    private fun JSONObject.sourceHeight(): Int? =
+        mediaResolutionHeight(stringOrNull("resolution_label"))
+            ?: mediaResolutionHeight(stringOrNull("resolution"))
+            ?: exactPositiveInt("height")?.takeIf { it <= 16_384 }?.let { height ->
+                minOf(height, exactPositiveInt("width") ?: height)
+            }
+            ?: exactPositiveInt("video_height")?.takeIf { it <= 16_384 }
 
     private fun physicalParts(info: JSONObject): List<PhysicalPart> {
         val itemId = info.optJSONObject("item")?.intOrNull("id")
@@ -403,7 +411,7 @@ class ShyniClient(
                 .digest((origin.toString() + "\u0000folder\u0000" + value).toByteArray(Charsets.UTF_8))
                 .joinToString("") { "%02x".format(it) } }
             PhysicalPart(partId, metadataId, folder, if (split >= 0) normalized!!.substring(split + 1) else "",
-                part.indexOrNull("part_index"))
+                part.indexOrNull("part_index"), part.sourceHeight())
         }
     }
 
@@ -556,7 +564,8 @@ class ShyniClient(
     }
 
     /** File navigation stays in one physical folder. Series navigation follows verified episode order. */
-    suspend fun playbackNeighbors(spec: PlaybackSpec): PlaybackNeighbors = playbackNeighbors(spec, episodeOnly = false)
+    suspend fun playbackNeighbors(spec: PlaybackSpec, decodedHeight: Int? = null): PlaybackNeighbors =
+        playbackNeighbors(spec, episodeOnly = false, decodedHeight = decodedHeight)
 
     /** Resolve only the movie-detail endpoint's explicit ordered-part contract. */
     internal suspend fun movieParts(spec: PlaybackSpec): VerifiedMovieParts? {
@@ -636,9 +645,10 @@ class ShyniClient(
     }
 
     /** The EOF handoff has a deadline and does not need to resolve toolbar file navigation. */
-    suspend fun continuousPlaybackNeighbors(spec: PlaybackSpec): PlaybackNeighbors = playbackNeighbors(spec, episodeOnly = true)
+    suspend fun continuousPlaybackNeighbors(spec: PlaybackSpec, decodedHeight: Int? = null): PlaybackNeighbors =
+        playbackNeighbors(spec, episodeOnly = true, decodedHeight = decodedHeight)
 
-    private suspend fun playbackNeighbors(spec: PlaybackSpec, episodeOnly: Boolean): PlaybackNeighbors {
+    private suspend fun playbackNeighbors(spec: PlaybackSpec, episodeOnly: Boolean, decodedHeight: Int?): PlaybackNeighbors {
         val authorization = playbackTransportAuthorization(spec)
         val account = token
         return withContext(Dispatchers.Default) {
@@ -670,7 +680,9 @@ class ShyniClient(
             if (!item.isNull("id")) return info
             return JSONObject(info.toString()).apply { getJSONObject("item").put("id", id) }
         }
-        val currentResponse = partMediaInfo(spec, validate = authorization,
+        // A foreground EOF lookup follows an absent or stale prefetch. Never replay
+        // a cached partial response across automatic or user-requested retries.
+        val currentResponse = partMediaInfo(spec, fresh = episodeOnly, validate = authorization,
             expectedToken = account, spoilerToken = capturedPrivateGrant?.token)
         val currentInfo = if (current.type == "episode") {
             canonicalEpisodeInfo(currentResponse) ?: return@withContext PlaybackNeighbors()
@@ -704,9 +716,12 @@ class ShyniClient(
             }.singleOrNull() ?: return null
             if ((!selected.isNull("id") && selected.exactPositiveInt("id") != spec.partId) ||
                 (!selected.isNull("part_id") && selected.exactPositiveInt("part_id") != spec.partId)) return null
-            val physicalId = selected.exactPositiveInt("metadata_item_id")?.takeIf { it != current.id } ?: return null
             val infoItem = currentInfo.optJSONObject("item") ?: return null
             val infoId = infoItem.exactPositiveInt("id") ?: infoItem.exactPositiveInt("metadata_item_id") ?: return null
+            // Some servers name the owner only on the part-info header. Still
+            // require the authenticated version pool to prove this exact mapping.
+            val physicalId = (if (selected.isNull("metadata_item_id")) infoId else selected.exactPositiveInt("metadata_item_id"))
+                ?.takeIf { it != current.id } ?: return null
             if (infoId != current.id && infoId != physicalId) return null
             fun validInfoScope(row: JSONObject, episodeItem: Boolean = false): Boolean {
                 if ((!row.isNull("library_view_id") && row.exactPositiveInt("library_view_id") != libraryId) ||
@@ -766,10 +781,12 @@ class ShyniClient(
             val reboundItem = rebound.optJSONObject("item") ?: return null
             reboundItem.put("id", physicalId)
             authorization()
-            return physicalParts(rebound).singleOrNull { it.partId == spec.partId && it.metadataId == physicalId }
+            val part = physicalParts(rebound).singleOrNull { it.partId == spec.partId && it.metadataId == physicalId }
+                ?: return null
+            return part.copy(height = part.height ?: selectedVersions.firstNotNullOfOrNull { it.sourceHeight() })
         }
         val variant = if (exactActive?.metadataId != current.id) verifiedVariantPart() else null
-        val active = exactActive ?: variant ?: return@withContext PlaybackNeighbors()
+        val active = variant ?: exactActive ?: return@withContext PlaybackNeighbors()
         val boundShowId = originalBoundShowId ?: variant?.let { physical ->
             currentInfo.optJSONObject("item")?.let { row ->
                 val id = row.exactPositiveInt("id") ?: row.exactPositiveInt("metadata_item_id")
@@ -800,6 +817,8 @@ class ShyniClient(
         var episodeShowBindingClear = false
         var invalidCurrentEpisode = false
         var invalidEpisodeCatalog = false
+        var completeEpisodeCatalog = false
+        var finalEpisode = false
         val entries = when (current.type) {
             "movie" -> {
                 val query = spec.navigationQuery.trim()
@@ -837,9 +856,12 @@ class ShyniClient(
                             episodeShowBindingClear = ids.size == 1
                             ids.singleOrNull()
                         } ?: return@withContext PlaybackNeighbors(previousPart, nextPart)
-                    val parsed = rows(request("/libraries/$libraryId/shows/$showId/episodes",
+                    val catalog = request("/libraries/$libraryId/shows/$showId/episodes",
                         responseLimit = 16L * 1024 * 1024, spoiler = privateCatalog,
-                        expectedToken = account, spoilerToken = capturedPrivateGrant?.token), "items", "episodes")
+                        expectedToken = account, spoilerToken = capturedPrivateGrant?.token)
+                    val rawRows = rowArray(catalog, "items", "episodes")
+                    val catalogRows = rows(rawRows)
+                    val parsed = catalogRows
                         .asSequence().filter { !it.optBoolean("remote") && it.stringOrNull("federated_id") == null }
                         .take(10_000).map { row ->
                             parseMedia(row, libraryId, "episode").let { episode ->
@@ -871,6 +893,13 @@ class ShyniClient(
                         .filter { it.type == "episode" && it.id > 0 && (it.viewItemId == null || it.viewItemId > 0) &&
                             (it.id != current.id || it.viewItemId == current.viewItemId) &&
                             it.isSpoiler == privateCatalog }
+                    val envelope = catalog as? JSONObject
+                    completeEpisodeCatalog = rawRows.length() == episodeEntries.size && catalogRows.size < 10_000 &&
+                        envelope?.optBoolean("has_more") != true &&
+                        (envelope?.optInt("offset", 0) ?: 0) == 0 &&
+                        listOf("total", "total_count").all { key -> envelope == null || envelope.isNull(key) ||
+                            envelope.exactPositiveInt(key) == catalogRows.size } &&
+                        episodeEntries.all { it.seasonNumber != null && it.episodeNumber != null }
                     parsed.map { (_, item) -> item.copy(showId = showId, isSpoiler = privateCatalog,
                         viewItemId = item.viewItemId ?: current.viewItemId.takeIf { item.id == current.id }) }
                         .filter { it.type == "episode" && it.viewItemId != null }
@@ -950,23 +979,37 @@ class ShyniClient(
                     it.episodeNumber?.let { value -> value >= 0 } == true &&
                     (it.seasonNumber!! > season || (it.seasonNumber == season && it.episodeNumber!! > episode))
             }.sortedWith(compareBy<MediaItem> { it.seasonNumber!! }.thenBy { it.episodeNumber!! }.thenBy { it.id })
-            val first = ordered.firstOrNull() ?: return null
+            if (ordered.isEmpty()) {
+                finalEpisode = completeEpisodeCatalog
+                return null
+            }
+            val first = ordered.first()
             val samePosition = ordered.filter { it.seasonNumber == first.seasonNumber && it.episodeNumber == first.episodeNumber }
             // Duplicate rows are not independent evidence of a version.
             if (samePosition.any { candidate -> episodeEntries.count { it.id == candidate.id } != 1 }) return null
-            var verifiedVersionPartId: Int? = null
-            val next = if (samePosition.size == 1) first else {
-                // A season/episode number, or a shared series View alone, does
-                // not prove two catalogue entries are different encodes of the
-                // same work. Ask the authenticated View for its version pool.
-                val view = first.viewItemId?.takeIf { it > 0 } ?: return null
-                if (samePosition.any { it.viewItemId != view || it.libraryId != libraryId ||
-                        it.showId != first.showId || it.isSpoiler != privateCatalog }) return null
-                val ids = samePosition.map { it.id }.toSet()
-                if (ids.size != samePosition.size) return null
+            // Match the physical source rather than a temporary transcode. Unknown
+            // sizes retain existing server preference and split-file order.
+            val desiredHeight = active.height ?: decodedHeight?.takeIf { !spec.isServerConversion && it in 1..16_384 }
+                ?: mediaResolutionHeight(current.resolutionLabel)
+            fun <T> List<T>.closest(height: (T) -> Int?): T? {
+                if (desiredHeight == null) return firstOrNull()
+                return mapNotNull { value -> height(value)?.let { value to it } }
+                    .minWithOrNull(compareBy<Pair<T, Int>> { kotlin.math.abs(it.second - desiredHeight) }
+                        .thenBy { it.second })?.first ?: firstOrNull()
+            }
+            fun sameScope(row: JSONObject, view: Int, checkIndex: Boolean = true): Boolean =
+                (row.isNull("library_view_id") || row.exactPositiveInt("library_view_id") == libraryId) &&
+                    (row.isNull("view_item_id") || row.exactPositiveInt("view_item_id") == view) &&
+                    (row.isNull("show_id") || row.exactPositiveInt("show_id") == first.showId) &&
+                    (row.isNull("spoiler_enabled") || row.booleanOrNull("spoiler_enabled") == privateCatalog) &&
+                    validOrder(row, "season_number", first.seasonNumber) &&
+                    validOrder(row, "episode_number", first.episodeNumber) &&
+                    (!checkIndex || validOrder(row, "index_", first.episodeNumber))
+            suspend fun versionRows(candidate: MediaItem, requireView: Boolean = false): List<JSONObject>? {
+                val view = candidate.viewItemId ?: return null
                 authorization()
                 val versions = try {
-                    request("/playback/versions", decisionBody(first), spoiler = privateCatalog,
+                    request("/playback/versions", decisionBody(candidate), spoiler = privateCatalog,
                         responseLimit = 2L * 1024 * 1024, singleAttempt = true, expectedToken = account,
                         spoilerToken = capturedPrivateGrant?.token, failFastAuthorization = true).objectValue()
                 } catch (cancelled: CancellationException) { throw cancelled }
@@ -975,37 +1018,51 @@ class ShyniClient(
                     return null
                 }
                 currentCoroutineContext().ensureActive(); authorization()
-                fun sameScope(row: JSONObject): Boolean =
-                    (row.isNull("library_view_id") || row.exactPositiveInt("library_view_id") == libraryId) &&
-                        (row.isNull("view_item_id") || row.exactPositiveInt("view_item_id") == view) &&
-                        (row.isNull("show_id") || row.exactPositiveInt("show_id") == first.showId) &&
-                        (row.isNull("spoiler_enabled") || row.booleanOrNull("spoiler_enabled") == privateCatalog) &&
-                        validOrder(row, "season_number", first.seasonNumber) &&
-                        validOrder(row, "episode_number", first.episodeNumber) &&
-                        validOrder(row, "index_", first.episodeNumber)
-                if (!sameScope(versions) || (!versions.isNull("options") && versions.optJSONArray("options") == null) ||
+                if (!sameScope(versions, view) || (!versions.isNull("options") && versions.optJSONArray("options") == null) ||
                     (!versions.isNull("source_info") && versions.optJSONObject("source_info") == null)) return null
                 val source = versions.optJSONObject("source_info")
                 val options = rows(versions, "options")
                 if ((versions.optJSONArray("options")?.length() ?: 0) != options.size) return null
-                val rows = options + listOfNotNull(source)
-                if (rows.isEmpty() || rows.any { row ->
-                        row.exactPositiveInt("part_id") == null || row.exactPositiveInt("metadata_item_id") !in ids || !sameScope(row)
-                    } || rows.mapNotNull { it.exactPositiveInt("metadata_item_id") }.toSet() != ids ||
+                if (requireView && versions.exactPositiveInt("view_item_id") != view) return null
+                // Prefer the server default on a tie. Keep options too because
+                // source_info may omit the default part's resolution.
+                val rows = listOfNotNull(source) + options
+                if (rows.isEmpty() || rows.any { it.exactPositiveInt("part_id") == null || !sameScope(it, view) } ||
                     rows.groupBy { it.exactPositiveInt("part_id") }.values.any { group ->
                         group.map { it.exactPositiveInt("metadata_item_id") }.distinct().size != 1
                     }) return null
-                val preferredId = source?.exactPositiveInt("metadata_item_id") ?: first.id
-                verifiedVersionPartId = source?.exactPositiveInt("part_id") ?: options.firstOrNull {
-                    it.exactPositiveInt("metadata_item_id") == preferredId
-                }?.exactPositiveInt("part_id") ?: return null
-                samePosition.singleOrNull { it.id == preferredId } ?: return null
+                return rows
+            }
+            var verifiedVersionPartId: Int? = null
+            var versionHeight: Int? = null
+            val next = if (samePosition.size == 1) first else {
+                // Equal season/episode numbers never establish a shared identity.
+                // If the catalogue lacks View IDs, require an explicit binding
+                // in the authenticated pool before using a common series View.
+                val views = samePosition.mapNotNull { it.viewItemId }.distinct()
+                if (views.size > 1) return null
+                val view = views.singleOrNull() ?: current.viewItemId ?: return null
+                val ids = samePosition.map { it.id }.toSet()
+                if (ids.size != samePosition.size || samePosition.any { it.libraryId != libraryId ||
+                        it.showId != first.showId || it.isSpoiler != privateCatalog }) return null
+                val pool = versionRows(first.copy(viewItemId = view), samePosition.any { it.viewItemId == null })
+                    ?: return null
+                if (pool.any { it.exactPositiveInt("metadata_item_id") !in ids } ||
+                    pool.mapNotNull { it.exactPositiveInt("metadata_item_id") }.toSet() != ids) return null
+                val byId = samePosition.associateBy { it.id }
+                fun height(row: JSONObject) = row.sourceHeight()
+                    ?: mediaResolutionHeight(byId[row.exactPositiveInt("metadata_item_id")]?.resolutionLabel)
+                val chosen = pool.closest(::height) ?: return null
+                verifiedVersionPartId = chosen.exactPositiveInt("part_id") ?: return null
+                versionHeight = height(chosen)
+                byId[chosen.exactPositiveInt("metadata_item_id")]?.copy(viewItemId = view) ?: return null
             }
             val candidates = listOf(next)
             suspend fun infoFor(candidate: MediaItem, view: Int): JSONObject? = canonicalEpisodeInfo(mediaInfo(
                 "$libraryId:item:${candidate.id}:view:$view",
                 "/libraries/$libraryId/media_info/item/${candidate.id}?library_view_id=$libraryId&view_item_id=$view",
-                privateCatalog, validate = authorization, expectedToken = account, spoilerToken = capturedPrivateGrant?.token))
+                privateCatalog, fresh = episodeOnly, validate = authorization, expectedToken = account,
+                spoilerToken = capturedPrivateGrant?.token))
 
             // Some show catalogues omit individual View IDs. Look up the
             // candidate in its one known season, without guessing its View.
@@ -1103,14 +1160,47 @@ class ShyniClient(
                 val matching = physicalParts(info).filter { it.metadataId == boundCandidate.id && it.partId != spec.partId &&
                     (verifiedVersionPartId == null || it.partId == verifiedVersionPartId) }
                     .sortedWith(compareBy<PhysicalPart> { it.partIndex ?: Int.MAX_VALUE }.thenBy { it.fileName }.thenBy { it.partId })
-                matching.firstOrNull()?.let { return anchor to navigationItem(boundCandidate, it) }
+                // A merged catalogue may list just the representative. Bind any
+                // other physical owner independently in both parts and versions,
+                // keeping the representative as the anchor on the following EOF.
+                val view = boundCandidate.viewItemId ?: continue
+                val alternatives = if (verifiedVersionPartId != null || (matching.isNotEmpty() &&
+                    (desiredHeight == null || matching.any { it.height == desiredHeight }))) emptyList()
+                else rows(info, "parts").filter { row ->
+                    val owner = row.exactPositiveInt("metadata_item_id") ?: return@filter false
+                    owner != active.metadataId && episodeEntries.none { it.id == owner } &&
+                        sameScope(row, view, checkIndex = false)
+                }
+                val needSizes = desiredHeight != null && matching.size > 1 &&
+                    matching.none { it.height == desiredHeight } && matching.any { it.height == null }
+                val pool = if (needSizes || alternatives.isNotEmpty()) versionRows(boundCandidate).orEmpty() else emptyList()
+                val hints = pool.filter { it.isNull("metadata_item_id") || it.exactPositiveInt("metadata_item_id") == boundCandidate.id }
+                    .mapNotNull { row -> row.sourceHeight()?.let { row.exactPositiveInt("part_id") to it } }.toMap()
+                val alternateParts = alternatives.mapNotNull { row ->
+                    val id = row.exactPositiveInt("id") ?: row.exactPositiveInt("part_id") ?: return@mapNotNull null
+                    val owner = row.exactPositiveInt("metadata_item_id") ?: return@mapNotNull null
+                    if (id == spec.partId || matching.any { it.partId == id } ||
+                        (!row.isNull("id") && row.exactPositiveInt("id") != id) ||
+                        (!row.isNull("part_id") && row.exactPositiveInt("part_id") != id)) return@mapNotNull null
+                    val verified = pool.filter { it.exactPositiveInt("part_id") == id &&
+                        it.exactPositiveInt("metadata_item_id") == owner }
+                    if (verified.isEmpty()) return@mapNotNull null
+                    val file = physicalParts(JSONObject().put("parts", JSONArray().put(row))).singleOrNull()
+                        ?: return@mapNotNull null
+                    file.copy(height = file.height ?: verified.firstNotNullOfOrNull { it.sourceHeight() })
+                }
+                fun height(part: PhysicalPart) = part.height ?: hints[part.partId] ?: versionHeight
+                (matching + alternateParts).closest(::height)?.let { file ->
+                    val label = height(file)?.let { mediaResolutionLabel(it.toString()) } ?: boundCandidate.resolutionLabel
+                    return anchor to navigationItem(boundCandidate, file).copy(id = boundCandidate.id, resolutionLabel = label)
+                }
             }
             return null
         }
         if (episodeOnly) {
             val verifiedEpisode = verifiedNextEpisode()
             return@withContext PlaybackNeighbors(nextEpisode = verifiedEpisode?.second, currentEpisode = verifiedEpisode?.first,
-                verifiedEpisodeViews = verifiedEpisode != null)
+                verifiedEpisodeViews = verifiedEpisode != null, finalEpisode = finalEpisode)
         }
         if (index < 0) return@withContext PlaybackNeighbors(previousPart, nextPart)
         coroutineScope {
@@ -1122,7 +1212,7 @@ class ShyniClient(
             val nextItem = next.await()
             val verifiedEpisode = verifiedNextEpisode()
             PlaybackNeighbors(previousItem, nextItem, verifiedEpisode?.second, verifiedEpisode?.first,
-                verifiedEpisodeViews = verifiedEpisode != null)
+                verifiedEpisodeViews = verifiedEpisode != null, finalEpisode = finalEpisode)
         }
         }.also { currentCoroutineContext().ensureActive(); authorization() }
     }
@@ -3256,6 +3346,7 @@ class ShyniClient(
             conversionHeight = if (mode == "video") transcode?.intOrNull("max_height") else null,
             streamStartPositionMs = hls?.startMs ?: 0,
             sourceItem = item.copy(libraryId = viewId, viewItemId = viewItemId, durationMs = duration,
+                resolutionLabel = selected?.sourceHeight()?.let { mediaResolutionLabel(it.toString()) } ?: item.resolutionLabel,
                 resumeMs = effectiveResume, watched = progress?.watchedState() ?: item.watched, markers = emptyList(),
                 navigationPartId = requestedPart, playbackPartId = when {
                     recovered != null -> selectedPart
@@ -4359,13 +4450,16 @@ class ShyniClient(
     private fun JSONObject.numberOrNull(key: String): Int? = if (isNull(key)) null else optInt(key).takeIf { it >= 0 }
     private fun rows(value: Any, vararg keys: String): List<JSONObject> = rowSequence(value, *keys).toList()
 
-    private fun rowSequence(value: Any, vararg keys: String): Sequence<JSONObject> {
-        val array = when (value) {
+    private fun rowArray(value: Any, vararg keys: String): JSONArray =
+        when (value) {
             is JSONArray -> value
             is JSONObject -> (keys.asSequence() + sequenceOf("items", "results"))
                 .mapNotNull { value.optJSONArray(it) }.firstOrNull() ?: JSONArray()
             else -> JSONArray()
         }
+
+    private fun rowSequence(value: Any, vararg keys: String): Sequence<JSONObject> {
+        val array = rowArray(value, *keys)
         return (0 until array.length()).asSequence().mapNotNull { array.optJSONObject(it) }
     }
 

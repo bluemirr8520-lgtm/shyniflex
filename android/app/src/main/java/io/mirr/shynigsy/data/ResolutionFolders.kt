@@ -20,9 +20,12 @@ private fun resolutionLabel(height: Int): String = when (height) {
 }
 
 internal fun mediaResolutionLabel(value: String?): String? {
+    return mediaResolutionHeight(value)?.let(::resolutionLabel)
+}
+
+internal fun mediaResolutionHeight(value: String?): Int? {
     val text = value?.trim() ?: return null
-    val height = text.toIntOrNull()?.takeIf { it in 1..16_384 } ?: explicitResolutionHeight(text)
-    return height?.let(::resolutionLabel)
+    return text.toIntOrNull()?.takeIf { it in 1..16_384 } ?: explicitResolutionHeight(text)
 }
 
 internal data class ResolutionPlaybackPlan(val partId: Int?, val needsChoice: Boolean)
