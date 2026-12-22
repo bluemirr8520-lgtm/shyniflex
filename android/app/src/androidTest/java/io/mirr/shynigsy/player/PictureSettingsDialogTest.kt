@@ -433,16 +433,58 @@ class PictureSettingsDialogTest {
         }
     }
 
+    @Test fun hdrRemoteCanAdjustFullRangeAndDisableWithoutLosingChanges() {
+        current = PictureSettings(brightness = 20)
+        show(hdr = true)
+        press(KeyEvent.KEYCODE_DPAD_RIGHT)
+        assertEquals(21, current.brightness)
+        press(KeyEvent.KEYCODE_DPAD_UP)
+        scenario.onActivity { assertTrue(view("hdr-enable").hasFocus()) }
+        click("hdr-enable")
+        scenario.onActivity {
+            assertNull(helper.dialog.window!!.decorView.findViewWithTag<View>("picture-brightness"))
+            assertEquals(21, store.readCurrent().brightness)
+        }
+        click("hdr-enable")
+        scenario.onActivity { assertTrue(view("picture-brightness").hasFocus()) }
+        repeat(3) { press(KeyEvent.KEYCODE_DPAD_DOWN) }
+        press(KeyEvent.KEYCODE_DPAD_RIGHT)
+        assertEquals(PictureSettings(brightness = 21, sharpness = 1), store.readCurrent())
+    }
+
+    @Test fun hdrTouchPresetsLeaveHdrShaderAndNoiseAlone() {
+        show(television = false, hdr = true)
+        tap("picture-sharpness-plus")
+        assertEquals(1, current.sharpness)
+        click("picture-dark-noise")
+        click("picture-dark-noise-1")
+        click("picture-library")
+        click("plezy/quality_detail")
+        scenario.onActivity {
+            assertFalse((view("plezy/quality_detail") as TextView).text.contains("SDR"))
+        }
+        click("shader-back")
+        click("picture-presets")
+        click("picture-lg-lg_vivid")
+        assertEquals(18, current.sharpness)
+        assertEquals(1, current.darkNoise)
+        assertEquals("plezy/quality_detail", current.libraryShaderId)
+        click("picture-optimized-default")
+        assertEquals(PictureSettings(), store.readCurrent())
+    }
+
     @Suppress("DEPRECATION")
-    private fun show(television: Boolean = true) {
+    private fun show(television: Boolean = true, hdr: Boolean = false) {
         // A phone consumes the first DPAD event when leaving touch mode. Set the input mode
         // before showing each fixture so remote and touchscreen tests exercise their normal paths.
         InstrumentationRegistry.getInstrumentation().setInTouchMode(!television)
         changedInputMode = true
         scenario.onActivity { activity ->
+            var enabled = true
             helper = PictureSettingsDialog(activity, television, store, { current }, { value ->
                 current = value; applied += value; store.writeCurrent(value)
-            }, supportNote = { "적용 값 ${current.brightness}" })
+            }, supportNote = { "적용 값 ${current.brightness}" },
+                hdrEnabled = if (hdr) ({ enabled }) else null, onHdrEnabledChange = { enabled = it })
             helper.show()
         }
         idle()

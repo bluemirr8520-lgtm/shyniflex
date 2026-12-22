@@ -13,17 +13,17 @@ internal fun resolutionFolders(versions: List<MediaVersion>): List<ResolutionFol
             ResolutionFolder(height?.let { "${it}p" } ?: "unknown", height?.let(::resolutionLabel) ?: "해상도 미상", rows)
         }
 
-private fun resolutionLabel(height: Int): String = when (height) {
+internal fun resolutionLabel(height: Int): String = when (height) {
     4320 -> "8K"
     2160 -> "4K"
     else -> "${height}p"
 }
 
-internal fun mediaResolutionLabel(value: String?): String? {
-    val text = value?.trim() ?: return null
-    val height = text.toIntOrNull()?.takeIf { it in 1..16_384 } ?: explicitResolutionHeight(text)
-    return height?.let(::resolutionLabel)
+internal fun playbackResolutionHeight(value: String?): Int? = value?.trim()?.let { text ->
+    text.toIntOrNull()?.takeIf { it in 1..16_384 } ?: explicitResolutionHeight(text)
 }
+
+internal fun mediaResolutionLabel(value: String?): String? = playbackResolutionHeight(value)?.let(::resolutionLabel)
 
 internal data class ResolutionPlaybackPlan(val partId: Int?, val needsChoice: Boolean)
 

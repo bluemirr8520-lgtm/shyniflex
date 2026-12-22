@@ -1,5 +1,6 @@
 package io.mirr.shynigsy.data
 
+import kotlinx.coroutines.withContext
 import okhttp3.HttpUrl.Companion.toHttpUrl
 
 /** Server operations shared by the native player's phone and TV controls. */
@@ -12,6 +13,7 @@ internal abstract class PlayerServer(val server: String, val token: String) {
     abstract suspend fun playback(item: MediaItem): PlaybackSpec
     open suspend fun playbackFromStart(item: MediaItem): PlaybackSpec = playback(item).copy(resumeMs = 0)
     open suspend fun prepareContinuousEpisode(item: MediaItem, previous: PlaybackSpec,
+        videoWidth: Int = 0, videoHeight: Int = 0,
         network: () -> PlaybackNetwork): PlaybackSpec {
         val next = playbackFromStart(item).copy(navigationQuery = previous.navigationQuery)
         return applyPlaybackNetworkQuality(next, network(), previous) { source, height, position ->
@@ -80,10 +82,13 @@ internal class PlexPlayerServer(server: String, token: String, deviceId: String)
     override suspend fun playbackFromStart(item: MediaItem) = plex.playback(item, fromStart = true)
     // Resolve the first part and any conversion from the same fresh metadata response.
     override suspend fun prepareContinuousEpisode(item: MediaItem, previous: PlaybackSpec,
-        network: () -> PlaybackNetwork) = plex.preparePlayback(item, null, true, network, previous)
+        videoWidth: Int, videoHeight: Int,
+        network: () -> PlaybackNetwork) = plex.preparePlayback(item, null, true, network, previous,
+            videoWidth = videoWidth, videoHeight = videoHeight)
             .copy(navigationQuery = previous.navigationQuery)
     override suspend fun playbackNeighbors(spec: PlaybackSpec) = plex.neighbors(spec)
-    override suspend fun continuousPlaybackNeighbors(spec: PlaybackSpec) = plex.neighbors(spec, includePrevious = false)
+    override suspend fun continuousPlaybackNeighbors(spec: PlaybackSpec) =
+        withContext(PlexInteractiveRequest) { plex.neighbors(spec, includePrevious = false) }
     override suspend fun convertPlayback(spec: PlaybackSpec, height: Int?, positionMs: Long,
         audioStreamIndex: Int?, subtitleStreamIndex: Int?) =
         plex.convertPlayback(spec, height, positionMs, audioStreamIndex, subtitleStreamIndex)

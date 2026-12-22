@@ -214,17 +214,104 @@ class PlexClientTest {
         val original = client.playback(listed, selectedPartId = 2084)
         assertEquals(2084, original.partId)
         assertEquals(2084, original.sourceItem?.playbackPartId)
+        assertEquals("4K", original.sourceItem?.resolutionLabel)
 
         container("Metadata", JSONObject("""{"ratingKey":502,"type":"season","title":"S2","index":2}"""))
         container("Metadata", first, second)
         val target = requireNotNull(continuousPlaybackTarget(true, original, client.neighbors(original, includePrevious = false)))
         assertEquals(85, target.id)
-        assertEquals(1085, target.navigationPartId)
+        assertEquals(2085, target.navigationPartId)
 
         container("Metadata", second)
-        val nextPlayback = client.playback(target, selectedPartId = target.navigationPartId)
+        val nextPlayback = client.preparePlayback(target, null, true, { PlaybackNetwork.WIFI }, original)
         assertEquals(85, nextPlayback.itemId)
-        assertEquals(1085, nextPlayback.partId)
+        assertEquals(2085, nextPlayback.partId)
+        assertEquals(0L, nextPlayback.resumeMs)
+        assertEquals("4K", nextPlayback.sourceItem?.resolutionLabel)
+        assertEquals(4, server.requestCount)
+    }
+
+    private fun edition(row: JSONObject, partId: Int, resolution: String, accessible: Boolean = true) {
+        row.getJSONArray("Media").put(JSONObject().put("videoResolution", resolution)
+            .put("Part", JSONArray().put(JSONObject().put("id", partId)
+                .put("key", "/library/parts/$partId/edition.mkv").put("accessible", accessible))))
+    }
+
+    @Test fun nearestEditionUsesPlayerDimensionsWhenMetadataIsMissingAndNeverSelectsALaterPart() = runBlocking {
+        val first = episode(84, 2, 1)
+        container("Metadata", first)
+        val previous = client.playback(requireNotNull(client.mediaItem(first, 9)))
+        assertNull(previous.sourceItem?.resolutionLabel)
+        val second = episode(85, 2, 2)
+        edition(second, 2001, "4k")
+        edition(second, 2002, "1440")
+        edition(second, 2003, "720")
+        edition(second, 2004, "1080", accessible = false)
+        // The inaccessible first file disqualifies the second Part even if its resolution is exact.
+        second.getJSONArray("Media").getJSONObject(4).getJSONArray("Part")
+            .put(JSONObject().put("id", 2005).put("key", "/library/parts/2005/disc2.mkv"))
+        val item = requireNotNull(client.mediaItem(second, 9))
+        val api = PlexPlayerServer(server.url("/plex").toString(), token, "fixture-device")
+        container("Metadata", second)
+        val nearest = api.prepareContinuousEpisode(item, previous, 1920, 1080) { PlaybackNetwork.WIFI }
+        assertEquals(2003, nearest.partId) // 720p and 1440p are equally far from 1080p.
+        assertEquals("720p", nearest.sourceItem?.resolutionLabel)
+        container("Metadata", second)
+        assertEquals(2002, api.prepareContinuousEpisode(item, previous, 2560, 1400) { PlaybackNetwork.WIFI }.partId)
+        container("Metadata", second)
+        assertEquals(1085, api.prepareContinuousEpisode(item, previous) { PlaybackNetwork.WIFI }.partId)
+        container("Metadata", second)
+        val explicit = client.preparePlayback(item, 2001, true, { PlaybackNetwork.WIFI }, nearest)
+        assertEquals(2001, explicit.partId)
+        assertEquals("4K", explicit.sourceItem?.resolutionLabel)
+    }
+
+    @Test fun alternateRowsNeverSkipAnEpisodeForABetterResolution() = runBlocking {
+        fun at(id: Int, index: Int, height: Int) = episode(id, 2, index).apply {
+            getJSONArray("Media").getJSONObject(0).put("height", height)
+        }
+        val first = at(84, 1, 1080)
+        container("Metadata", first)
+        val previous = client.playback(requireNotNull(client.mediaItem(first, 9)))
+        val season = JSONObject("""{"ratingKey":502,"type":"season","title":"S2","index":2}""")
+        container("Metadata", season)
+        container("Metadata", first, at(85, 2, 2160), at(86, 2, 720), at(87, 3, 1080))
+        val neighbors = client.neighbors(previous)
+        assertEquals(85, neighbors.next?.id)
+        assertEquals(86, continuousPlaybackTarget(true, previous, neighbors)?.id)
+        assertFalse(neighbors.finalEpisode)
+        container("Metadata", season)
+        container("Metadata", first, at(85, 2, 2160), at(86, 2, 1080).apply { remove("Media") })
+        container("Metadata", at(86, 2, 1080))
+        val compact = client.neighbors(previous, includePrevious = false)
+        assertEquals(86, continuousPlaybackTarget(true, previous, compact)?.id)
+        container("Metadata", season)
+        container("Metadata", first, at(88, 1, 720))
+        assertTrue(client.neighbors(previous, includePrevious = false).finalEpisode)
+        container("Metadata", season)
+        container("Metadata", at(88, 1, 720))
+        assertFalse(client.neighbors(previous, includePrevious = false).finalEpisode)
+    }
+
+    @Test fun hiddenSeasonsAndMissingSeasonHintsStillRequireExactShowAndEpisode() = runBlocking {
+        val first = episode(84, 2, 1).apply { remove("parentIndex"); remove("parentRatingKey") }
+        container("Metadata", first)
+        val previous = client.playback(requireNotNull(client.mediaItem(first, 9)))
+        val current = episode(84, 2, 1)
+        val next = episode(85, 2, 2)
+        container("Metadata", next, current)
+        assertEquals(85, continuousPlaybackTarget(true, previous, client.neighbors(previous, false))?.id)
+        val season = JSONObject("""{"ratingKey":502,"type":"season","title":"S2","index":2}""")
+        container("Metadata", season)
+        container("Metadata", current, next)
+        assertEquals(85, continuousPlaybackTarget(true, previous, client.neighbors(previous, false))?.id)
+        repeat(3) { server.takeRequest() }
+        assertEquals("/plex/library/metadata/500/allLeaves", server.takeRequest().requestUrl!!.encodedPath)
+        container("Metadata", season)
+        container("Metadata", current.put("grandparentRatingKey", 777), next)
+        val rejected = client.neighbors(previous, false)
+        assertNull(continuousPlaybackTarget(true, previous, rejected))
+        assertFalse(rejected.finalEpisode)
     }
 
     @Test fun searchEncodesTheTermAndKeepsLocalVideoResultsInServerOrder() = runBlocking {

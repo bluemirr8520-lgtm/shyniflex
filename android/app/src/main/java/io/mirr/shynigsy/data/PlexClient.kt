@@ -329,31 +329,42 @@ class PlexClient(server: String, token: String, deviceId: String) {
         }
     }
 
-    private suspend fun allChildren(id: Int, libraryId: Int): List<MediaItem> {
+    private suspend fun allChildren(id: Int, libraryId: Int, preferredHeight: Int? = null,
+        allLeaves: Boolean = false, onIncomplete: () -> Unit = {}): List<MediaItem> {
         val result = linkedMapOf<Int, MediaItem>()
         val limit = 100
         var offset = 0
         while (true) {
-            val container = request("/library/metadata/$id/children", paging(offset, limit) + ("includeMedia" to "1"))
+            val route = if (allLeaves) "allLeaves" else "children"
+            val container = request("/library/metadata/$id/$route", paging(offset, limit) + ("includeMedia" to "1"))
             val (rowCount, items) = withContext(Dispatchers.Default) {
                 val rows = container.rows("Metadata")
-                rows.size to rows.mapNotNull { mediaItem(it, libraryId) }
+                rows.size to rows.mapNotNull { mediaItem(it, libraryId, null, preferredHeight) }
             }
             val previous = result.size
             items.forEach { result[it.id] = it }
             offset += rowCount
-            if (rowCount == 0 || result.size == previous) break
             val total = container.indexOrNull("totalSize")
+            if (result.size - previous != rowCount || (rowCount == 0 && total != null && offset < total)) onIncomplete()
+            if (rowCount == 0 || result.size == previous) break
             if (total != null && offset >= total) break
             if (total == null && rowCount < limit) break
         }
         return result.values.toList()
     }
 
-    suspend fun children(item: MediaItem): List<MediaItem> = allChildren(item.id, item.libraryId).map { child ->
+    suspend fun children(item: MediaItem): List<MediaItem> = children(item, null)
+
+    private suspend fun children(item: MediaItem, preferredHeight: Int?, onIncomplete: () -> Unit = {}): List<MediaItem> {
+        val rows = allChildren(item.id, item.libraryId, preferredHeight, onIncomplete = onIncomplete)
+        return rows.map { child -> child.withParent(item) }
+    }
+
+    private fun MediaItem.withParent(item: MediaItem): MediaItem {
+        val child = this
         // A season's children endpoint identifies the parent even when Plex omits the
         // repeated parent fields from each row. Explicit row values remain authoritative.
-        if (item.type == "show" && child.type == "season" && child.libraryId == item.libraryId &&
+        return if (item.type == "show" && child.type == "season" && child.libraryId == item.libraryId &&
             (child.showId == null || child.showId == item.id)) {
             child.copy(showId = item.id, viewItemId = item.id, showTitle = child.showTitle ?: item.title)
         } else if (item.type == "season" && child.type == "episode") {
@@ -409,10 +420,12 @@ class PlexClient(server: String, token: String, deviceId: String) {
         return row
     }
 
-    suspend fun detail(item: MediaItem): MediaItem {
+    suspend fun detail(item: MediaItem): MediaItem = detail(item, null)
+
+    private suspend fun detail(item: MediaItem, preferredHeight: Int?): MediaItem {
         val row = metadata(item.id)
         return withContext(Dispatchers.Default) {
-            mediaItem(row, item.libraryId)?.withListedEpisodeContext(item)
+            mediaItem(row, item.libraryId, null, preferredHeight)?.withListedEpisodeContext(item)
                 ?: throw IOException("작품 정보를 읽지 못했습니다.")
         }
     }
@@ -463,6 +476,28 @@ class PlexClient(server: String, token: String, deviceId: String) {
     )
     private data class VersionSet(val values: List<PlaybackPart>)
 
+    private fun PlaybackPart.resolutionHeight(): Int? =
+        playbackResolutionHeight(media.stringOrNull("videoResolution"))
+            ?: playbackResolutionHeight(media.stringOrNull("height"))
+            ?: part.rows("Stream").firstOrNull { it.optInt("streamType") == 1 }
+                ?.let { playbackResolutionHeight(it.stringOrNull("height")) }
+
+    private fun PlaybackSpec.sourceHeight(width: Int = 0, height: Int = 0): Int? =
+        playbackResolutionHeight(sourceItem?.resolutionLabel) ?: height.takeIf { !isServerConversion && it > 0 }
+            ?.let { if (width > 0) minOf(width, it) else it }
+
+    /** Prefer exact, then nearest. A tie favours the smaller file class, then PMS order. */
+    private fun <T> List<T>.closest(height: Int?, resolution: (T) -> Int?): T? {
+        if (height == null) return firstOrNull()
+        return mapNotNull { value -> resolution(value)?.let { value to it } }
+            .minWithOrNull(compareBy<Pair<T, Int>> { kotlin.math.abs(it.second - height) }.thenBy { it.second })
+            ?.first ?: firstOrNull()
+    }
+
+    // A later Part belongs to the same physical cut. Never choose it as an alternate edition.
+    private fun VersionSet.episodeStart(height: Int?): PlaybackPart? =
+        values.filter { it.partIndex == 0 }.closest(height) { it.resolutionHeight() }
+
     /** Each physical file is independent. Names never imply joining, ordering or track compatibility. */
     private fun playbackVersions(versions: List<JSONObject>): VersionSet {
         val duplicates = versions.flatMap { it.rows("Part") }.mapNotNull { it.intOrNull("id") }
@@ -501,7 +536,7 @@ class PlexClient(server: String, token: String, deviceId: String) {
     internal fun mediaItem(row: JSONObject, libraryId: Int): MediaItem? =
         mediaItem(row, libraryId, null)
 
-    private fun mediaItem(row: JSONObject, libraryId: Int, resolved: VersionSet?): MediaItem? {
+    private fun mediaItem(row: JSONObject, libraryId: Int, resolved: VersionSet?, preferredHeight: Int? = null): MediaItem? {
         val id = row.metadataId() ?: return null
         val type = row.optString("type").takeIf { it in videoTypes } ?: return null
         val index = row.indexOrNull("index")
@@ -517,7 +552,9 @@ class PlexClient(server: String, token: String, deviceId: String) {
             else -> null
         }
         val media = row.rows("Media")
-        val playablePart = defaultPart(resolved ?: playbackVersions(media), offset)
+        val files = resolved ?: playbackVersions(media)
+        val playablePart = if (preferredHeight != null && type == "episode") files.episodeStart(preferredHeight)
+            else defaultPart(files, offset)
         val partId = playablePart?.part?.intOrNull("id")
         val displayVersion = playablePart?.media ?: media.firstOrNull { !it.has("Part") }
         val markers = row.rows("Marker").mapNotNull {
@@ -552,7 +589,7 @@ class PlexClient(server: String, token: String, deviceId: String) {
             originalLanguage = row.stringOrNull("originalLanguage"),
             addedAtMs = row.optLong("addedAt").takeIf { it > 0 }?.times(1000),
             releaseDate = mediaReleaseDate(row),
-            resolutionLabel = displayVersion?.let {
+            resolutionLabel = playablePart?.resolutionHeight()?.let(::resolutionLabel) ?: displayVersion?.let {
                 mediaResolutionLabel(it.stringOrNull("videoResolution")) ?: mediaResolutionLabel(it.stringOrNull("height"))
             },
         )
@@ -570,14 +607,27 @@ class PlexClient(server: String, token: String, deviceId: String) {
 
     /** One fresh authenticated snapshot belongs only to this start, including its data-saving decision. */
     internal suspend fun preparePlayback(item: MediaItem, selectedPartId: Int?, fromStart: Boolean,
-        network: () -> PlaybackNetwork, previous: PlaybackSpec? = null, requireCurrent: () -> Unit = {}): PlaybackSpec {
+        network: () -> PlaybackNetwork, previous: PlaybackSpec? = null, videoWidth: Int = 0, videoHeight: Int = 0,
+        requireCurrent: () -> Unit = {}): PlaybackSpec {
         val row = playbackHint.take(item, selectedPartId, requireCurrent)
             ?: metadata(item.id, playbackPreparation = true)
         requireCurrent()
         val (original, resolved) = withContext(Dispatchers.Default) {
             val resolved = playbackVersions(row.rows("Media"))
-            originalPlayback(row, item, selectVersion(resolved, selectedPartId,
-                if (fromStart) 0L else row.optLong("viewOffset")), resolved) to resolved
+            val file = if (previous != null && fromStart && selectedPartId == null && item.type == "episode") {
+                resolved.episodeStart(previous.sourceHeight(videoWidth, videoHeight))
+                    ?: throw IOException("다음 회차의 첫 번째 파일을 찾을 수 없습니다.")
+            } else selectVersion(resolved, selectedPartId, if (fromStart) 0L else row.optLong("viewOffset"))
+            val original = originalPlayback(row, item, file, resolved)
+            if (previous != null && item.type == "episode") {
+                val fresh = original.sourceItem
+                if (fresh == null || fresh.type != item.type || fresh.libraryId != item.libraryId ||
+                    (item.showId != null && item.showId != fresh.showId) ||
+                    (item.seasonNumber != null && item.seasonNumber != fresh.seasonNumber) ||
+                    (item.episodeNumber != null && item.episodeNumber != fresh.episodeNumber))
+                    throw IOException("다음 회차 정보가 변경되었습니다.")
+            }
+            original to resolved
         }
         requireCurrent()
         val prepared = original.copy(resumeMs = if (fromStart) 0L else original.resumeMs)
@@ -637,7 +687,9 @@ class PlexClient(server: String, token: String, deviceId: String) {
         return PlaybackSpec(
             title = selected.title, itemId = selected.id, libraryId = selected.libraryId, partId = partId,
             url = requireNotNull(resource(part.getString("key"))).toString(),
-            sourceItem = selected.copy(playbackPartId = partId, navigationPartId = partId),
+            sourceItem = selected.copy(playbackPartId = partId, navigationPartId = partId,
+                resolutionLabel = file.resolutionHeight()?.let(::resolutionLabel)
+                    ?: item.resolutionLabel?.takeIf { item.playbackPartId == partId }),
             durationMs = duration, resumeMs = localResume, subtitles = external, markers = localMarkers,
             sessionId = UUID.randomUUID().toString(), viewItemId = selected.viewItemId, decision = "direct_play",
             selectedAudioCodec = activeAudio?.stringOrNull("codec") ?: media.stringOrNull("audioCodec"),
@@ -840,7 +892,11 @@ class PlexClient(server: String, token: String, deviceId: String) {
     suspend fun neighbors(spec: PlaybackSpec, includePrevious: Boolean = true): PlaybackNeighbors {
         val item = spec.sourceItem?.takeIf { it.type == "episode" } ?: return PlaybackNeighbors()
         val show = item.showId ?: return PlaybackNeighbors(currentEpisode = item)
-        val seasons = allChildren(show, item.libraryId).filter { it.type == "season" }.sortedBy { it.seasonNumber }
+        val preferredHeight = spec.sourceHeight()
+        var complete = true
+        val showRows = allChildren(show, item.libraryId, preferredHeight) { complete = false }
+        val seasons = showRows.filter { it.type == "season" && it.libraryId == item.libraryId &&
+            (it.showId == null || it.showId == show) }.sortedBy { it.seasonNumber }
         val byFolder = item.folderKey?.let { key ->
             seasons.indexOfFirst { key == "/library/metadata/${it.id}/children" }.takeIf { it >= 0 }
         }
@@ -851,18 +907,38 @@ class PlexClient(server: String, token: String, deviceId: String) {
             seasons.indices.filter { seasons[it].seasonNumber == number }.singleOrNull()
         }
         val candidates = listOfNotNull(byFolder, byNumber).distinct()
-        if (candidates.isEmpty()) return PlaybackNeighbors(currentEpisode = item)
+        fun sameEpisode(row: MediaItem): Boolean = row.id == item.id &&
+            (item.seasonNumber == null || row.seasonNumber == item.seasonNumber) &&
+            (item.episodeNumber == null || row.episodeNumber == item.episodeNumber)
+        // Some libraries hide seasons or omit the season key and number. Only
+        // use an episode list anchored by this exact episode within the same show.
+        if (candidates.isEmpty()) {
+            val rows = if (showRows.any { it.type == "episode" }) showRows
+                else allChildren(show, item.libraryId, preferredHeight, allLeaves = true) { complete = false }
+            val episodes = rows.filter { it.type == "episode" && it.libraryId == item.libraryId &&
+                it.showId == show && it.seasonNumber != null && it.episodeNumber != null }
+                .sortedWith(compareBy<MediaItem> { it.seasonNumber }.thenBy { it.episodeNumber })
+            if (episodes.none(::sameEpisode)) return PlaybackNeighbors(currentEpisode = item)
+            return episodeNeighbors(item, episodes, preferredHeight, includePrevious,
+                complete = { complete && episodes.size == rows.size }) { emptyList() }
+        }
+        if (showRows.size != seasons.size || seasons.any { it.seasonNumber == null }) complete = false
         suspend fun seasonEpisodes(index: Int): List<MediaItem> {
             val parent = seasons[index]
             val season = parent.copy(showId = parent.showId ?: show,
                 showTitle = parent.showTitle ?: item.showTitle?.takeIf {
                     parent.libraryId == item.libraryId && (parent.showId == null || parent.showId == show)
                 })
-            return children(season).filter {
+            val children = children(season, preferredHeight) { complete = false }
+            fun belongs(it: MediaItem) =
                 it.type == "episode" && it.showId == show && it.libraryId == item.libraryId &&
+                    (season.seasonNumber == null || it.seasonNumber == season.seasonNumber) &&
                     it.folderKey == "/library/metadata/${parent.id}/children"
-            }.map { if (it.episodeNumber == null) detail(it) else it }
-                .filter { it.episodeNumber != null }.sortedBy { it.episodeNumber }
+            val episodes = children.filter(::belongs)
+                .map { if (it.episodeNumber == null) detail(it, preferredHeight) else it }
+                .filter { belongs(it) && it.episodeNumber != null }.sortedBy { it.episodeNumber }
+            if (children.size != episodes.size) complete = false
+            return episodes
         }
         // A stored folder can also point to another still-existing season. Only
         // accept one candidate with the exact current episode and consistent
@@ -870,39 +946,55 @@ class PlexClient(server: String, token: String, deviceId: String) {
         var matched: Pair<Int, List<MediaItem>>? = null
         for (candidate in candidates) {
             val rows = seasonEpisodes(candidate)
-            if (rows.any { row ->
-                    row.id == item.id &&
-                        (item.seasonNumber == null || row.seasonNumber == item.seasonNumber) &&
-                        (item.episodeNumber == null || row.episodeNumber == item.episodeNumber) &&
-                        (seasons[candidate].seasonNumber == null || row.seasonNumber == seasons[candidate].seasonNumber)
-                }) {
+            if (rows.any(::sameEpisode)) {
                 if (matched != null) return PlaybackNeighbors(currentEpisode = item)
                 matched = candidate to rows
             }
         }
         val (season, episodes) = matched ?: return PlaybackNeighbors(currentEpisode = item)
-        suspend fun adjacentSeason(step: Int): MediaItem? {
+        return episodeNeighbors(item, episodes, preferredHeight, includePrevious, complete = { complete }) { step ->
             var cursor = season + step
             while (cursor in seasons.indices) {
                 val rows = seasonEpisodes(cursor)
-                (if (step > 0) rows.firstOrNull() else rows.lastOrNull())?.let { return it }
+                if (rows.isNotEmpty()) return@episodeNeighbors rows
                 cursor += step
             }
-            return null
+            emptyList()
         }
+    }
+
+    private suspend fun episodeNeighbors(item: MediaItem, episodes: List<MediaItem>, preferredHeight: Int?,
+        includePrevious: Boolean, complete: () -> Boolean, adjacent: suspend (Int) -> List<MediaItem>): PlaybackNeighbors {
         val index = episodes.indexOfFirst { it.id == item.id }
         if (index < 0) return PlaybackNeighbors(currentEpisode = item)
-        val previous = if (includePrevious) episodes.getOrNull(index - 1) ?: adjacentSeason(-1) else null
+        val previous = if (includePrevious) episodes.getOrNull(index - 1) ?: adjacent(-1).lastOrNull() else null
         // A second edition can be listed as another row with the same episode
         // number. Keep it available for manual navigation, skip it for autoplay.
         val current = episodes[index]
-        val following = episodes.asSequence().drop(index + 1)
-            .firstOrNull { it.episodeNumber != current.episodeNumber } ?: adjacentSeason(1)
-        suspend fun playable(row: MediaItem) = if (row.navigationPartId == null) detail(row) else row
+        fun MediaItem.sameNumber(other: MediaItem) = seasonNumber == other.seasonNumber &&
+            episodeNumber == other.episodeNumber
+        val future = episodes.drop(index + 1).dropWhile { it.sameNumber(current) }.ifEmpty { adjacent(1) }
+        val editions = future.takeWhile { it.sameNumber(future.first()) }
+        // A compact season listing may omit the video streams. Resolve missing
+        // heights only within the immediate next episode, never a later one.
+        val candidates = if (preferredHeight != null && editions.size > 1 &&
+            editions.none { playbackResolutionHeight(it.resolutionLabel) == preferredHeight }) {
+            editions.map { row ->
+                if (playbackResolutionHeight(row.resolutionLabel) != null) row else {
+                    val resolved = detail(row, preferredHeight)
+                    if (resolved.id != row.id || resolved.showId != row.showId || resolved.libraryId != row.libraryId ||
+                        !resolved.sameNumber(row)) throw IOException("회차 정보를 확인하지 못했습니다.")
+                    resolved
+                }
+            }
+        } else editions
+        val following = candidates.closest(preferredHeight) { playbackResolutionHeight(it.resolutionLabel) }
+        suspend fun playable(row: MediaItem) = if (row.navigationPartId == null) detail(row, preferredHeight) else row
         val nextEpisode = following?.let { playable(it) }
         val manual = episodes.getOrNull(index + 1)
         val next = if (includePrevious && manual != null && manual != following) playable(manual) else nextEpisode
-        return PlaybackNeighbors(previous, next, nextEpisode, current)
+        return PlaybackNeighbors(previous, next, nextEpisode, current, finalEpisode = complete() &&
+            following == null && current.seasonNumber != null && current.episodeNumber != null)
     }
 
     suspend fun timeline(spec: PlaybackSpec, positionMs: Long, durationMs: Long, state: String) {

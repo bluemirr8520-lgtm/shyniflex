@@ -9,33 +9,50 @@ internal data class HdrPictureSettings(
     val brightness: Int = 0,
     val contrast: Int = 0,
     val saturation: Int = 0,
+    val sharpness: Int = 0,
+    val darkNoise: Int = 0,
+    val libraryShaderId: String? = null,
 ) {
-    val active: Boolean get() = enabled && (brightness != 0 || contrast != 0 || saturation != 0)
+    val active: Boolean get() = enabled && (brightness != 0 || contrast != 0 || saturation != 0 ||
+        sharpness != 0 || darkNoise != 0 || libraryShaderId != null)
 
-    fun normalized() = copy(brightness = brightness.coerceIn(-20, 20),
-        contrast = contrast.coerceIn(-20, 20), saturation = saturation.coerceIn(-20, 20))
+    fun picture() = PictureSettings(brightness, contrast, saturation, sharpness = sharpness,
+        darkNoise = darkNoise, libraryShaderId = libraryShaderId).normalized()
+
+    fun normalized() = picture().asHdr(enabled)
 }
 
-internal class HdrPictureStore(private val preferences: SharedPreferences) {
-    constructor(context: Context) : this(context.getSharedPreferences("gsy_settings", Context.MODE_PRIVATE))
+internal fun PictureSettings.asHdr(enabled: Boolean) =
+    HdrPictureSettings(enabled, brightness, contrast, saturation, sharpness, darkNoise, libraryShaderId)
 
-    fun read(): HdrPictureSettings {
-        val values = preferences.all
-        return HdrPictureSettings(
-            enabled = values["mpv_hdr_enabled"] == true,
-            brightness = values["mpv_hdr_brightness"] as? Int ?: 0,
-            contrast = values["mpv_hdr_contrast"] as? Int ?: 0,
-            saturation = values["mpv_hdr_saturation"] as? Int ?: 0,
-        ).normalized()
+/** Separate backing file keeps HDR preset names, selection and sliders independent of SDR. */
+internal class HdrPictureStore(private val preferences: SharedPreferences, legacy: SharedPreferences) {
+    constructor(context: Context) : this(
+        context.getSharedPreferences("mpv_hdr_picture", Context.MODE_PRIVATE),
+        context.getSharedPreferences("gsy_settings", Context.MODE_PRIVATE),
+    )
+
+    val presets = PicturePresetStore(preferences)
+
+    init {
+        if (!preferences.contains(ENABLED)) {
+            val values = legacy.all
+            fun slider(key: String) = (values[key] as? Int ?: 0).coerceIn(-20, 20)
+            write(HdrPictureSettings(values[ENABLED] == true, slider("mpv_hdr_brightness"),
+                slider("mpv_hdr_contrast"), slider("mpv_hdr_saturation")))
+        }
     }
+
+    val enabled: Boolean get() = preferences.getBoolean(ENABLED, false)
+
+    fun read() = presets.readCurrent().asHdr(enabled)
 
     fun write(value: HdrPictureSettings) {
-        val settings = value.normalized()
-        preferences.edit()
-            .putBoolean("mpv_hdr_enabled", settings.enabled)
-            .putInt("mpv_hdr_brightness", settings.brightness)
-            .putInt("mpv_hdr_contrast", settings.contrast)
-            .putInt("mpv_hdr_saturation", settings.saturation)
-            .apply()
+        presets.writeCurrent(value.picture())
+        if (!preferences.contains(ENABLED) || enabled != value.enabled) {
+            preferences.edit().putBoolean(ENABLED, value.enabled).apply()
+        }
     }
+
+    private companion object { const val ENABLED = "mpv_hdr_enabled" }
 }
