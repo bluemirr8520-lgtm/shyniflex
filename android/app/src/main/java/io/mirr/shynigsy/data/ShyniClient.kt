@@ -1,5 +1,8 @@
 package io.mirr.shynigsy.data
 
+import io.mirr.shynigsy.retryHomeStartup
+import io.mirr.shynigsy.isTransientHomeFailure
+
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -56,6 +59,7 @@ data class RecentArtworkUpdate(
     val retainViewIds: Set<Int>,
     val statuses: Map<Int, RecentLibraryStatus> = emptyMap(),
     val deniedViewIds: Set<Int> = emptySet(),
+    val transientViewIds: Set<Int> = emptySet(),
 )
 
 /** The selected title index starts a window into the complete authorized catalog. */
@@ -81,6 +85,12 @@ class ShyniClient(
         .followRedirects(false).followSslRedirects(false)
         .connectTimeout(15, TimeUnit.SECONDS).readTimeout(45, TimeUnit.SECONDS).build()
     private val requestLanes = ShyniRequestLanes(client)
+    // Share the two catalog slots and connection pool. Bound inactivity, not
+    // total download time, so a large library that is still flowing can finish.
+    private val startupCatalog by lazy {
+        requestLanes.client("/libraries", false, "GET", ShyniRequestLane.CATALOG, false)
+            .newBuilder().connectTimeout(4, TimeUnit.SECONDS).readTimeout(8, TimeUnit.SECONDS).build()
+    }
     private val hlsCreateGate = ShyniHlsCreateGate.shared
     // Bounded creation workers survive UI cancellation only to close the exact
     // returned session; they cannot deliver a canceled result to the player.
@@ -1214,8 +1224,13 @@ class ShyniClient(
         try { request("/auth/logout", JSONObject()) } finally { token = null }
     }
 
-    suspend fun continueWatching(): List<MediaItem> = withContext(Dispatchers.Default) {
-        parseContinueWatching(request("/continue-watching?limit=30", expectContinueResponse = true), false)
+    suspend fun continueWatching(recoverStartup: Boolean = false): List<MediaItem> = withContext(Dispatchers.Default) {
+        val account = token
+        val response = retryHomeStartup(recoverStartup) {
+            request("/continue-watching?limit=30", expectContinueResponse = true,
+                expectedToken = account, failFastAuthorization = recoverStartup)
+        }
+        parseContinueWatching(response, false)
     }
 
     private fun continueRows(value: Any): List<JSONObject> {
@@ -1250,8 +1265,12 @@ class ShyniClient(
         item.copy(poster = poster ?: item.poster, isSpoiler = item.isSpoiler || privateCatalog)
     }
 
-    suspend fun libraries(): List<Library> = withContext(Dispatchers.Default) {
-        parseLibraries(request("/libraries"), false)
+    suspend fun libraries(recoverStartup: Boolean = false): List<Library> = withContext(Dispatchers.Default) {
+        val account = token
+        val response = retryHomeStartup(recoverStartup) {
+            request("/libraries", expectedToken = account, failFastAuthorization = recoverStartup)
+        }
+        parseLibraries(response, false)
     }
 
     private fun parseLibraries(value: Any, privateCatalog: Boolean): List<Library> = rows(value, "libraries", "views").mapNotNull { row ->
@@ -1270,6 +1289,7 @@ class ShyniClient(
     /** Publish shelves in picker order without waiting for every View. */
     suspend fun recentlyAdded(libraries: List<Library>,
         onArtworkReady: (suspend (RecentArtworkUpdate) -> Unit)? = null,
+        recoverStartup: Boolean = false,
         onPartial: suspend (List<MediaItem>) -> Unit = {},
     ): List<MediaItem> {
         // Capture before the dispatcher hop, including a private grant's generation.
@@ -1313,7 +1333,10 @@ class ShyniClient(
                         else -> RecentLibraryStatus.LOADING
                     }
                 }
-                return RecentArtworkUpdate(visible.filterNotNull().flatten(), retainViews, statuses, denied)
+                val transient = selected.indices.filter { index ->
+                    !catalogReceived[index] && failures[index]?.isTransientHomeFailure() == true
+                }.map { selected[it].id }.toSet()
+                return RecentArtworkUpdate(visible.filterNotNull().flatten(), retainViews, statuses, denied, transient)
             }
             // Expose every authorized shelf immediately, including ones queued
             // behind the two catalog slots. This performs no additional request.
@@ -1330,7 +1353,12 @@ class ShyniClient(
                         else "/libraries/${library.id}/movies?sort=added&sort_dir=desc"
                     // Both routes return a full, already sorted array. Cap locally;
                     // neither an offset nor a server-side limit is part of their contract.
-                    val value = request(path, responseLimit = 16L * 1024 * 1024, spoiler = library.isSpoiler)
+                    val startup = recoverStartup && !library.isSpoiler
+                    val value = retryHomeStartup(startup, shelf = true) {
+                        requireCurrent()
+                        request(path, responseLimit = 16L * 1024 * 1024, spoiler = library.isSpoiler,
+                            expectedToken = accountToken, failFastAuthorization = startup, startupRead = startup)
+                    }
                     requireCurrent()
                     val rows = rowSequence(value, "items", "results")
                         .filter { !it.optBoolean("remote") && it.stringOrNull("federated_id") == null }
@@ -1359,7 +1387,7 @@ class ShyniClient(
                     // This is still one progress request per playable View, not a
                     // second final pass. Holding the stage permit keeps it ahead
                     // of a backlog of later catalogs on the shared catalog lane.
-                    val enriched = withProgress(rows)
+                    val enriched = withProgress(rows, expectedToken = accountToken, startupRead = startup)
                     requireCurrent()
                     publication.withLock {
                         requireCurrent()
@@ -2735,7 +2763,7 @@ class ShyniClient(
 
     /** Browse rows have no watch-history join; refresh only the visible playable items. */
     private suspend fun withProgress(items: List<MediaItem>, expectedToken: String? = null,
-        spoilerToken: String? = null, validate: () -> Unit = {}): List<MediaItem> {
+        spoilerToken: String? = null, startupRead: Boolean = false, validate: () -> Unit = {}): List<MediaItem> {
         val updates = mutableMapOf<Triple<Int, Boolean, Int>, JSONObject>()
         val unavailable = mutableSetOf<Triple<Int, Boolean, Int>>()
         items.filter { it.playable }.groupBy { it.libraryId to it.isSpoiler }.forEach { (context, group) ->
@@ -2744,7 +2772,8 @@ class ShyniClient(
                 currentCoroutineContext().ensureActive(); validate()
                 val value = try {
                     request("/playback/progress?item_ids=${ids.joinToString(",")}&library_view_id=$viewId", spoiler = privateCatalog,
-                        expectedToken = expectedToken, spoilerToken = spoilerToken)
+                        expectedToken = expectedToken, spoilerToken = spoilerToken, startupRead = startupRead,
+                        failFastAuthorization = startupRead)
                 } catch (error: ApiException) {
                     currentCoroutineContext().ensureActive(); validate()
                     if (!error.isEpisodeIdentityFailure()) throw error
@@ -4223,7 +4252,8 @@ class ShyniClient(
     private suspend fun request(path: String, body: JSONObject? = null, authenticated: Boolean = true, method: String = "POST", responseLimit: Long? = null,
         spoiler: Boolean = false, spoilerToken: String? = null, expectContinueResponse: Boolean = false,
         singleAttempt: Boolean = false, lane: ShyniRequestLane? = null, expectedToken: String? = null,
-        onEnqueued: (() -> Unit)? = null, failFastAuthorization: Boolean = false): Any = withContext(Dispatchers.Default) {
+        onEnqueued: (() -> Unit)? = null, failFastAuthorization: Boolean = false,
+        startupRead: Boolean = false): Any = withContext(Dispatchers.Default) {
         val url = resolve(path)
         if (!sameOrigin(url)) throw ApiException("다른 서버로 인증 정보를 전달할 수 없습니다.")
         val builder = Request.Builder().url(url).header("Accept", "application/json")
@@ -4239,7 +4269,9 @@ class ShyniClient(
             builder.header("X-Shyni-Spoiler", grant)
         }
         body?.let { builder.method(method, it.toString().toRequestBody("application/json; charset=utf-8".toMediaType())) }
-        val call = requestLanes.client(url.encodedPath, body != null, method, lane, singleAttempt).newCall(builder.build())
+        val transport = if (startupRead && body == null) startupCatalog
+            else requestLanes.client(url.encodedPath, body != null, method, lane, singleAttempt)
+        val call = transport.newCall(builder.build())
         suspendCancellableCoroutine { continuation ->
             continuation.invokeOnCancellation { call.cancel() }
             call.enqueue(object : Callback {

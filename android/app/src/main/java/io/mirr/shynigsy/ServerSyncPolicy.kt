@@ -8,22 +8,29 @@ internal class ServerSyncSchedule {
     private var catalogAt: Long? = null
     private var watchFailures = 0
     private var catalogFailures = 0
+    private var recoveryStep = 0
+    val recoveringStartup: Boolean get() = recoveryStep in 1..3
 
     fun watchDue(now: Long): Boolean = due(watchAt, now, 20_000L, watchFailures)
-    fun catalogDue(now: Long): Boolean = due(catalogAt, now, 60_000L, catalogFailures)
+    fun catalogDue(now: Long): Boolean = if (recoveringStartup)
+        due(catalogAt, now, 5_000L, recoveryStep - 1)
+    else due(catalogAt, now, 60_000L, catalogFailures)
     fun started(now: Long, catalog: Boolean) {
         watchAt = now
         if (catalog) catalogAt = now
     }
-    fun finished(now: Long, catalog: Boolean, success: Boolean) {
+    fun finished(now: Long, catalog: Boolean, success: Boolean, startupFailure: Boolean = false) {
         watchAt = now
         watchFailures = if (success) 0 else (watchFailures + 1).coerceAtMost(2)
         if (catalog) {
             catalogAt = now
             catalogFailures = if (success) 0 else (catalogFailures + 1).coerceAtMost(2)
+            // Only the resumed, idle home can poll. Cap recovery to three
+            // opportunities before restoring the normal outage backoff.
+            recoveryStep = if (!success && startupFailure) (recoveryStep + 1).coerceAtMost(4) else 0
         }
     }
-    fun reset() { watchAt = null; catalogAt = null; watchFailures = 0; catalogFailures = 0 }
+    fun reset() { watchAt = null; catalogAt = null; watchFailures = 0; catalogFailures = 0; recoveryStep = 0 }
     private fun due(previous: Long?, now: Long, interval: Long, failures: Int): Boolean =
         previous == null || now - previous >= interval * (1L shl failures)
 }

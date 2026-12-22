@@ -478,7 +478,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     mutableState.update { applyConfirmedPlaybackWatch(restoreHomeSnapshot(it, cached)) }
                     if (confirmedPlaybackWatches.isNotEmpty()) saveHomeSnapshot()
                 }
-                loadHome(active, refreshUserName = true)
+                loadHome(active, refreshUserName = true, recoverStartup = true)
               } finally {
                 deliverStartupTvLoginLink()
               }
@@ -902,11 +902,14 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private suspend fun loadHome(active: ShyniClient, refreshUserName: Boolean = false,
+        recoverStartup: Boolean = false,
         allowHomeInteraction: Boolean = true,
         prioritizePrivateCatalog: Boolean = false,
         automatic: Boolean = false,
         reconcile: (AppState) -> AppState = { it }) {
         refreshSpoilerStatus()
+        val startupWindow = recoverStartup || (automatic && serverSyncSchedule.recoveringStartup)
+        var transientFailure = false
         serverSyncSchedule.started(android.os.SystemClock.elapsedRealtime(), catalog = true)
         var syncSucceeded = false
         var syncCancelled = false
@@ -1047,7 +1050,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 val priorityPrivate = if (prioritizingPrivate)
                     startPriorityHomeCatalog { active.spoilerLibraries() } else null
                 val publicLibraries = async {
-                    val allowed = try { active.libraries().filterNot { it.isSpoiler } }
+                    val allowed = try { active.libraries(recoverStartup).filterNot { it.isSpoiler } }
                     catch (error: ApiException) {
                         if (error.status == 403 && canPublishHome()) {
                             ordinary = emptyList()
@@ -1066,21 +1069,25 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 loadHomeSections(
                     loadContinue = {
-                        publicContinue = try { HomeContinueLoad.Success(active.continueWatching()) }
+                        publicContinue = try { HomeContinueLoad.Success(active.continueWatching(recoverStartup)) }
                         catch (cancel: CancellationException) { throw cancel }
-                        catch (error: Exception) { failedHomeContinueLoad(error) }
+                        catch (error: Exception) {
+                            if (error.isTransientHomeFailure()) transientFailure = true
+                            failedHomeContinueLoad(error)
+                        }
                         publicLibraries.await()
                         publishContinue()
                     },
                     loadRecent = {
                         val libraries = publicLibraries.await()
                         publicRecent = try {
-                            active.recentlyAdded(libraries, onArtworkReady = { update ->
+                            active.recentlyAdded(libraries, recoverStartup = recoverStartup, onArtworkReady = { update ->
                                 withContext(Dispatchers.Main.immediate) {
                                     if (canPublishHome()) {
                                         denyRecentLibraries(update.deniedViewIds - publicRecentDenials)
                                         publicRecentDenials.addAll(update.deniedViewIds)
-                                        publicRecentStatus = update.statuses
+                                        if (update.transientViewIds.isNotEmpty()) transientFailure = true
+                                        publicRecentStatus = update.startupStatuses(startupWindow)
                                         publicRecent = mergeHomeRecent(update.items, previousRecent, libraries,
                                             update.retainViewIds, previousRecentOwnerMatches) to null
                                         publishRecent()
@@ -1091,6 +1098,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                         catch (cancel: CancellationException) { throw cancel }
                         catch (error: Exception) {
                             if (error is ApiException && error.status == 401) throw error
+                            if (error.isTransientHomeFailure()) transientFailure = true
                             if (error is ApiException && error.status == 403 && canPublishHome()) {
                                 denyRecentLibraries(libraries.map { it.id }.toSet())
                                 publicRecentStatus = libraries.associate { it.id to RecentLibraryStatus.ERROR }
@@ -1183,20 +1191,25 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         } catch (cancel: CancellationException) {
             // Leaving the screen is not a server failure; the automatic time budget is.
             syncCancelled = cancel !is kotlinx.coroutines.TimeoutCancellationException
+            if (!syncCancelled) transientFailure = true
             throw cancel
         } catch (error: Exception) {
+            transientFailure = error.isTransientHomeFailure()
             if (canPublishHome()) mutableState.update { it.copy(continueError = "이어보기를 불러오지 못했습니다. 새로고침해 주세요.") }
             throw error
         } finally {
             if (active === client && homeRevision == homeRefreshRevision) {
-                if (!syncCancelled) serverSyncSchedule.finished(android.os.SystemClock.elapsedRealtime(), catalog = true, success = syncSucceeded)
-                mutableState.update {
-                it.copy(homeLoading = false, continueLoading = false, recentLoading = false,
-                    recentLibraryStatus = it.recentLibraryStatus.mapValues { (id, status) ->
-                        if (status == RecentLibraryStatus.LOADING && id !in recentRetryOwners)
-                            RecentLibraryStatus.ERROR else status
-                    },
-                    spoilerLibrariesLoading = false)
+                if (!syncCancelled) serverSyncSchedule.finished(android.os.SystemClock.elapsedRealtime(), catalog = true,
+                    success = syncSucceeded, startupFailure = startupWindow && transientFailure)
+                mutableState.update { state ->
+                    val recovering = !syncCancelled && startupWindow && serverSyncSchedule.recoveringStartup
+                    state.copy(homeLoading = false, continueLoading = false, recentLoading = false,
+                        recentLibraryStatus = state.recentLibraryStatus.mapValues { (id, status) ->
+                            val pending = recovering && state.libraries.any { it.id == id && !it.isSpoiler }
+                            if (status == RecentLibraryStatus.LOADING && id !in recentRetryOwners && !pending)
+                                RecentLibraryStatus.ERROR else status
+                        },
+                        spoilerLibrariesLoading = false)
                 }
             }
         }
