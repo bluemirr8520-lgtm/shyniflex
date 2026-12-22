@@ -7,10 +7,9 @@ import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -20,6 +19,11 @@ internal enum class UpdatePhase { IDLE, CHECKING, DOWNLOADING, READY, INSTALLING
 internal data class UpdateState(val phase: UpdatePhase = UpdatePhase.IDLE, val visible: Boolean = false,
     val percent: Int = 0, val version: String? = null, val message: String = "",
     val automaticInstallPending: Boolean = false, val installAttempt: Long = 0L)
+
+internal fun UpdateState.startDownload(versionName: String, incomplete: Boolean, automatic: Boolean) =
+    copy(phase = UpdatePhase.DOWNLOADING, visible = visible || automatic, version = versionName,
+        message = if (incomplete) "일부 릴리스를 확인하지 못했습니다. 찾은 새 버전을 내려받고 있습니다."
+            else "설치 파일을 내려받고 있습니다.")
 
 internal class UpdateViewModel @JvmOverloads constructor(application: Application,
     private val service: UpdateSource = GitHubUpdates(application)) : AndroidViewModel(application) {
@@ -32,17 +36,11 @@ internal class UpdateViewModel @JvmOverloads constructor(application: Applicatio
     private var automaticInstallAllowed = false
     private var installSequence = 0L
 
-    /** Owned by repeatOnLifecycle(RESUMED). No retry timer survives a background transition. */
-    suspend fun checkWhileResumed(canStart: () -> Boolean) {
-        val resumedAt = SystemClock.elapsedRealtime()
-        delay(800L) // Allow playback and account restoration to claim the foreground first.
-        state.collectLatest { snapshot ->
-            val wait = schedule.waitMs(snapshot, SystemClock.elapsedRealtime(), resumedAt) ?: return@collectLatest
-            delay(wait)
-            while (!canStart()) delay(2_000L)
-            checkOnStartup()
-        }
-    }
+    private val dialog = MutableStateFlow(UpdateState())
+    val dialogState = dialog.asStateFlow()
+
+    suspend fun checkWhileResumed(windows: Flow<UpdateWindow>, install: () -> Unit) =
+        schedule.observe(state, windows, SystemClock::elapsedRealtime, { dialog.value = it }, ::checkOnStartup, install)
 
     fun checkOnStartup() {
         val now = SystemClock.elapsedRealtime()
@@ -72,15 +70,14 @@ internal class UpdateViewModel @JvmOverloads constructor(application: Applicatio
                     schedule.finished(SystemClock.elapsedRealtime(), success = true)
                     mutable.update { it.copy(phase = UpdatePhase.CURRENT, message = "최신 버전을 사용 중입니다") }
                 } else {
-                    mutable.update { it.copy(phase = UpdatePhase.DOWNLOADING, version = candidate.versionName,
-                        message = if (candidate.incompleteScan) "일부 릴리스를 확인하지 못했습니다. 찾은 새 버전을 내려받고 있습니다."
-                            else "새 버전을 내려받고 있습니다") }
+                    mutable.update { it.startDownload(candidate.versionName, candidate.incompleteScan, automaticInstallAllowed) }
                     val file = service.download(candidate) { percent -> mutable.update { it.copy(percent = percent) } }
                     ready = candidate to file
                     schedule.finished(SystemClock.elapsedRealtime(), success = true)
                     mutable.value = UpdateState(UpdatePhase.READY, mutable.value.visible, 100, candidate.versionName,
                         if (candidate.incompleteScan) "일부 릴리스를 확인하지 못했습니다. 찾은 새 버전을 설치할 수 있습니다."
-                        else "새 버전이 준비되었습니다. 설치하면 계정과 설정이 유지됩니다.",
+                        else if (automaticInstallAllowed) "곧 설치 화면이 열립니다. 미루려면 ‘나중에’를 선택하세요."
+                        else "설치하면 계정과 설정이 유지됩니다.",
                         automaticInstallPending = automaticInstallAllowed)
                 }
             } catch (cancel: CancellationException) { throw cancel }
@@ -95,6 +92,7 @@ internal class UpdateViewModel @JvmOverloads constructor(application: Applicatio
     fun dismiss() {
         automaticInstallAllowed = false
         mutable.update { it.copy(visible = false, automaticInstallPending = false,
+            message = if (it.phase == UpdatePhase.READY) "업데이트 메뉴에서 설치할 수 있습니다." else it.message,
             phase = if (it.phase == UpdatePhase.INSTALLING) UpdatePhase.READY else it.phase) }
     }
 

@@ -40,8 +40,8 @@ import io.mirr.shynigsy.ui.tvOnlyFocus
 import io.mirr.shynigsy.updates.ActivityUpdateInstaller
 import io.mirr.shynigsy.updates.UpdateDialog
 import io.mirr.shynigsy.updates.UpdateViewModel
+import io.mirr.shynigsy.updates.updateWindow
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
@@ -53,7 +53,7 @@ class PlexMainActivity : ComponentActivity() {
     private lateinit var updates: UpdateViewModel
     private lateinit var installFlow: ActivityUpdateInstaller
     private val playbackOrientation by lazy { PlaybackReturnOrientation(this) }
-    private var preparingPlayback = false
+    private var preparingPlayback by mutableStateOf(false)
     private val playbackInFlight = MutableStateFlow(false)
     private val playbackPending get() = playbackInFlight.value || PlaybackPipState.active.value
     private val player = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
@@ -101,23 +101,18 @@ class PlexMainActivity : ComponentActivity() {
         }
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.RESUMED) {
-                launch {
-                    updates.checkWhileResumed {
-                        !preparingPlayback && !playbackPending && !model.busy && !link.linking &&
-                            PlaybackCompletionSignals.progressWriters.value == 0
-                    }
+                val browsing = snapshotFlow { Triple(preparingPlayback, model.busy, link.linking) }
+                val windows = combine(browsing, playbackInFlight, PlaybackPipState.active,
+                    PlaybackCompletionSignals.progressWriters) { (preparing, busy, linking), playing, pip, writers ->
+                    updateWindow(playing || preparing, pip, writers > 0, busy, promptOpen = linking)
                 }
-                val browsing = snapshotFlow { !model.busy && !link.linking }
-                combine(updates.state, browsing, playbackInFlight, PlaybackPipState.active,
-                    PlaybackCompletionSignals.progressWriters) { state, idle, playing, pip, writers ->
-                    state.automaticInstallPending && idle && !playing && !pip && writers == 0
-                }.collect { ready -> if (ready) installFlow.request(automatic = true) }
+                updates.checkWhileResumed(windows) { installFlow.request(automatic = true) }
             }
         }
         val name = applicationInfo.loadLabel(packageManager).toString()
         setContent {
             CinemaAppearanceTheme {
-                val updateState by updates.state.collectAsState()
+                val updateState by updates.dialogState.collectAsState()
                 val check = { updates.check(manual = true) }
                 PlexBrowser(name, model, ::play, onUpdate = check)
                 UpdateDialog(updateState, onInstall = { installFlow.request() }, onCheck = check, onDismiss = updates::dismiss)

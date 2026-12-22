@@ -34,6 +34,7 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import io.mirr.shynigsy.updates.UpdateViewModel
+import io.mirr.shynigsy.updates.updateWindow
 import io.mirr.shynigsy.updates.UpdateDialog
 import io.mirr.shynigsy.updates.ActivityUpdateInstaller
 import io.mirr.shynigsy.data.parseTvLoginLink
@@ -90,17 +91,12 @@ class MainActivity : ComponentActivity() {
         consumeTvLoginIntent(intent)
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.RESUMED) {
-                launch {
-                    updates.checkWhileResumed {
-                        val app = model.state.value
-                        !playbackInFlight.value && app.playback == null && (!app.busy || app.homeLoading) &&
-                            !app.spoilerBusy && PlaybackCompletionSignals.progressWriters.value == 0
-                    }
+                val windows = combine(model.state, playbackInFlight, PlaybackPipState.active,
+                    PlaybackCompletionSignals.progressWriters) { app, playing, pip, writers ->
+                    updateWindow(playing || app.playback != null, pip, writers > 0,
+                        busy = app.busy && !app.homeLoading, promptOpen = app.spoilerBusy || app.spoilerPromptOpen)
                 }
-                combine(updates.state, model.state, playbackInFlight, PlaybackCompletionSignals.progressWriters) { update, app, playing, writers ->
-                    update.automaticInstallPending && writers == 0 && !playing && app.playback == null &&
-                        (!app.busy || app.homeLoading) && !app.spoilerBusy
-                }.collect { ready -> if (ready) installFlow.request(automatic = true) }
+                updates.checkWhileResumed(windows) { installFlow.request(automatic = true) }
             }
         }
         lifecycleScope.launch {
@@ -142,7 +138,7 @@ class MainActivity : ComponentActivity() {
         }
         setContent {
             CinemaAppearanceTheme {
-            val updateState by updates.state.collectAsState()
+            val updateState by updates.dialogState.collectAsState()
             ShyniApp(model, onUpdate = { updates.check(manual = true) }) { spec ->
                 launchPlayback(spec)
             }
