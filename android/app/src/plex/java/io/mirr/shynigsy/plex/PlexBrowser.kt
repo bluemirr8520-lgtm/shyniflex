@@ -26,8 +26,8 @@ import kotlinx.coroutines.withContext
 
 private enum class BrowserMenu { LIBRARIES, MORE, APPEARANCE, ORDER, ACCOUNT, STUDY, COLLECTIONS }
 
-internal fun showPlexConnectionForm(television: Boolean, restoringSession: Boolean, switchingServer: Boolean) =
-    !television || !restoringSession || switchingServer
+internal fun showPlexConnectionForm(restoringSession: Boolean, switchingServer: Boolean) =
+    !restoringSession || switchingServer
 
 @Composable
 internal fun PlexBrowser(appName: String, model: PlexBrowseModel, play: (MediaItem, Boolean) -> Unit, onUpdate: () -> Unit) {
@@ -35,14 +35,9 @@ internal fun PlexBrowser(appName: String, model: PlexBrowseModel, play: (MediaIt
     val smallestWidth = config.smallestScreenWidthDp.takeIf { it > 0 } ?: minOf(config.screenWidthDp, config.screenHeightDp)
     val television = LocalContext.current.isTelevision()
     val tablet = !television && smallestWidth >= 600
-    if (model.page == PlexPage.Login) {
+    if (model.page == PlexPage.Login && showPlexConnectionForm(model.restoringSession, model.switchingServer)) {
         Surface(Modifier.fillMaxSize()) {
-            // A transient, focusable address field can open the TV keyboard on launch.
-            if (showPlexConnectionForm(television, model.restoringSession, model.switchingServer)) {
-                ConnectionScreen(appName, model, onUpdate, tablet)
-            } else Box(Modifier.fillMaxSize().testTag("plex-restoring-session"), contentAlignment = Alignment.Center) {
-                CircularProgressIndicator()
-            }
+            ConnectionScreen(appName, model, onUpdate, tablet)
         }
         return
     }
@@ -62,7 +57,6 @@ internal fun PlexTabletUpdateButton(onUpdate: () -> Unit, modifier: Modifier = M
 @Composable
 private fun PlexSessionBrowser(appName: String, model: PlexBrowseModel, play: (MediaItem, Boolean) -> Unit,
     onUpdate: () -> Unit, tablet: Boolean) {
-    val page = model.page
     val context = LocalContext.current
     val television = context.isTelevision()
     val appearance = LocalCinemaAppearance.current
@@ -83,6 +77,10 @@ private fun PlexSessionBrowser(appName: String, model: PlexBrowseModel, play: (M
     var orderRevision by remember(scope) { mutableIntStateOf(0) }
     val order = remember(scope, orderRevision) { orders.read(scope) }
     val libraries = remember(model.libraries, order) { applyLibraryOrder(model.libraries, order) }
+    // During restoration draw only the normal home chrome. The model stays on Login
+    // until this server has confirmed the user's current library permissions.
+    val restoring = model.page == PlexPage.Login
+    val page = plexPageForDisplay(model.page, libraries, model, television || tablet)
     val orderAction: (() -> Unit)? = if (scope != null) ({ menu = BrowserMenu.ORDER }) else null
     val libraryId = when (page) {
         is PlexPage.Shelf -> page.library.id
@@ -132,8 +130,9 @@ private fun PlexSessionBrowser(appName: String, model: PlexBrowseModel, play: (M
                     CinemaHomeBottomNavigation(
                         homeSelected = home && menu == null, searchSelected = search && menu == null,
                         librarySelected = menu == BrowserMenu.LIBRARIES || (page is PlexPage.Shelf && menu == null),
-                        onHome = model::goHome, onSearch = { if (!search) model.openSearch() },
-                        onLibraries = { menu = BrowserMenu.LIBRARIES }, onMore = { menu = BrowserMenu.MORE },
+                        onHome = model::goHome, onSearch = { if (!search && !restoring) model.openSearch() },
+                        onLibraries = { if (!restoring) menu = BrowserMenu.LIBRARIES },
+                        onMore = { if (!restoring) menu = BrowserMenu.MORE },
                         moreSelected = menu == BrowserMenu.MORE, modifier = Modifier.weight(1f),
                     )
                     if (tablet) PlexTabletUpdateButton(onUpdate, Modifier.padding(end = 12.dp))
@@ -145,20 +144,18 @@ private fun PlexSessionBrowser(appName: String, model: PlexBrowseModel, play: (M
             val content: @Composable () -> Unit = {
                 screens.SaveableStateProvider(screenKey) {
                     when (page) {
-                        is PlexPage.Home -> if (television) PlexCinemaHome(appName, page, model, libraries, play,
+                        is PlexPage.Home -> if (television) PlexCinemaHome(appName, page, model, play,
                             onAppearance = { menu = BrowserMenu.APPEARANCE }, onWatch = { watchItem = it })
                         else PlezyHome(
-                            state = io.mirr.shynigsy.AppState(libraries = libraries, continueItems = page.ongoing,
-                                recentItems = page.recent, busy = model.busy, error = model.error,
-                                continueLoading = page.continueLoading, continueError = page.continueError,
-                                recentLibraryStatus = page.recentLibraryStatus),
+                            state = page.displayState(model), showWelcome = page.showEmptyWelcome(),
                             onResume = { play(it, false) }, onOpen = model::openItem,
                             onSelect = model::selectContinueItem, onLibrary = model::openLibrary,
                             onWatch = { watchItem = it }, refresh = model::reload, retryContinue = model::retryContinue,
                             retryRecent = { id -> libraries.firstOrNull { it.id == id }?.let(model::retryRecentLibrary) },
-                            onAppearance = { menu = BrowserMenu.APPEARANCE }, onMore = { menu = BrowserMenu.MORE },
+                            onAppearance = { menu = BrowserMenu.APPEARANCE },
+                            onMore = { if (!restoring) menu = BrowserMenu.MORE },
                             artwork = { _, url, modifier, hero ->
-                                PlexArtwork(url, model, modifier, backdrop = hero, alignment = Alignment.Center)
+                                PlexArtwork(url, model, modifier, backdrop = hero, alignment = Alignment.Center, home = true)
                             })
                         is PlexPage.Shelf -> if (television) PlexCatalog(page, model, play) { watchItem = it }
                             else PlezyPlexLibrary(page, model, play) { watchItem = it }
@@ -173,7 +170,7 @@ private fun PlexSessionBrowser(appName: String, model: PlexBrowseModel, play: (M
                     }
                 }
             }
-            if (television) TvSidebarDrawer(screenKey = screenKey, sidebar = { close ->
+            if (television && !restoring) TvSidebarDrawer(screenKey = screenKey, sidebar = { close ->
                 TvSidebar(onLibraries = { close(); menu = BrowserMenu.LIBRARIES },
                     onRefresh = { close(); model.reload() }, onLogout = { close(); menu = BrowserMenu.ACCOUNT },
                     libraries = libraries, selectedLibraryId = libraryId, homeSelected = home,
@@ -184,6 +181,7 @@ private fun PlexSessionBrowser(appName: String, model: PlexBrowseModel, play: (M
                     onServerConnection = { close(); model.switchServer() },
                     onWatchedCollections = { close(); openCollections() })
             }, content = content)
+            else if (television) content()
             else MobilePullToRefresh(screenKey, model.busy, model::reload, content)
         }
     }

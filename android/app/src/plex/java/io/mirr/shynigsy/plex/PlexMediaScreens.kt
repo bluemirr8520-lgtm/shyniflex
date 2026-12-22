@@ -21,10 +21,6 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import coil3.compose.AsyncImage
-import coil3.network.NetworkHeaders
-import coil3.network.httpHeaders
-import coil3.request.CachePolicy
-import coil3.request.ImageRequest
 import io.mirr.shynigsy.AppState
 import io.mirr.shynigsy.data.*
 import io.mirr.shynigsy.isTelevision
@@ -34,19 +30,20 @@ import io.mirr.shynigsy.ui.*
 internal fun PlexPage.Home.showEmptyWelcome(): Boolean =
     !continueLoading && RecentLibraryStatus.LOADING !in recentLibraryStatus.values
 
+internal fun PlexPage.Home.displayState(model: PlexBrowseModel) =
+    AppState(libraries = libraries, continueItems = ongoing, recentItems = recent, busy = model.busy,
+        error = model.error, continueError = continueError, recentLibraryStatus = recentLibraryStatus)
+
 @Composable
-internal fun PlexCinemaHome(appName: String, home: PlexPage.Home, model: PlexBrowseModel, libraries: List<Library>,
+internal fun PlexCinemaHome(appName: String, home: PlexPage.Home, model: PlexBrowseModel,
     play: (MediaItem, Boolean) -> Unit, onAppearance: () -> Unit, onWatch: (MediaItem) -> Unit) {
-    val state = AppState(libraries = libraries, continueItems = home.ongoing, recentItems = home.recent,
-        busy = model.busy, error = model.error, continueLoading = home.continueLoading,
-        continueError = home.continueError, recentLibraryStatus = home.recentLibraryStatus)
-    PlezyTvHome(state, appName, onResume = { play(it, false) }, onOpen = model::openItem,
+    PlezyTvHome(home.displayState(model), appName, onResume = { play(it, false) }, onOpen = model::openItem,
         onSelect = model::selectContinueItem, onLibrary = model::openLibrary, onWatch = onWatch,
         retryContinue = model::retryContinue,
-        retryRecent = { id -> libraries.firstOrNull { it.id == id }?.let(model::retryRecentLibrary) },
+        retryRecent = { id -> home.libraries.firstOrNull { it.id == id }?.let(model::retryRecentLibrary) },
         onAppearance = onAppearance, onSearch = model::openSearch,
         showWelcome = home.showEmptyWelcome(),
-        artwork = { _, url, modifier, hero -> PlexArtwork(url, model, modifier, backdrop = hero) })
+        artwork = { _, url, modifier, hero -> PlexArtwork(url, model, modifier, backdrop = hero, home = true) })
 }
 
 @Composable
@@ -239,14 +236,10 @@ internal fun PlexMediaArtwork(item: MediaItem, model: PlexBrowseModel, modifier:
 @Composable
 internal fun PlexArtwork(url: String?, model: PlexBrowseModel, modifier: Modifier, backdrop: Boolean = false,
     alignment: Alignment = if (backdrop) Alignment.CenterEnd else Alignment.Center,
-    placeholder: androidx.compose.ui.graphics.painter.Painter? = null) {
+    placeholder: androidx.compose.ui.graphics.painter.Painter? = null, home: Boolean = false) {
     val context = LocalContext.current
-    val request = remember(model.artworkSession, url) {
-        val headers = url?.let(model::headersFor).orEmpty()
-        if (url.isNullOrBlank() || headers.isEmpty()) null else ImageRequest.Builder(context)
-            .data(url).memoryCacheKey("${model.artworkSession}:$url").diskCachePolicy(CachePolicy.DISABLED)
-            .httpHeaders(NetworkHeaders.Builder().apply { headers.forEach { (name, value) -> set(name, value) } }.build())
-            .build()
+    val request = remember(model.artworkSession, url, home) {
+        plexArtworkRequest(context, model, url, home)?.build()
     }
     Box(if (backdrop) modifier else modifier.background(MaterialTheme.colorScheme.surfaceContainer),
         contentAlignment = Alignment.Center) {

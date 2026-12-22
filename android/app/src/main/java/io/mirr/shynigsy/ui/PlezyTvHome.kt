@@ -255,9 +255,7 @@ private fun PlezyTvShelf(
             contentPadding = PaddingValues(horizontal = inset, vertical = 4.dp),
             horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             items(items, key = ::tvMediaKey) { item ->
-                val url = if (!wide) item.poster ?: item.thumbnail ?: item.backdrop
-                    else if (item.type == "episode") item.thumbnail ?: item.backdrop ?: item.poster
-                    else item.backdrop ?: item.thumbnail ?: item.poster
+                val url = plezyTileArtwork(item, wide)
                 val remaining = if (item.type in setOf("show", "tv", "season")) remainingCount(item) else null
                 PlezyTvCatalogCard(item, Modifier.width(width).then(
                     if (item == target) Modifier.focusRequester(fallback) else Modifier),

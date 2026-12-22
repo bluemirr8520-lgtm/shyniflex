@@ -287,7 +287,7 @@ internal class PlexBrowseModel(application: Application) : AndroidViewModel(appl
     }
 
     fun openSearch() {
-        if (page is PlexPage.Search) return
+        if (page is PlexPage.Search || page == PlexPage.Login) return
         goHome()
         history.add(page)
         busy = false

@@ -1,5 +1,11 @@
 # shyniflex
 
+## PLEXMINI 1.0.56 홈 화면 시작 개선
+
+저장된 계정 복원 중 임시 서버 접속·로그인 화면과 비어 있는 라이브러리 줄을 숨기고 첫 포스터를 미리 준비합니다.
+
+**PLEXMINI 1.0.56**(빌드 57) [설치 파일과 대응 소스](https://github.com/bluemirr8520-lgtm/shyniflex/releases/tag/plexmini-renewed-v1.0.56)
+
 ## PLEXMINI 1.0.55 모바일 화면 속 화면(PiP)
 
 - 화면 속 화면(PiP)을 지원하는 Android 휴대폰과 태블릿에서 영상을 작은 창으로 볼 수 있습니다.

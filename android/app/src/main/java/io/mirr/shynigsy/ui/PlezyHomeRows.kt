@@ -25,6 +25,11 @@ internal fun plezyRows(libraries: List<Library>, continuing: List<MediaItem>,
     return PlezyHomeRows(ongoing, shelves, additions, featured)
 }
 
+internal fun plezyTileArtwork(item: MediaItem, wide: Boolean): String? =
+    if (!wide) item.poster ?: item.thumbnail ?: item.backdrop
+    else if (item.type == "episode") item.thumbnail ?: item.backdrop ?: item.poster
+    else item.backdrop ?: item.thumbnail ?: item.poster
+
 internal fun plezyTitle(item: MediaItem): String =
     item.showTitle?.trim()?.takeIf { it.isNotEmpty() } ?: item.title.trim()
 

@@ -81,6 +81,7 @@ internal fun PlezyHome(
     onMore: () -> Unit,
     artwork: @Composable (MediaItem, String?, Modifier, Boolean) -> Unit,
     remainingCount: @Composable (MediaItem) -> Int? = { null },
+    showWelcome: Boolean = true,
 ) {
     val rows = remember(state.libraries, state.continueItems, state.recentItems, state.spoilerUnlocked) {
         plezyRows(state.libraries, state.continueItems, state.recentItems, state.spoilerUnlocked)
@@ -141,7 +142,7 @@ internal fun PlezyHome(
         val poster = (maxWidth * .315f).coerceIn(96.dp, 148.dp)
         LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 22.dp)) {
             item(key = "spotlight") {
-                Box(Modifier.fillMaxWidth().height(if (keys.isEmpty()) 174.dp else heroHeight)
+                Box(Modifier.fillMaxWidth().height(if (keys.isEmpty() && showWelcome) 174.dp else heroHeight)
                     .onGloballyPositioned { visible = isContinueBackdropVisible(it) }
                     .testTag("plezy-hero")
                     .pointerInput(Unit) {
@@ -231,7 +232,7 @@ internal fun PlezyHome(
                         }
                     }
                 }
-            } else if (state.continueError != null || keys.isEmpty()) item(key = "continue-status") {
+            } else if (state.continueError != null || (keys.isEmpty() && showWelcome)) item(key = "continue-status") {
                 Row(Modifier.fillMaxWidth().padding(horizontal = padding, vertical = 6.dp),
                     verticalAlignment = Alignment.CenterVertically) {
                     Text(when {
@@ -369,9 +370,7 @@ private fun PlezyTile(
     remainingCount: @Composable (MediaItem) -> Int?,
     open: () -> Unit, watch: () -> Unit,
 ) {
-    val image = if (!wide) item.poster ?: item.thumbnail ?: item.backdrop
-        else if (item.type == "episode") item.thumbnail ?: item.backdrop ?: item.poster
-        else item.backdrop ?: item.thumbnail ?: item.poster
+    val image = plezyTileArtwork(item, wide)
     val progress = continuePlaybackProgress(item.durationMs, item.resumeMs)
     val remaining = if (item.type in listOf("show", "tv", "season")) remainingCount(item) else null
     val caption = if (wide || item.type == "episode") continueEpisodeCaption(item) else item.year?.toString()
