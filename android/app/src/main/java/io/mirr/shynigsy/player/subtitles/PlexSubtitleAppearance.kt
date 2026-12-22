@@ -62,11 +62,26 @@ internal fun applyPlexSubtitleStyle(
     }
 }
 
+// Preserve the original dp sizes outside PiP and downscale them against a phone's
+// 360dp short edge inside it. Horizontal text already uses a fraction of the view height.
+internal fun subtitleOverlayScale(smallWindow: Boolean, widthPx: Int, heightPx: Int, density: Float): Float {
+    val shortEdge = minOf(widthPx, heightPx)
+    if (!smallWindow || shortEdge <= 0 || density <= 0f) return 1f
+    return (shortEdge / (360f * density)).coerceAtMost(1f)
+}
+
 /** Native adapter around the original Plex horizontal and vertical Canvas views. */
 @UnstableApi
 internal class PlexSubtitleOverlayView(context: Context) : FrameLayout(context) {
     private val horizontal = PlexHorizontalSubtitleView(context)
     private val vertical = PlexVerticalSubtitleView(context)
+    private var viewportScale = 1f
+    var smallWindow: Boolean = false
+        set(value) {
+            if (field == value) return
+            field = value
+            requestLayout()
+        }
 
     var subtitleText: String = ""
         set(value) { field = value; horizontal.subtitleText = value; vertical.subtitleText = value }
@@ -94,8 +109,19 @@ internal class PlexSubtitleOverlayView(context: Context) : FrameLayout(context) 
         refreshStyle()
     }
 
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        // Apply the new glyph advance before the vertical child wraps its columns.
+        val scale = subtitleOverlayScale(smallWindow, View.MeasureSpec.getSize(widthMeasureSpec),
+            View.MeasureSpec.getSize(heightMeasureSpec), resources.displayMetrics.density)
+        if (viewportScale != scale) {
+            viewportScale = scale
+            refreshStyle()
+        }
+        super.onMeasure(widthMeasureSpec, heightMeasureSpec)
+    }
+
     private fun refreshStyle() {
-        val density = resources.displayMetrics.density
+        val density = resources.displayMetrics.density * viewportScale
         val scale = appearance.sizePercent.coerceIn(50, 200) / 100f
         val x = appearance.horizontalOffsetPercent.coerceIn(-100, 100)
         val y = appearance.verticalOffsetPercent.coerceIn(-100, 100)

@@ -47,6 +47,7 @@ class MainActivity : ComponentActivity() {
     private val playbackOrientation by lazy { PlaybackReturnOrientation(this) }
     private val artworkBrowsingOwner = Any()
     private val playbackInFlight = MutableStateFlow(false)
+    private val playbackPending get() = playbackInFlight.value || PlaybackPipState.active.value
     private val installPermission = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
         val attempt = if (::updates.isInitialized) updates.activeInstallAttempt() else null
         if (attempt != null) {
@@ -93,7 +94,7 @@ class MainActivity : ComponentActivity() {
             repeatOnLifecycle(Lifecycle.State.RESUMED) {
                 try {
                     while (true) {
-                        if (!playbackInFlight.value) model.syncIfDue()
+                        if (!playbackPending) model.syncIfDue()
                         delay(5_000L)
                     }
                 } finally {
@@ -106,12 +107,13 @@ class MainActivity : ComponentActivity() {
                 launch {
                     updates.checkWhileResumed {
                         val app = model.state.value
-                        !playbackInFlight.value && app.playback == null && (!app.busy || app.homeLoading) &&
+                        !playbackPending && app.playback == null && (!app.busy || app.homeLoading) &&
                             !app.spoilerBusy && PlaybackCompletionSignals.progressWriters.value == 0
                     }
                 }
-                combine(updates.state, model.state, playbackInFlight, PlaybackCompletionSignals.progressWriters) { update, app, playing, writers ->
-                    update.automaticInstallPending && writers == 0 && !playing && app.playback == null &&
+                combine(updates.state, model.state, playbackInFlight, PlaybackPipState.active,
+                    PlaybackCompletionSignals.progressWriters) { update, app, playing, pip, writers ->
+                    update.automaticInstallPending && writers == 0 && !playing && !pip && app.playback == null &&
                         (!app.busy || app.homeLoading) && !app.spoilerBusy
                 }.collect { ready -> if (ready) requestUpdateInstall(automatic = true) }
             }
@@ -166,6 +168,10 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun launchPlayback(spec: PlaybackSpec) {
+        if (PlaybackPipState.blockSecondPlayer(this)) {
+            model.playbackLaunchFailed(spec)
+            return
+        }
         // Freeze the list's current direction before the landscape player covers it.
         // Returning then reveals the correct direction without a second rotation.
         playbackOrientation.beforePlayback()
@@ -234,7 +240,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun requestUpdateInstall(automatic: Boolean = false) {
-        if (!lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) || playbackInFlight.value ||
+        if (!lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) || playbackPending ||
             model.state.value.playback != null) return
         val attempt = updates.beginInstall(automatic) ?: return
         if (!packageManager.canRequestPackageInstalls()) {
@@ -252,7 +258,7 @@ class MainActivity : ComponentActivity() {
             try {
                 val file = updates.verifiedFile() ?: return@launch
                 if (!updates.isInstallCurrent(attempt)) return@launch
-                if (!lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) || playbackInFlight.value ||
+                if (!lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) || playbackPending ||
                     PlaybackCompletionSignals.progressWriters.value > 0 ||
                     model.state.value.playback != null) {
                     updates.deferInstall(attempt)

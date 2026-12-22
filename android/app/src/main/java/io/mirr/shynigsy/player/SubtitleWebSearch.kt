@@ -45,13 +45,19 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 /** Opening the dialog only edits local text. Only an explicit search action opens the browser. */
-internal fun showSubtitleWebSearch(activity: Activity, spec: PlaybackSpec): AlertDialog =
-    SubtitleWebSearchDialog(activity, defaultSubtitleWebSearchQuery(spec), spec.sourceItem?.isSpoiler == true).show()
+internal fun showSubtitleWebSearch(
+    activity: Activity,
+    spec: PlaybackSpec,
+    launchBrowser: (Intent) -> Unit = { activity.startActivity(it) },
+): AlertDialog = SubtitleWebSearchDialog(
+    activity, defaultSubtitleWebSearchQuery(spec), spec.sourceItem?.isSpoiler == true, launchBrowser
+).show()
 
 private class SubtitleWebSearchDialog(
     private val activity: Activity,
     initialQuery: String,
     private val secure: Boolean,
+    private val launchBrowser: (Intent) -> Unit,
 ) {
     private val television = activity.isTelevision()
     private val colors = CinemaAppearancePreferences(activity).read().let {
@@ -174,7 +180,7 @@ private class SubtitleWebSearchDialog(
     private fun openBrowser(url: String) {
         try {
             hideKeyboard()
-            activity.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+            launchBrowser(Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
                 addCategory(Intent.CATEGORY_BROWSABLE)
             })
             dialog.dismiss()

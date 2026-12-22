@@ -72,6 +72,9 @@
                     android:src="@drawable/ic_player_subtitles" android:contentDescription="자막 선택" android:enabled="false" />
                 <ImageButton android:id="@+id/player_resize" style="@style/PlayerIconControl"
                     android:src="@drawable/ic_player_fit" android:contentDescription="화면 맞춤" />
+                <ImageButton android:id="@+id/player_pip" style="@style/PlayerIconControl"
+                    android:src="@drawable/ic_player_pip" android:contentDescription="작은 창으로 재생"
+                    android:visibility="gone" />
                 <ImageButton android:id="@+id/player_settings" style="@style/PlayerIconControl"
                     android:src="@drawable/ic_player_settings" android:contentDescription="재생 설정" />
             </LinearLayout>
