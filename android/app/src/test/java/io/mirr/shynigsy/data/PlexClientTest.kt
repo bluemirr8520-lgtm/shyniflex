@@ -145,6 +145,62 @@ class PlexClientTest {
         assertTrue(runCatching { client.playback(info.item, selectedPartId = 501) }.exceptionOrNull() is IOException)
     }
 
+    @Test fun autoNextRecoversExactEpisodeAndParentsFromLocalMetadataKeys() = runBlocking {
+        fun sparse(id: Int, index: Int) = episode(id, 2, index).apply {
+            remove("ratingKey"); remove("grandparentRatingKey"); remove("parentRatingKey"); remove("parentIndex")
+            put("key", "/library/metadata/$id")
+            put("parentKey", "/library/metadata/502/children")
+            put("grandparentKey", "/library/metadata/500")
+        }
+        val first = sparse(84, 1)
+        val second = sparse(85, 2)
+        container("Metadata", first)
+        val spec = client.playback(requireNotNull(client.mediaItem(first, 9)))
+        assertEquals(500, spec.viewItemId)
+        container("Metadata", JSONObject("""{"key":"/library/metadata/502/children","type":"season","title":"S2","index":2}"""))
+        container("Metadata", first, second)
+        val target = requireNotNull(continuousPlaybackTarget(true, spec, client.neighbors(spec, includePrevious = false)))
+        assertEquals(85, target.id)
+        assertEquals(1085, target.navigationPartId)
+        container("Metadata", second)
+        val next = client.playback(target, fromStart = true)
+        assertEquals(500, next.viewItemId)
+        assertEquals(0L, next.resumeMs)
+        assertEquals(2, next.sourceItem?.episodeNumber)
+        assertEquals(listOf("/plex/library/metadata/84", "/plex/library/metadata/500/children",
+            "/plex/library/metadata/502/children", "/plex/library/metadata/85"),
+            List(4) { server.takeRequest().requestUrl!!.encodedPath })
+    }
+
+    @Test fun metadataFallbackRejectsForeignAndMalformedPathsAndRespectsExplicitIds() {
+        val row = episode(84, 2, 1).apply { remove("ratingKey") }
+        for (key in listOf("https://foreign.test/library/metadata/84", "//host/library/metadata/84",
+            "/library/metadata/084", "/library/metadata/84?x=1", "/library/metadata/84/children",
+            "/library/metadata/%38%34", "/library/metadata/2147483648", "/library/metadata/0")) {
+            assertNull(client.mediaItem(row.put("key", key), 9))
+        }
+        row.put("key", "/library/metadata/84").put("ratingKey", 0)
+        assertNull(client.mediaItem(row, 9))
+        row.put("ratingKey", 85).put("grandparentKey", "/library/metadata/999")
+        assertEquals(85, client.mediaItem(row, 9)?.id)
+        assertEquals(500, client.mediaItem(row, 9)?.showId)
+        row.remove("grandparentRatingKey")
+        row.put("grandparentKey", "https://foreign.test/library/metadata/500")
+        assertNull(client.mediaItem(row, 9)?.showId)
+        assertEquals(0, server.requestCount)
+    }
+
+    @Test fun autoNextSkipsAnotherEditionOfTheSameEpisodeButManualNextKeepsIt() = runBlocking {
+        val first = episode(84, 2, 1)
+        container("Metadata", first)
+        val spec = client.playback(requireNotNull(client.mediaItem(first, 9)))
+        container("Metadata", JSONObject("""{"ratingKey":502,"type":"season","title":"S2","index":2}"""))
+        container("Metadata", first, episode(85, 2, 1), episode(86, 2, 2))
+        val neighbors = client.neighbors(spec)
+        assertEquals(85, neighbors.next?.id)
+        assertEquals(86, continuousPlaybackTarget(true, spec, neighbors)?.id)
+    }
+
     @Test fun continuousPlaybackFindsNextEpisodeWhenBothHaveTwoVersions() = runBlocking {
         fun withSecondVersion(row: JSONObject, partId: Int): JSONObject = row.apply {
             getJSONArray("Media").put(JSONObject().put("container", "mkv").put("videoResolution", "4k")

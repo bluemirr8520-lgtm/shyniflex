@@ -1,5 +1,13 @@
 # shyniflex
 
+## PLEXMINI 1.0.58 TV 주사율 맞춤과 HDR 영상 보정
+
+MPV 재생 설정에 TV 주사율 자동 맞춤과 HDR 전용 영상 보정을 추가했습니다. 두 옵션은 기본으로 꺼져 있습니다. 주사율을 변경할 때 TV 화면이 잠시 검게 보일 수 있습니다. HDR 보정값은 SDR 영상에 적용되지 않습니다.
+
+연속 재생 시 Plex 표준 메타데이터 경로로도 회차를 확인하며, 같은 회차의 다른 버전은 건너뜁니다. 다음 회차 조회가 일시적인 연결 문제로 중단되면 한 번 더 시도합니다.
+
+**PLEXMINI 1.0.58**(빌드 59) [설치 파일과 대응 소스](https://github.com/bluemirr8520-lgtm/shyniflex/releases/tag/plexmini-renewed-v1.0.58)
+
 ## PLEXMINI 1.0.57 앱 실행 시 새 버전 안내
 
 휴대폰·태블릿·Android TV에서 앱을 열면 업데이트를 확인합니다. 새 버전이 있으면 다운로드가 끝나기 전부터 버전과 진행률이 표시됩니다. 재생 중이거나 작은 창을 사용 중이면 안내와 자동 설치를 미룹니다.
@@ -9,8 +17,6 @@
 ## PLEXMINI 1.0.56 홈 화면 시작 개선
 
 저장된 계정 복원 중 임시 서버 접속·로그인 화면과 비어 있는 라이브러리 줄을 숨기고 첫 포스터를 미리 준비합니다.
-
-**PLEXMINI 1.0.57**(빌드 58) [설치 파일과 대응 소스](https://github.com/bluemirr8520-lgtm/shyniflex/releases/tag/plexmini-renewed-v1.0.57)
 
 ## PLEXMINI 1.0.55 모바일 화면 속 화면(PiP)
 

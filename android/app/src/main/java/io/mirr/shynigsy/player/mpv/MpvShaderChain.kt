@@ -36,7 +36,7 @@ internal fun mpvShaderFailure(message: String): MpvShaderFailure? = when {
 
 private val sdrTransfers = setOf("bt.1886", "bt.709", "srgb", "gamma1.8", "gamma2.0", "gamma2.2", "gamma2.4", "gamma2.6", "gamma2.8", "prophoto")
 
-/** HDR retains mpv's normal color processing, without app-authored picture corrections. */
+/** HDR must never inherit an SDR preset, shader or automatic color adjustment. */
 internal fun mpvHdrVideo(property: (String) -> String?): Boolean =
     property("video-params/gamma") in setOf("pq", "hlg") ||
         property("video-params/colormatrix") == "dolbyvision"
@@ -146,6 +146,7 @@ internal class MpvShaderChain(
     private val unavailable: (String) -> Unit,
     private val noiseUnavailable: () -> Unit = {},
     private val deviceColorUnavailable: () -> Unit = {},
+    private val hdrSaturationUnavailable: () -> Unit = {},
     private val worker: ExecutorService = Executors.newSingleThreadExecutor(),
 ) {
     private var installedLibraryGeneration = 0L
@@ -158,6 +159,7 @@ internal class MpvShaderChain(
     private var omitSpatial = false
     private var deviceColor: File? = null
     private var deviceColorValue = DeviceColorCalibration()
+    private var hdrSaturation = 0
     private var deviceColorGeneration = 0L
     private var deviceColorPending: Future<*>? = null
     private var omitDeviceColor = false
@@ -286,37 +288,50 @@ internal class MpvShaderChain(
         }
     }
 
-    /** The final OUTPUT hook is static between manual profile changes; auto matching uses native EQ. */
-    fun setDeviceColor(value: DeviceColorCalibration) {
-        val requested = value.normalized()
-        if (closed || requested == deviceColorValue) return
+    /** The two color hooks are mutually exclusive. Switching sources cancels any
+     * outstanding work, so an old HDR hook cannot appear over an SDR frame. */
+    fun setDeviceColor(value: DeviceColorCalibration, hdrRgbSaturation: Int = 0) {
+        val amount = hdrRgbSaturation.coerceIn(-20, 20)
+        val requested = if (amount != 0) DeviceColorCalibration() else value.normalized()
+        if (closed || requested == deviceColorValue && amount == hdrSaturation) return
+        val replacingHdr = amount != 0 && hdrSaturation != 0
+        hdrSaturation = amount
         deviceColorValue = requested
         val ticket = ++deviceColorGeneration
         omitDeviceColor = false
         deviceColorPending?.cancel(true)
-        deviceColor = null
-        apply()
-        if (requested.isNeutral) return
+        if (!replacingHdr) {
+            deviceColor = null
+            apply()
+        }
+        if (requested.isNeutral && amount == 0) return
         deviceColorPending = worker.submit {
             val file = try {
-                extracted.getOrPut("device-color:$requested") {
-                    store(mpvDeviceColorShaderSource(requested).toByteArray(Charsets.UTF_8))
+                val key = if (amount == 0) "device-color:$requested" else "hdr-saturation:$amount"
+                extracted.getOrPut(key) {
+                    val source = if (amount == 0) mpvDeviceColorShaderSource(requested)
+                        else mpvHdrSaturationShaderSource(amount)
+                    store(source.toByteArray(Charsets.UTF_8))
                 }
             } catch (_: Exception) { null }
             post {
                 if (!closed && ticket == deviceColorGeneration && requested == deviceColorValue) {
                     deviceColor = file
                     apply()
-                    if (file == null) deviceColorUnavailable()
+                    if (file == null) reportColorFailure()
                 }
             }
         }
     }
 
+    private fun reportColorFailure() {
+        if (hdrSaturation != 0) hdrSaturationUnavailable() else deviceColorUnavailable()
+    }
+
     /** Frame analysis waits until the exact manual transform used for inversion is installed. */
     fun deviceColorReady(value: DeviceColorCalibration): Boolean {
         val requested = value.normalized()
-        return !closed && requested == deviceColorValue &&
+        return !closed && hdrSaturation == 0 && requested == deviceColorValue &&
             (requested.isNeutral || (deviceColor != null && !omitDeviceColor))
     }
 
@@ -357,7 +372,7 @@ internal class MpvShaderChain(
                     // A GPU error must leave usable video, not retry the same calibration each frame.
                     omitDeviceColor = true
                     apply()
-                    deviceColorUnavailable()
+                    reportColorFailure()
                 } else if (!omitTone && tone != null) {
                     // An anonymous native error can belong to either hook. Retry the library alone
                     // before reporting a bad preset, including when only the SDR balance failed.

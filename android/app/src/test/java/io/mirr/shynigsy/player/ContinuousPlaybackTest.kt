@@ -5,6 +5,7 @@ import io.mirr.shynigsy.data.PlaybackNeighbors
 import io.mirr.shynigsy.data.PlaybackSpec
 import org.junit.Assert.*
 import org.junit.Test
+import kotlinx.coroutines.runBlocking
 
 class ContinuousPlaybackTest {
     private val current = MediaItem(23, 9, "6화", "episode", seasonNumber = 1,
@@ -30,6 +31,37 @@ class ContinuousPlaybackTest {
         }
         assertNull(continuousPlaybackTarget(true, spec.copy(sourceItem = current.copy(type = "movie")),
             PlaybackNeighbors(nextEpisode = next)))
+    }
+
+    @Test fun consecutiveEofsResolveEachEpisodeAndRecoverOneInterruptedRead() = runBlocking {
+        var reads = 0
+        val first = resolveContinuousEpisode(spec, null, { true }) {
+            if (++reads == 1) throw java.net.SocketTimeoutException()
+            PlaybackNeighbors(nextEpisode = next)
+        }
+        assertEquals(next, first)
+        assertEquals(2, reads)
+        val second = spec.copy(itemId = next.id, partId = 91, sourceItem = next)
+        val third = next.copy(id = 25, episodeNumber = 8, navigationPartId = 92, playbackPartId = 92)
+        assertEquals(third, resolveContinuousEpisode(second, PlaybackNeighbors(nextEpisode = next), { true }) {
+            PlaybackNeighbors(nextEpisode = third)
+        })
+    }
+
+    @Test fun finalEpisodeAndCancelledOrDeniedLookupsDoNotOpenAnotherItem() = runBlocking {
+        var reads = 0
+        assertNull(resolveContinuousEpisode(spec, null, { true }) { reads++; PlaybackNeighbors() })
+        assertNull(resolveContinuousEpisode(spec, PlaybackNeighbors(nextEpisode = next), { false }) {
+            error("Stale episode lookup")
+        })
+        val denied = runCatching {
+            resolveContinuousEpisode(spec, null, { true }) {
+                reads++
+                throw io.mirr.shynigsy.data.ApiException("denied", 403)
+            }
+        }
+        assertEquals(403, (denied.exceptionOrNull() as io.mirr.shynigsy.data.ApiException).status)
+        assertEquals(2, reads)
     }
 
     @Test fun duplicateNaturalEndEventsCannotStartConcurrentHandoffs() {

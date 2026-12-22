@@ -49,6 +49,18 @@ internal class PlexRequestException(val status: Int, message: String) : IOExcept
     override val httpStatus: Int get() = status
 }
 
+private val localMetadataKey = Regex("""/library/metadata/([1-9][0-9]{0,9})(/children)?""")
+
+/** Sparse Plex listings sometimes include a local metadata path instead of a
+ * rating key. Extract an ID only, never follow a server-provided URL. */
+private fun JSONObject.metadataId(field: String = "ratingKey", path: String = "key"): Int? {
+    if (!isNull(field)) return optString(field).toIntOrNull()?.takeIf { it > 0 }
+    val key = opt(path) as? String ?: return null
+    val match = localMetadataKey.matchEntire(key) ?: return null
+    if (path == "key" && optString("type") == "episode" && match.groups[2] != null) return null
+    return match.groupValues[1].toIntOrNull()
+}
+
 /** Plex local library IDs (ratingKey, section ID and part ID) are distinct namespaces. */
 class PlexClient(server: String, token: String, deviceId: String) {
     private val base = server.trim().toHttpUrlOrNull()?.takeIf {
@@ -391,7 +403,7 @@ class PlexClient(server: String, token: String, deviceId: String) {
     private suspend fun metadata(id: Int, playbackPreparation: Boolean = false): JSONObject {
         val container = request("/library/metadata/$id", mapOf("includeMedia" to "1", "includeStreams" to "1",
             "includeExternalMedia" to "1", "includeMarkers" to "1"), playbackPreparation = playbackPreparation)
-        val row = container.rows("Metadata").firstOrNull { it.intOrNull("ratingKey") == id }
+        val row = container.rows("Metadata").firstOrNull { it.metadataId() == id }
             ?: throw IOException("Plex 서버에서 작품을 찾을 수 없습니다.")
         if (row.intOrNull("librarySectionID") == null) container.intOrNull("librarySectionID")?.let { row.put("librarySectionID", it) }
         return row
@@ -490,7 +502,7 @@ class PlexClient(server: String, token: String, deviceId: String) {
         mediaItem(row, libraryId, null)
 
     private fun mediaItem(row: JSONObject, libraryId: Int, resolved: VersionSet?): MediaItem? {
-        val id = row.intOrNull("ratingKey") ?: return null
+        val id = row.metadataId() ?: return null
         val type = row.optString("type").takeIf { it in videoTypes } ?: return null
         val index = row.indexOrNull("index")
         val duration = row.optLong("duration").coerceAtLeast(0)
@@ -498,9 +510,10 @@ class PlexClient(server: String, token: String, deviceId: String) {
         val count = row.indexOrNull("leafCount")
         val watched = row.optInt("viewCount") > 0 ||
             (count != null && count > 0 && row.optInt("viewedLeafCount") >= count)
+        val parentId = row.metadataId("parentRatingKey", "parentKey")
         val showId = when (type) {
-            "episode" -> row.intOrNull("grandparentRatingKey")
-            "season" -> row.intOrNull("parentRatingKey")
+            "episode" -> row.metadataId("grandparentRatingKey", "grandparentKey")
+            "season" -> parentId
             else -> null
         }
         val media = row.rows("Media")
@@ -526,7 +539,7 @@ class PlexClient(server: String, token: String, deviceId: String) {
             showId = showId,
             showTitle = if (type == "season") row.stringOrNull("parentTitle") else row.stringOrNull("grandparentTitle"),
             viewItemId = showId ?: id, year = row.intOrNull("year"), episodeCount = count, markers = markers,
-            folderKey = row.intOrNull("parentRatingKey")?.let { "/library/metadata/$it/children" },
+            folderKey = parentId?.let { "/library/metadata/$it/children" },
             playbackPartId = partId, navigationPartId = partId,
             watchState = when {
                 offset > 0 -> MediaWatchState.IN_PROGRESS
@@ -693,7 +706,7 @@ class PlexClient(server: String, token: String, deviceId: String) {
     private suspend fun convertPlaybackFromMetadata(spec: PlaybackSpec, height: Int?, positionMs: Long,
         audioIndex: Int?, subtitleIndex: Int?, row: JSONObject, resolved: VersionSet? = null,
         requireCurrent: () -> Unit = {}): PlaybackSpec {
-        val source = spec.sourceItem?.takeIf { it.id == spec.itemId && row.intOrNull("ratingKey") == it.id }
+        val source = spec.sourceItem?.takeIf { it.id == spec.itemId && row.metadataId() == it.id }
             ?: throw ApiException("재생 중인 Plex 항목을 확인할 수 없습니다.")
         val profile = height?.let { plexResolution(it) }
         val versions = row.rows("Media")
@@ -880,10 +893,16 @@ class PlexClient(server: String, token: String, deviceId: String) {
         val index = episodes.indexOfFirst { it.id == item.id }
         if (index < 0) return PlaybackNeighbors(currentEpisode = item)
         val previous = if (includePrevious) episodes.getOrNull(index - 1) ?: adjacentSeason(-1) else null
-        val next = (episodes.getOrNull(index + 1) ?: adjacentSeason(1))?.let {
-            if (it.navigationPartId == null) detail(it) else it
-        }
-        return PlaybackNeighbors(previous, next, next, episodes[index])
+        // A second edition can be listed as another row with the same episode
+        // number. Keep it available for manual navigation, skip it for autoplay.
+        val current = episodes[index]
+        val following = episodes.asSequence().drop(index + 1)
+            .firstOrNull { it.episodeNumber != current.episodeNumber } ?: adjacentSeason(1)
+        suspend fun playable(row: MediaItem) = if (row.navigationPartId == null) detail(row) else row
+        val nextEpisode = following?.let { playable(it) }
+        val manual = episodes.getOrNull(index + 1)
+        val next = if (includePrevious && manual != null && manual != following) playable(manual) else nextEpisode
+        return PlaybackNeighbors(previous, next, nextEpisode, current)
     }
 
     suspend fun timeline(spec: PlaybackSpec, positionMs: Long, durationMs: Long, state: String) {
