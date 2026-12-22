@@ -30,6 +30,7 @@ import coil3.SingletonImageLoader
 import coil3.network.NetworkFetcher
 import coil3.network.okhttp.asNetworkClient
 import io.mirr.shynigsy.PlaybackReturnOrientation
+import io.mirr.shynigsy.PlaybackPipState
 import io.mirr.shynigsy.data.MediaItem
 import io.mirr.shynigsy.player.NativePlayerActivity
 import io.mirr.shynigsy.player.PlaybackCompletionSignals
@@ -54,6 +55,7 @@ class PlexMainActivity : ComponentActivity() {
     private val playbackOrientation by lazy { PlaybackReturnOrientation(this) }
     private var preparingPlayback = false
     private val playbackInFlight = MutableStateFlow(false)
+    private val playbackPending get() = playbackInFlight.value || PlaybackPipState.active.value
     private val player = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
         playbackInFlight.value = false
         playbackOrientation.playbackReturned()
@@ -85,13 +87,13 @@ class PlexMainActivity : ComponentActivity() {
         val link = ViewModelProvider(this)[PlexLinkModel::class.java]
         updates = ViewModelProvider(this)[UpdateViewModel::class.java]
         installFlow = ActivityUpdateInstaller(this, updates, { installPermission.launch(it) }, { updateInstaller.launch(it) }) {
-            preparingPlayback || playbackInFlight.value
+            preparingPlayback || playbackPending
         }
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.RESUMED) {
                 try {
                     while (isActive) {
-                        if (!preparingPlayback && !playbackInFlight.value) model.syncVisible()?.join()
+                        if (!preparingPlayback && !playbackPending) model.syncVisible()?.join()
                         delay(5_000)
                     }
                 } finally { model.stopVisibleSync() }
@@ -101,13 +103,14 @@ class PlexMainActivity : ComponentActivity() {
             repeatOnLifecycle(Lifecycle.State.RESUMED) {
                 launch {
                     updates.checkWhileResumed {
-                        !preparingPlayback && !playbackInFlight.value && !model.busy && !link.linking &&
+                        !preparingPlayback && !playbackPending && !model.busy && !link.linking &&
                             PlaybackCompletionSignals.progressWriters.value == 0
                     }
                 }
                 val browsing = snapshotFlow { !model.busy && !link.linking }
-                combine(updates.state, browsing, playbackInFlight, PlaybackCompletionSignals.progressWriters) { state, idle, playing, writers ->
-                    state.automaticInstallPending && idle && !playing && writers == 0
+                combine(updates.state, browsing, playbackInFlight, PlaybackPipState.active,
+                    PlaybackCompletionSignals.progressWriters) { state, idle, playing, pip, writers ->
+                    state.automaticInstallPending && idle && !playing && !pip && writers == 0
                 }.collect { ready -> if (ready) installFlow.request(automatic = true) }
             }
         }
@@ -151,6 +154,7 @@ class PlexMainActivity : ComponentActivity() {
     }
 
     private fun play(item: MediaItem, fromStart: Boolean) {
+        if (PlaybackPipState.blockSecondPlayer(this)) return
         if (preparingPlayback || playbackInFlight.value) return
         io.mirr.shynigsy.player.warmSelectedEngine(lifecycleScope, applicationContext)
         lifecycleScope.launch {

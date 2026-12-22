@@ -109,6 +109,12 @@ private fun Player.subtitleTrackIdForStreamIndex(index: Int): String? =
 /** MPV decodes media while the original Shyni controls and subtitle Canvas remain native. */
 class NativePlayerActivity : AppCompatActivity() {
     private val television by lazy { isTelevision() }
+    private var pip: MobilePipController? = null
+    // Android may call onPause before it reports automatic PiP entry. A transient
+    // pause must not retire the HLS session, the media surface or the progress ticker.
+    private val pauseWithoutPip = Runnable {
+        if (visible && !isInPictureInPictureMode) suspendBackgroundPlayback()
+    }
     private var diagnosticDialog: AlertDialog? = null
     private var lastDiagnosticAt = 0L
     private var diagnosticStartedAt = 0L
@@ -417,6 +423,7 @@ class NativePlayerActivity : AppCompatActivity() {
         override fun run() {
             if (exiting || !visible) return
             if (closeLockedSpoilerPlayback()) return
+            pip?.refresh()
             ensureSpoilerPlaybackReauthentication()
             val active = player
             if (active != null) samplePlaybackDiagnostics(active)
@@ -470,6 +477,7 @@ class NativePlayerActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        io.mirr.shynigsy.PlaybackPipState.track(this)
         if (savedInstanceState?.getBoolean("endingAfterCompletion") == true ||
             savedInstanceState?.getBoolean("endingToHome") == true) {
             endingAfterCompletion = true; exiting = true; completed = true
@@ -887,10 +895,51 @@ class NativePlayerActivity : AppCompatActivity() {
             creditsNextButton.setOnKeyListener { _, key, event -> handleSegmentDirectionKey(true, key, event) }
         }
         setContentView(root)
+        pip = MobilePipController(this, playerView, television, { player },
+            privateVideo = { spec.sourceItem?.isSpoiler == true },
+            playbackReady = {
+                visible && prepared && playbackFirstFrameReported && !exiting && !endingAfterCompletion &&
+                    !refreshing && !conversionLoading && !navigationLoading && !mpvProbePending &&
+                    !gestures.isSeekGestureActive && errorPanel.visibility != View.VISIBLE
+            },
+            onTransport = { play ->
+                resumeWhenVisible = play
+                player?.playWhenReady = play
+            })
+        addOnPictureInPictureModeChangedListener { setPipMode(it.isInPictureInPictureMode) }
+        if (isInPictureInPictureMode) setPipMode(true)
+        playerView.subtitleView?.addOnLayoutChangeListener { view, l, t, r, b, _, _, _, _ ->
+            view.translationX = (r - l) * subtitleAppearance.horizontalOffsetPercent.coerceIn(-100, 100) / 100f
+            view.translationY = (b - t) * subtitleAppearance.verticalOffsetPercent.coerceIn(-100, 100) / 100f
+        }
         playerView.addOnLayoutChangeListener { _, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom ->
             if (right - left != oldRight - oldLeft || bottom - top != oldBottom - oldTop) refreshExoQualityTarget()
         }
         ViewCompat.requestApplyInsets(root)
+    }
+
+    override fun onUserLeaveHint() {
+        super.onUserLeaveHint()
+        pip?.onLeaveHint()
+    }
+
+    private fun setPipMode(inPip: Boolean) {
+        if (isDestroyed || isFinishing) return
+        handler.removeCallbacks(pauseWithoutPip)
+        pip?.onModeChanged(inPip)
+        subtitleOverlay.smallWindow = inPip
+        studySecondaryOverlay.smallWindow = inPip
+        playerView.useController = !inPip && !gestures.locked
+        gestures.visibility = if (inPip) View.INVISIBLE else View.VISIBLE
+        if (inPip) {
+            playerView.hideController()
+            hideLockControl()
+            hideSegmentActions()
+            if (activityStarted && !visible) resumeVisiblePlayback()
+        } else if (visible) {
+            hideSystemBars()
+            updateSegmentSkipButton()
+        }
     }
 
     private fun hideLockControl() {
@@ -946,6 +995,10 @@ class NativePlayerActivity : AppCompatActivity() {
 
     private fun updateSegmentSkipButton(positionMs: Long? = null) {
         if (!::segmentActions.isInitialized) return
+        if (isInPictureInPictureMode) {
+            if (segmentActions.visibility == View.VISIBLE) hideSegmentActions()
+            return
+        }
         val candidate = currentSegmentMarker(player, positionMs)
         if (television && activeSkipMarker != candidate) {
             // An UP belonging to the old interval must not activate a reused
@@ -1578,6 +1631,7 @@ class NativePlayerActivity : AppCompatActivity() {
             }
             override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
                 if (player !== created) return
+                pip?.refresh()
                 if (!playWhenReady) {
                     exoNetworkRecoveryPolicy.interrupted()
                     cancelPendingExoNetworkRecovery(showFailure = true)
@@ -1678,6 +1732,7 @@ class NativePlayerActivity : AppCompatActivity() {
                 playbackFirstFrameReported = true
                 captureOriginalChapterCredits(created)
                 finishReplacementAfterFirstFrame(created)
+                pip?.refresh()
                 if (!subtitleListFailed) loadDeferredSubtitles(created)
             }
             override fun onPositionDiscontinuity(oldPosition: Player.PositionInfo, newPosition: Player.PositionInfo, reason: Int) {
@@ -2224,6 +2279,12 @@ class NativePlayerActivity : AppCompatActivity() {
                     addRow("어학 학습", if (studyRepeat.range != null) "반복 중" else "문장 · 구간 반복 · 동시 자막") { showLanguageStudy() }
                     addRow("배속", speedLabel()) { showSpeed() }
                     addRow("재생 엔진", playbackEngineSettingLabel()) { showPlaybackEnginePreference() }
+                    pip?.takeIf { it.available }?.let { window ->
+                        addRow("홈에서 작은 창 재생", if (window.automatic) "켜짐" else "꺼짐") {
+                            window.toggleAutomatic()
+                            toast(if (window.automatic) "홈에서 작은 창 재생 켜짐" else "홈에서 작은 창 재생 꺼짐")
+                        }
+                    }
                     addRow("앱 버전", BuildConfig.VERSION_NAME) { toast("앱 버전 ${BuildConfig.VERSION_NAME}") }
                     addRow("재생 상태", playbackModeLabel(spec)) { showPlaybackDiagnostics() }
                     addRow("화면 크기", resizeLabel()) {
@@ -2669,19 +2730,23 @@ class NativePlayerActivity : AppCompatActivity() {
             choices += TrackChoice("자막 파일 불러오기", false, changesSelection = false) {
                 val owner = localSubtitleOwnerKey ?: return@TrackChoice
                 localSubtitleLaunchOwner = owner; localSubtitleLaunchRevision = localSubtitleChoiceRevision
-                try { localSubtitlePicker.launch(Intent(this, SubtitleImportActivity::class.java).putExtra(SubtitleImportActivity.EXTRA_OWNER_KEY, owner)) }
+        try { pip?.openPicker { localSubtitlePicker.launch(Intent(this, SubtitleImportActivity::class.java)
+            .putExtra(SubtitleImportActivity.EXTRA_OWNER_KEY, owner)) } }
                 catch (_: Exception) { toast("파일 선택 화면을 열지 못했습니다.") }
             }
             if (BuildConfig.OPENSUBTITLES_API_KEY.isNotBlank()) choices += TrackChoice("온라인 자막 검색", false, changesSelection = false) {
                 val owner = localSubtitleOwnerKey ?: return@TrackChoice
                 localSubtitleLaunchOwner = owner; localSubtitleLaunchRevision = localSubtitleChoiceRevision
-                try { onlineSubtitlePicker.launch(OnlineSubtitleActivity.createIntent(this, owner, spec)) }
+        try { pip?.openPicker { onlineSubtitlePicker.launch(OnlineSubtitleActivity.createIntent(this, owner, spec)) } }
                 catch (_: Exception) { toast("온라인 자막 검색을 열지 못했습니다.") }
             }
             choices += TrackChoice("웹에서 자막 검색", false, changesSelection = false) {
                 handler.post {
                     if (!exiting && !isDestroyed && !closeLockedSpoilerPlayback()) {
-                        subtitleDialog?.dismiss(); subtitleDialog = showSubtitleWebSearch(this, spec)
+                        subtitleDialog?.dismiss()
+                        subtitleDialog = showSubtitleWebSearch(this, spec) { browser ->
+                            pip?.openPicker { startActivity(browser) } ?: startActivity(browser)
+                        }
                     }
                 }
             }
@@ -2937,8 +3002,10 @@ class NativePlayerActivity : AppCompatActivity() {
             val owner = studySecondary.ownerKey
             if (owner == null) toast("현재 영상의 자막 저장 정보를 확인할 수 없습니다.")
             else try {
-                studySubtitlePicker.launch(Intent(this, SubtitleImportActivity::class.java)
-                    .putExtra(SubtitleImportActivity.EXTRA_OWNER_KEY, owner))
+                pip?.openPicker {
+                    studySubtitlePicker.launch(Intent(this, SubtitleImportActivity::class.java)
+                        .putExtra(SubtitleImportActivity.EXTRA_OWNER_KEY, owner))
+                }
             } catch (_: Exception) { toast("이 기기에서 파일 선택 창을 열 수 없습니다.") }
         }
         choice("저장된 번역 자막 불러오기") { studySecondary.loadLocal() }
@@ -4532,7 +4599,7 @@ class NativePlayerActivity : AppCompatActivity() {
         AlertDialog.Builder(this).setTitle("자막 글꼴")
             .setSingleChoiceItems(labels.toTypedArray(), fonts.indexOfFirst { it.key == subtitleFont }) { dialog, index ->
                 dialog.dismiss()
-                if (index == fonts.size) fontPicker.launch(arrayOf("*/*"))
+                if (index == fonts.size) pip?.openPicker { fontPicker.launch(arrayOf("*/*")) }
                 else { subtitleFont = fonts[index].key; applySubtitleStyle() }
             }.setNegativeButton("취소", null).show()
     }
@@ -5040,6 +5107,7 @@ class NativePlayerActivity : AppCompatActivity() {
         if (::playerView.isInitialized) playerView.player = null
         val previous = player
         player = null
+        pip?.refresh()
         previous?.release()
         if (recreateDirectExoOutput) recreateExoPictureOutputSurface()
         hideSegmentActions()
@@ -5200,9 +5268,12 @@ class NativePlayerActivity : AppCompatActivity() {
         super.onStart()
         activityStarted = true
         if (::spec.isInitialized && ::client.isInitialized) ensureSpoilerPlaybackReauthentication()
+        if (isInPictureInPictureMode && pip != null && !visible) resumeVisiblePlayback()
     }
 
     override fun onStop() {
+        handler.removeCallbacks(pauseWithoutPip)
+        if (visible) suspendBackgroundPlayback()
         studyDialog?.dismiss(); studyDialog = null
         dismissPictureSettings()
         dismissTvSubtitlePosition()
@@ -5221,7 +5292,16 @@ class NativePlayerActivity : AppCompatActivity() {
     }
 
     override fun onResume() {
-        super.onResume(); visible = true; hideSystemBars()
+        super.onResume()
+        handler.removeCallbacks(pauseWithoutPip)
+        pip?.onResume()
+        if (!isInPictureInPictureMode) hideSystemBars()
+        // Expanding a still-visible PiP must preserve a user pause and the same decoder.
+        if (!visible) resumeVisiblePlayback()
+    }
+
+    private fun resumeVisiblePlayback() {
+        visible = true
         if (closeLockedSpoilerPlayback()) return
         if (endingAfterCompletion || exiting) return
         if (::spec.isInitialized && suspendPlaybackCandidate?.let { samePlaybackPresenceSource(it, spec) } == true &&
@@ -5244,12 +5324,20 @@ class NativePlayerActivity : AppCompatActivity() {
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
+        pip?.onFocusChanged(hasFocus)
         if (!television) return
         if (!hasFocus) tvSegmentFocusGate.clearHeldKeys()
         else handler.post { if (visible && !exiting) updateSegmentSkipButton() }
     }
 
     override fun onPause() {
+        if (!exiting && !isFinishing && pip?.keepPlayingOnPause == true) {
+            if (!isInPictureInPictureMode) handler.postDelayed(pauseWithoutPip, 1000)
+        } else if (visible) suspendBackgroundPlayback()
+        super.onPause()
+    }
+
+    private fun suspendBackgroundPlayback() {
         val active = player
         if (::spec.isInitialized && ::gestures.isInitialized) capturePosition()
         suspendPlaybackCandidate = if (::spec.isInitialized && prepared && active != null &&
@@ -5297,7 +5385,7 @@ class NativePlayerActivity : AppCompatActivity() {
             capturePosition(); settleWatchTime(false); enqueueProgress(if (completed) "completed" else if (exiting) "stopped" else "paused")
             player?.pause()
         }
-        super.onPause()
+        pip?.refresh()
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
@@ -5337,6 +5425,8 @@ class NativePlayerActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        pip?.close()
+        pip = null
         cancelForegroundReconnect()
         if (needsForegroundReconnect) {
             playbackAuthentication.beginRotation()
@@ -5361,6 +5451,7 @@ class NativePlayerActivity : AppCompatActivity() {
         hideSegmentActions()
         errorText.text = message
         errorPanel.visibility = View.VISIBLE
+        pip?.refresh()
         if (television) {
             playerView.hideController()
             finishRemoteSeeking()

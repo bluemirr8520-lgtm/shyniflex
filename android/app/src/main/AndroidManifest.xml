@@ -21,7 +21,8 @@
             <meta-data android:name="android.support.FILE_PROVIDER_PATHS" android:resource="@xml/tv_qr_paths" />
         </provider>
         <activity android:name="io.mirr.shynigsy.player.NativePlayerActivity" android:exported="false"
-            android:configChanges="orientation|screenSize|keyboardHidden|smallestScreenSize"
+            android:supportsPictureInPicture="true"
+            android:configChanges="orientation|screenSize|keyboardHidden|smallestScreenSize|screenLayout"
             android:screenOrientation="sensorLandscape" />
         <activity android:name="io.mirr.shynigsy.player.SubtitleImportActivity" android:exported="false" />
         <activity android:name="io.mirr.shynigsy.player.OnlineSubtitleActivity" android:exported="false" />

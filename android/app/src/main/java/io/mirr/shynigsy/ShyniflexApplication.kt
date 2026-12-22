@@ -13,7 +13,14 @@ import java.util.IdentityHashMap
 class ShyniflexApplication : Application(), Application.ActivityLifecycleCallbacks {
     private val handler = Handler(Looper.getMainLooper())
     private val started = Collections.newSetFromMap(IdentityHashMap<Activity, Boolean>())
-    private val lockInBackground = Runnable { if (started.isEmpty()) SpoilerAccessRegistry.clearAll() }
+    // A public video floating over another app must not keep a private library unlocked.
+    private fun onlyFloatingWindows() = started.all { it.isInPictureInPictureMode }
+    private val lockInBackground = Runnable { if (onlyFloatingWindows()) SpoilerAccessRegistry.clearAll() }
+
+    internal fun updateSpoilerLock() {
+        handler.removeCallbacks(lockInBackground)
+        if (onlyFloatingWindows()) handler.postDelayed(lockInBackground, 300)
+    }
 
     override fun onCreate() {
         super.onCreate()
@@ -22,15 +29,12 @@ class ShyniflexApplication : Application(), Application.ActivityLifecycleCallbac
 
     override fun onActivityStarted(activity: Activity) {
         started.add(activity)
-        handler.removeCallbacks(lockInBackground)
+        updateSpoilerLock()
     }
 
     override fun onActivityStopped(activity: Activity) {
         started.remove(activity)
-        if (started.isEmpty()) {
-            handler.removeCallbacks(lockInBackground)
-            handler.postDelayed(lockInBackground, 300)
-        }
+        updateSpoilerLock()
     }
 
     override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) = Unit
