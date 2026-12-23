@@ -12,14 +12,12 @@ data class MpvPlaybackProfile(
     val hardwareCodecs: List<String>,
     val forwardCacheMiB: Int,
     val backCacheMiB: Int,
-    val cacheSeconds: Int,
-    val softwareThreads: Int
+    val cacheSeconds: Int
 ) {
+    // Retain Android decoder compatibility and bounded streaming buffers. The
+    // bundled engine owns decoding threads, fallback and frame presentation.
     fun mpvOptions(): Map<String, String> = linkedMapOf(
         "hwdec" to hardwareDecoder,
-        "hwdec-software-fallback" to "3",
-        "vd-lavc-check-hw-profile" to "yes",
-        "vd-lavc-threads" to softwareThreads.toString(),
         "cache" to "auto",
         "cache-secs" to cacheSeconds.toString(),
         "cache-on-disk" to "no",
@@ -31,10 +29,7 @@ data class MpvPlaybackProfile(
         "demuxer-max-back-bytes" to "${backCacheMiB}MiB",
         // Keep refilling while the bounded cache has space. Waiting until only a
         // quarter remains leaves too little headroom for high-bitrate network video.
-        "demuxer-hysteresis-bytes" to "0",
-        "video-sync" to "audio",
-        "framedrop" to "vo",
-        "interpolation" to "no"
+        "demuxer-hysteresis-bytes" to "0"
     ).apply {
         if (hardwareCodecs.isNotEmpty()) put("hwdec-codecs", hardwareCodecs.joinToString(","))
     }
@@ -46,7 +41,6 @@ data class MpvPlaybackProfile(
         val availableMemoryMiB: Long,
         val lowRam: Boolean,
         val memoryPressure: Boolean,
-        val logicalCores: Int,
         val hardwareVideoMimeTypes: Set<String>
     )
 
@@ -88,8 +82,7 @@ data class MpvPlaybackProfile(
                 hardwareCodecs = hardwareCodecs,
                 forwardCacheMiB = budget - back,
                 backCacheMiB = back,
-                cacheSeconds = if (compact) 20 else if (roomy) 45 else 30,
-                softwareThreads = device.logicalCores.coerceIn(1, if (compact) 4 else 8)
+                cacheSeconds = if (compact) 20 else if (roomy) 45 else 30
             )
         }
 
@@ -104,7 +97,6 @@ data class MpvPlaybackProfile(
                 availableMemoryMiB = if (memoryKnown) memory.availMem / MIB else 256,
                 lowRam = manager?.isLowRamDevice ?: true,
                 memoryPressure = memoryKnown && memory.lowMemory,
-                logicalCores = Runtime.getRuntime().availableProcessors(),
                 hardwareVideoMimeTypes = hardwareMimeTypes
             ), preferSoftwareDecode)
         }

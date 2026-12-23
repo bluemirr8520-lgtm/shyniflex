@@ -6,6 +6,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import io.mirr.shynigsy.data.SpoilerAccessRegistry
+import io.mirr.shynigsy.player.removeRetiredVideoSettings
 import java.util.Collections
 import java.util.IdentityHashMap
 
@@ -24,6 +25,8 @@ class ShyniflexApplication : Application(), Application.ActivityLifecycleCallbac
 
     override fun onCreate() {
         super.onCreate()
+        removeRetiredVideoSettings(getSharedPreferences("gsy_settings", MODE_PRIVATE),
+            getSharedPreferences("mpv_hdr_picture", MODE_PRIVATE))
         registerActivityLifecycleCallbacks(this)
     }
 

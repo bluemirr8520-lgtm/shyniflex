@@ -4,6 +4,35 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class ExoPictureGraphPlanTest {
+    @Test fun spatialLoadChangesKeepTheGraphAndManualValues() {
+        val initial = PictureSettings(brightness = 7, darkNoise = 2, sharpness = 25)
+        val pipeline = ExoPicturePipeline(initial, exoPictureGraphPlan(initial))
+        val effect = requireNotNull(pipeline.noise)
+        assertEquals(SpatialLoadMode.FULL, effect.loadMode)
+        for (mode in listOf(SpatialLoadMode.LIGHT, SpatialLoadMode.BYPASS, SpatialLoadMode.FULL)) {
+            effect.setSpatialLoadMode(mode)
+            assertSame(effect, pipeline.effects.first())
+            assertEquals(SpatialPicture(2, sharpness = 25), effect.settings)
+            effect.update(initial.copy(sharpness = 35))
+            assertEquals(mode, effect.loadMode)
+            assertEquals(SpatialPicture(2, sharpness = 35), effect.settings)
+            effect.update(initial)
+        }
+    }
+
+    @Test fun onlySdrSelectsSpatialLoadBeforeSamplingNeighbors() {
+        val hdr = exoNoiseFragmentShader(true)
+        assertFalse(hdr.contains("uSpatialMode"))
+        assertFalse(hdr.contains("lightSpatialSdr"))
+        val sdr = exoNoiseFragmentShader(false)
+        assertTrue(sdr.contains(LIGHT_SPATIAL_GLSL))
+        val bypass = sdr.indexOf("if (uSpatialMode < 0.5")
+        val horizontal = sdr.indexOf("vec3 left = texture2D")
+        val light = sdr.indexOf("if (uSpatialMode < 1.5")
+        val vertical = sdr.indexOf("vec3 up = texture2D")
+        assertTrue(bypass >= 0 && bypass < horizontal && horizontal < light && light < vertical)
+    }
+
     @Test fun neutralAndRetiredShaderPreferencesDoNotInstallAnExoGraph() {
         for (settings in listOf(PictureSettings(), PictureSettings(redTone = 20), PictureSettings(balanced = true),
             PictureSettings(libraryShaderId = "plezy/nvscaler"))) {

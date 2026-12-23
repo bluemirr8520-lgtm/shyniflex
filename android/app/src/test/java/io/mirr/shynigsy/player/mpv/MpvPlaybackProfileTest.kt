@@ -6,14 +6,13 @@ import org.junit.Test
 class MpvPlaybackProfileTest {
     private fun device(
         sdk: Int = 35, memoryClass: Int = 256, total: Long = 4096, available: Long = 2048,
-        lowRam: Boolean = false, pressure: Boolean = false, cores: Int = 8,
+        lowRam: Boolean = false, pressure: Boolean = false,
         mimes: Set<String> = setOf("video/avc", "video/hevc", "video/av01")
-    ) = MpvPlaybackProfile.Device(sdk, memoryClass, total, available, lowRam, pressure, cores, mimes)
+    ) = MpvPlaybackProfile.Device(sdk, memoryClass, total, available, lowRam, pressure, mimes)
 
     @Test fun lowRamDevicesKeepDemuxerBudgetSmall() {
         val profile = MpvPlaybackProfile.choose(device(lowRam = true))
         assertEquals(20, profile.forwardCacheMiB + profile.backCacheMiB)
-        assertEquals(4, profile.softwareThreads)
         assertEquals("auto", profile.mpvOptions()["cache"])
     }
 
@@ -28,9 +27,8 @@ class MpvPlaybackProfileTest {
     @Test fun budgetsStayBoundedEvenForBadOrHugeDeviceReports() {
         for (memoryClass in listOf(0, 16, 128, 256, 512, Int.MAX_VALUE)) {
             for (available in listOf(0L, 16L, 128L, 4096L, Long.MAX_VALUE)) {
-                val profile = MpvPlaybackProfile.choose(device(memoryClass = memoryClass, total = Long.MAX_VALUE, available = available, cores = 128))
+                val profile = MpvPlaybackProfile.choose(device(memoryClass = memoryClass, total = Long.MAX_VALUE, available = available))
                 assertTrue(profile.forwardCacheMiB + profile.backCacheMiB in 4..120)
-                assertTrue(profile.softwareThreads in 1..8)
             }
         }
     }
@@ -39,9 +37,17 @@ class MpvPlaybackProfileTest {
         val profile = MpvPlaybackProfile.choose(device(mimes = setOf("video/avc", "video/x-unknown")))
         assertEquals(listOf("h264"), profile.hardwareCodecs)
         assertEquals("mediacodec-copy", profile.hardwareDecoder)
-        assertEquals("3", profile.mpvOptions()["hwdec-software-fallback"])
-        assertEquals("yes", profile.mpvOptions()["vd-lavc-check-hw-profile"])
         assertFalse(profile.mpvOptions().values.contains("all"))
+    }
+
+    @Test fun decoderAndFramePresentationUseBundledMpvDefaults() {
+        val nativeOptions = setOf("hwdec-software-fallback", "vd-lavc-check-hw-profile", "vd-lavc-threads",
+            "video-sync", "framedrop", "interpolation", "display-fps", "display-fps-override")
+        for (device in listOf(device(lowRam = true), device(), device(mimes = emptySet()))) {
+            val options = MpvPlaybackProfile.choose(device).mpvOptions()
+            assertTrue(options.keys.intersect(nativeOptions).isEmpty())
+            assertNotNull(options["hwdec"])
+        }
     }
 
     @Test fun hevcRetriesWithSurfaceBeforeSoftwareWithoutReplacingWorkingDecoders() {

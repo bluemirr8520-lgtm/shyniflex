@@ -45,7 +45,8 @@ class ExoDarkNoiseEffectTest {
             fbo = GlUtil.createFboForTexture(output)
             var strength = 0
             var sharpness = 0
-            val renderer = ExoDarkNoiseProgram(false) { SpatialPicture(strength, sharpness = sharpness) }
+            var mode = SpatialLoadMode.FULL
+            val renderer = ExoDarkNoiseProgram(false, { mode }) { SpatialPicture(strength, sharpness = sharpness) }
             program = renderer
             renderer.configure(width, height)
             fun render(): ByteArray {
@@ -76,6 +77,18 @@ class ExoDarkNoiseEffectTest {
             }
             assertTrue(darkPixels > 0)
             assertTrue("The dark checkerboard should be smoothed", filteredDeviation < originalDeviation)
+            mode = SpatialLoadMode.LIGHT
+            val light = render()
+            var lightDeviation = 0
+            for (i in original.indices step 4) {
+                val before = original[i].toInt() and 0xff
+                val after = light[i].toInt() and 0xff
+                if (before < 64) lightDeviation += kotlin.math.abs(after - 17)
+                else assertTrue(kotlin.math.abs(before - after) <= 1)
+                assertEquals(original[i + 3], light[i + 3])
+            }
+            assertTrue("Three taps must still reduce dark noise", lightDeviation < originalDeviation)
+            mode = SpatialLoadMode.FULL
             // The subtle bright line should respond to sharpness with or without denoising.
             fun lineSum(frame: ByteArray) = original.indices.step(4)
                 .filter { (original[it].toInt() and 0xff) == 216 }
@@ -87,6 +100,12 @@ class ExoDarkNoiseEffectTest {
             val maximum = render()
             assertTrue(lineSum(maximum) > lineSum(medium))
             for (i in original.indices step 4) assertEquals(original[i + 3], maximum[i + 3])
+            mode = SpatialLoadMode.LIGHT
+            assertTrue("Three taps must still sharpen the bright line", lineSum(render()) > lineSum(light))
+            mode = SpatialLoadMode.BYPASS
+            assertTrue("Bypass must restore all source pixels", original.contentEquals(render()))
+            mode = SpatialLoadMode.FULL
+            assertTrue("Restoring full mode must reuse the requested values", maximum.contentEquals(render()))
             strength = 0
             assertEquals(lineSum(maximum), lineSum(render()))
             sharpness = 0

@@ -126,7 +126,7 @@ class ColorConsistencyPlaybackTest {
                 assertTrue(finalPosition > initialPosition + 5_000)
                 assertEquals(engine, preferences.getString("playback_engine", null))
                 assertEquals(ColorConsistencySettings(2, true, DEVICE), ColorConsistencyStore(preferences).read())
-                assertEquals(PictureSettings(), PicturePresetStore(preferences).readCurrent())
+                assertEquals(PictureSettings(), PictureSettingsStore(preferences).readCurrent())
                 (active as? ExoPlayer)?.videoDecoderCounters?.also { it.ensureUpdated(); droppedAfter = it.droppedBufferCount }
             }
             val after = pixels(scenario)
@@ -215,7 +215,7 @@ class ColorConsistencyPlaybackTest {
                     .putBoolean("continuous_playback", false).putBoolean("language_study_auto_open", false)
                     .putInt("resize_mode", 0).putFloat("resize_scale", 1f)
                     .putString("picture_settings_v1", encodePictureSettings(PictureSettings()))
-                    .remove("picture_selected_preset_v1").commit()
+                    .commit()
                 ColorConsistencyStore(preferences).write(ColorConsistencySettings(2, true, DEVICE))
                 sessions.save(fixture.origin, "synthetic-color-token", "합성 색감 검사")
                 action(fixture, preferences)

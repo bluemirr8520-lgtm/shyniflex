@@ -79,7 +79,7 @@ class AndroidQualityPlaybackTest {
                 clip.outputStream().use { target -> source.copyTo(target) }
             }
             preferences.edit().putString("playback_engine", "mpv").putFloat("playback_speed", 1f)
-                .putString("picture_settings_v1", legacy.toString()).remove("picture_selected_preset_v1")
+                .putString("picture_settings_v1", legacy.toString())
                 .remove("picture_plezy_default_migrated_v1")
                 .putBoolean("continuous_playback", false).putBoolean("audio_passthrough", false)
                 .putInt("resize_mode", 0).putFloat("resize_scale", 1f).remove("color_consistency_v1").commit()
@@ -152,7 +152,7 @@ class AndroidQualityPlaybackTest {
         assertFalse("Unlock the device before checking video output",
             (context.getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager).isKeyguardLocked)
         val preferences = context.getSharedPreferences("gsy_settings", Context.MODE_PRIVATE)
-        val keys = setOf("playback_engine", "playback_speed", "picture_settings_v1", "picture_selected_preset_v1",
+        val keys = setOf("playback_engine", "playback_speed", "picture_settings_v1",
             "picture_plezy_default_migrated_v1", "resize_mode", "resize_scale", "subtitle_vertical",
             "audio_passthrough", "continuous_playback", "color_consistency_v1")
         val previous = keys.associateWith { preferences.all[it] }
@@ -171,7 +171,7 @@ class AndroidQualityPlaybackTest {
                 clip.outputStream().use { target -> source.copyTo(target) }
             }
             preferences.edit().putString("playback_engine", engine).putFloat("playback_speed", 1f)
-                .putString("picture_settings_v1", encodePictureSettings(initial)).remove("picture_selected_preset_v1")
+                .putString("picture_settings_v1", encodePictureSettings(initial))
                 .putBoolean("picture_plezy_default_migrated_v1", true)
                 .putInt("resize_mode", 0).putFloat("resize_scale", 1f)
                 .putBoolean("subtitle_vertical", false).putBoolean("audio_passthrough", false)

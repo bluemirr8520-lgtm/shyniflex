@@ -94,7 +94,7 @@ class ExoPicturePerformanceTest {
                     settings.edit().putString("playback_engine", "exo").putFloat("playback_speed", 1f)
                         .putInt("resize_mode", 0).putFloat("resize_scale", 1f).putBoolean("continuous_playback", false)
                         .putString("picture_settings_v1", encodePictureSettings(case.picture))
-                        .remove("picture_selected_preset_v1").commit()
+                        .commit()
                     sessions.save(fixture.origin, "picture-performance-synthetic", "합성 성능 검사")
                     val result = try { measure(context, fixture, case) } finally { sessions.clear(fixture.origin) }
                     result.put("label", label).put("case", case.id).put("assetSha256", sha256(bytes))

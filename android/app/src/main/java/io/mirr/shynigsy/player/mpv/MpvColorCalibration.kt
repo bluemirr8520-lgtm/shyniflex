@@ -1,7 +1,6 @@
 package io.mirr.shynigsy.player.mpv
 
 import io.mirr.shynigsy.player.DeviceColorCalibration
-import io.mirr.shynigsy.player.PictureSettings
 import io.mirr.shynigsy.player.deviceColorMatrix
 
 private val calibratedSdrTransfers = setOf("bt.1886", "bt.709", "srgb", "gamma1.8", "gamma2.0",
@@ -26,10 +25,6 @@ internal fun effectiveMpvDeviceColor(profile: DeviceColorCalibration, eligible: 
     protectedContent: Boolean, property: (String) -> String?): DeviceColorCalibration =
     if (mpvColorMatchingSupportNote(eligible, protectedContent, property) == null) profile.normalized()
     else DeviceColorCalibration()
-
-/** SDR-only preferences must not make an otherwise neutral HDR source leave direct output. */
-internal fun mpvDirectHdrPictureNeutral(settings: PictureSettings): Boolean =
-    settings.copy(sharpness = 0, libraryShaderId = null, deviceColor = DeviceColorCalibration(), colorMatching = false).isNeutral
 
 /** Generated only when the manually stored device profile changes, never for analysis samples. */
 internal fun mpvDeviceColorShaderSource(profile: DeviceColorCalibration): String {
