@@ -5,6 +5,7 @@ import io.mirr.shynigsy.player.PictureSettings
 import io.mirr.shynigsy.player.BALANCED_SDR_GLSL
 import io.mirr.shynigsy.player.LIGHT_SPATIAL_GLSL
 import io.mirr.shynigsy.player.SpatialLoadMode
+import io.mirr.shynigsy.player.HdrMidtones
 import io.mirr.shynigsy.player.SHARPNESS_GLSL
 import io.mirr.shynigsy.player.SHARPNESS_RANGE
 import io.mirr.shynigsy.player.DeviceColorCalibration
@@ -38,7 +39,7 @@ internal fun mpvShaderFailure(message: String): MpvShaderFailure? = when {
 
 private val sdrTransfers = setOf("bt.1886", "bt.709", "srgb", "gamma1.8", "gamma2.0", "gamma2.2", "gamma2.4", "gamma2.6", "gamma2.8", "prophoto")
 
-/** HDR retains mpv's normal color processing, without app-authored picture corrections. */
+/** HDR never uses the SDR controls. HDR10 has its own output-verified midtone pass. */
 internal fun mpvHdrVideo(property: (String) -> String?): Boolean =
     property("video-params/gamma") in setOf("pq", "hlg") ||
         property("video-params/colormatrix") == "dolbyvision"
@@ -166,7 +167,14 @@ internal class MpvShaderChain(
     private val noiseUnavailable: () -> Unit = {},
     private val deviceColorUnavailable: () -> Unit = {},
     private val worker: ExecutorService = Executors.newSingleThreadExecutor(),
+    private val midtonesUnavailable: () -> Unit = {},
 ) {
+    private var midtones: File? = null
+    private var midtoneProfile: HdrMidtones.Profile? = null
+    private var midtonePending: Future<*>? = null
+    private var midtoneGeneration = 0L
+    val hdrMidtonesRequested: Boolean get() = !closed && midtoneProfile != null
+    val activeHdrMidtones: Boolean get() = !closed && midtones != null
     private var installedLibraryGeneration = 0L
     private var library: List<File> = emptyList()
     private var tone: File? = null
@@ -344,8 +352,34 @@ internal class MpvShaderChain(
             (requested.isNeutral || (deviceColor != null && !omitDeviceColor))
     }
 
+    /** The PQ hook is exclusive. A surface or source change invalidates any late worker reply. */
+    fun setHdrMidtones(profile: HdrMidtones.Profile?) {
+        if (closed || profile == midtoneProfile) return
+        midtoneProfile = profile
+        val ticket = ++midtoneGeneration
+        midtonePending?.cancel(true)
+        midtones = null
+        apply()
+        if (profile == null) return
+        midtonePending = worker.submit {
+            val file = try {
+                extracted.getOrPut("pq:${profile.gainPercent}") {
+                    store(mpvMidtoneSource(profile).toByteArray(Charsets.UTF_8))
+                }
+            } catch (_: IOException) { null }
+            post {
+                if (!closed && ticket == midtoneGeneration) {
+                    midtones = file
+                    apply()
+                    if (file == null) midtonesUnavailable()
+                }
+            }
+        }
+    }
+
     private fun apply() {
-        val paths = (if (omitSpatial) emptyList() else listOfNotNull(spatial)) + library +
+        val paths = if (midtoneProfile != null) listOfNotNull(midtones) else
+            (if (omitSpatial) emptyList() else listOfNotNull(spatial)) + library +
             (if (omitTone) emptyList() else listOfNotNull(tone)) +
             (if (omitDeviceColor) emptyList() else listOfNotNull(deviceColor))
         if (applied != paths) {
@@ -363,6 +397,7 @@ internal class MpvShaderChain(
         tonePending?.cancel(true)
         spatialPending?.cancel(true)
         deviceColorPending?.cancel(true)
+        midtonePending?.cancel(true)
         worker.shutdownNow()
     }
 
@@ -372,7 +407,11 @@ internal class MpvShaderChain(
         if (ticket == 0L || !renderingGeneration.compareAndSet(ticket, 0)) return
         post {
             val id = requested
-            if (!closed && appliedRevision == ticket && generation == installedLibraryGeneration) {
+            if (!closed && appliedRevision == ticket && midtones != null) {
+                midtones = null
+                apply()
+                midtonesUnavailable()
+            } else if (!closed && appliedRevision == ticket && generation == installedLibraryGeneration) {
                 if (failure == MpvShaderFailure.TEXTURE_ALLOCATION && library.isNotEmpty() && id != null) {
                     library = emptyList()
                     apply()

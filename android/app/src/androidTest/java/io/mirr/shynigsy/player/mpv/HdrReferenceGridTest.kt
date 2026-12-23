@@ -117,6 +117,7 @@ class HdrReferenceGridTest {
                         scenario.onActivity { activity ->
                             player = if (mode == "exo") ExoPlayer.Builder(activity).build()
                                 else MpvPlayer(activity, preferSoftwareDecode = mode == "software").apply {
+                                    allowHdrMidtones = false // Keep this transport comparison uncorrected.
                                     nativeSubtitleVisibility = false
                                     if (mode == "candidate") setVideoLayout(true, false, 1f)
                                 }
@@ -217,6 +218,7 @@ class HdrReferenceGridTest {
                                 view.player = null
                                 mpv.release()
                                 mpv = MpvPlayer(activity).apply {
+                                    allowHdrMidtones = false
                                     volume = 0f; nativeSubtitleVisibility = false
                                     setVideoLayout(true, false, 1f)
                                 }

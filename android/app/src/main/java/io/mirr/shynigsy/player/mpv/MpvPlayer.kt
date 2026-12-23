@@ -42,6 +42,7 @@ import io.mirr.shynigsy.player.BundledShaderCatalog
 import io.mirr.shynigsy.player.PictureSettings
 import io.mirr.shynigsy.player.SpatialLoadMode
 import io.mirr.shynigsy.player.SpatialLoadPolicy
+import io.mirr.shynigsy.player.HdrMidtones
 import io.mirr.shynigsy.player.mpvSelectedEmbeddedTextMatches
 import io.mirr.shynigsy.player.LiveSubripHandoff
 import io.mirr.shynigsy.player.selectedLiveSubrip
@@ -132,6 +133,7 @@ class MpvPlayer(
         unavailable = { onLibraryShaderUnavailable?.invoke(it) },
         noiseUnavailable = { onDarkNoiseUnavailable?.invoke() },
         deviceColorUnavailable = { onDeviceColorUnavailable?.invoke() },
+        midtonesUnavailable = ::rejectMidtones,
     )
     private val shaderLogObserver = object : MPVLib.LogObserver {
         override fun logMessage(prefix: String, level: Int, text: String) {
@@ -147,6 +149,11 @@ class MpvPlayer(
     private var holder: SurfaceHolder? = null
     private var texture: TextureView? = null
     private var surfaceAttached = false
+    internal var allowHdrMidtones = true
+    internal val activeHdrMidtones get() = shaderChain.activeHdrMidtones
+    private var midtonesRejected = false
+    private val hdrDropGuard = MpvHdrDropGuard()
+    private val hdrDisplayListener = MpvHdrDisplayListener(app, main, ::onHdrDisplayChanged)
     private val onDirectLayout = View.OnLayoutChangeListener { view, l, t, r, b, oldL, oldT, oldR, oldB ->
         if (output === view && alive && !released && loaded && wantsDirectHostFit &&
             (r - l != oldR - oldL || b - t != oldB - oldT)) updateHdrOutput()
@@ -169,7 +176,11 @@ class MpvPlayer(
         } else if (alive && !released && surfaceAttached && hdrOutput.active &&
             (MPVLib.getPropertyString("current-vo") != "gpu" ||
                 MPVLib.getPropertyBoolean("vo-configured") != true)) {
+            clearMidtones()
             hdrOutput.fallback(true)
+            rejectMidtones()
+        } else if (alive && !released && surfaceAttached && hdrOutput.active && !midtonesRejected) {
+            if (mpvMidtoneOutput(MPVLib::getPropertyString)) updateHdrOutput() else rejectMidtones()
         }
     }
     private var ownedSurface: Surface? = null
@@ -194,6 +205,7 @@ class MpvPlayer(
             // MPV's keep-open EOF flag is authoritative; position alone is not.
             if (reconcileNativeEof()) invalidateState()
             if (status == Player.STATE_ENDED || recoverStalledHdrOutput()) return
+            if (activeHdrMidtones && !midtonesRejected) monitorHdrDrops()
             updateRebufferWait()
             // Covers routing-policy changes that do not add/remove a device.
             if (audioPassthroughRequested) refreshAudioPassthrough()
@@ -375,6 +387,8 @@ class MpvPlayer(
         resetRebufferWait()
         stopRequested = true
         MPVLib.command(arrayOf("stop"))
+        midtonesRejected = false
+        clearMidtones()
         main.removeCallbacks(verifyHdrWindow)
         leaveDirectHdr(surfaceAttached)
         directHdr.newSource()
@@ -401,6 +415,7 @@ class MpvPlayer(
         rewriteConversionSource()
         val media = item?.localConfiguration ?: return done()
         loadGeneration++
+        clearMidtones()
         hdrTransition.cancel()
         main.removeCallbacks(verifyHdrWindow)
         leaveDirectHdr(surfaceAttached)
@@ -439,6 +454,7 @@ class MpvPlayer(
     }
 
     override fun handleSetPlayWhenReady(playWhenReady: Boolean): ListenableFuture<*> {
+        if (!playWhenReady) hdrDropGuard.reset()
         positionMs = currentPositionValue(); positionUpdatedAt = SystemClock.elapsedRealtime()
         requestedPlay = playWhenReady
         playReason = Player.PLAY_WHEN_READY_CHANGE_REASON_USER_REQUEST
@@ -453,6 +469,7 @@ class MpvPlayer(
     }
 
     override fun handleSeek(mediaItemIndex: Int, positionMs: Long, seekCommand: Int): ListenableFuture<*> {
+        hdrDropGuard.reset()
         val requested = positionMs.takeUnless { it == C.TIME_UNSET }?.coerceAtLeast(0) ?: 0
         val target = hlsTimeline?.clamp(requested) ?: conversionTimeline?.clamp(requested) ?: requested
         // A foreign quality/auth/navigation handoff owns this player. Ask before
@@ -545,6 +562,7 @@ class MpvPlayer(
 
     override fun handleStop(): ListenableFuture<*> {
         loadGeneration++
+        clearMidtones()
         main.removeCallbacks(eofCheck); eofState.reset()
         positionMs = currentPositionValue(); pendingStartMs = positionMs
         stopRequested = true; loaded = false; loading = false; status = Player.STATE_IDLE
@@ -558,6 +576,7 @@ class MpvPlayer(
     override fun handleRelease(): ListenableFuture<*> {
         if (released) return done()
         released = true
+        hdrDisplayListener.observe(null)
         audioOutputMonitor.close()
         shaderChain.close()
         onLibraryShaderUnavailable = null
@@ -830,6 +849,7 @@ class MpvPlayer(
         when (property) {
             "pause" -> {
                 positionMs = currentPositionValue(); positionUpdatedAt = SystemClock.elapsedRealtime(); nativePaused = value
+                if (value) hdrDropGuard.reset()
                 if (value) reconcileNativeEof()
                 else updateHdrOutput()
             }
@@ -1011,6 +1031,7 @@ class MpvPlayer(
     private fun applyLibraryShader() {
         val eligible = loaded && surfaceAttached && item?.localConfiguration?.drmConfiguration == null &&
             !mpvHdrVideo(MPVLib::getPropertyString)
+        if (!loaded || !surfaceAttached || eligible || item?.localConfiguration?.drmConfiguration != null) clearMidtones()
         val requested = configuredPictureSettings.libraryShaderId.takeIf { eligible }
         val id = effectivePlezyShader(requested, MPVLib::getPropertyString)
         val size = if (id == null) ShaderFrameSize(0, 0, 0, 0) else ShaderFrameSize(
@@ -1057,6 +1078,7 @@ class MpvPlayer(
     }
 
     private fun setShaderPaths(paths: List<File>) {
+        if (activeHdrMidtones) hdrDropGuard.reset(SystemClock.elapsedRealtime())
         // Only GPU errors are needed for shader fallback. Keep streams, demuxers and all other logs disabled.
         val shadersEnabled = paths.isNotEmpty()
         MPVLib.setPropertyString("msg-level", if (shadersEnabled) "all=no,vo/gpu=error" else "all=no")
@@ -1120,6 +1142,14 @@ class MpvPlayer(
         // credentials and play intent. A later movie can negotiate HDR again.
         android.util.Log.w("ShyniflexPlayback", "stage=hdr_restart_recovery engine=mpv")
         pendingStartMs = resumeMs
+        if (hdrOutput.active && !midtonesRejected && !directHdr.active && allowHdrMidtones) {
+            // The new GPU path stalled. Preserve one chance for the embedded
+            // hardware path, but never apply the midtone shader to this source again.
+            midtonesRejected = true
+            clearMidtones()
+            hdrOutput.fallback(surfaceAttached)
+            hdrTransition.newSource()
+        }
         leaveDirectHdr(surfaceAttached, failed = true)
         hdrOutput.reset(surfaceAttached)
         handlePrepare()
@@ -1128,6 +1158,10 @@ class MpvPlayer(
     }
 
     private fun updateHdrOutput() {
+        // A decoder can report new metadata during a seek. Do not keep a PQ
+        // transform installed until PLAYBACK_RESTART on an incompatible frame.
+        if (shaderChain.hdrMidtonesRequested && (!loaded || stopRequested || !surfaceAttached ||
+                item?.localConfiguration?.drmConfiguration != null || !supportsMidtoneVideo())) clearMidtones()
         if (!loaded || !surfaceAttached || stopRequested || !seekable || isServerConverted ||
             hdrTransition.rejected || item?.localConfiguration?.drmConfiguration != null) return
         // video-params, track-list and surface changes arrive during the initial
@@ -1141,7 +1175,13 @@ class MpvPlayer(
         val view = output as? SurfaceView ?: return
         val gamma = MPVLib.getPropertyString("video-params/gamma")
         val primaries = MPVLib.getPropertyString("video-params/primaries")
-        // SDR controls never apply to HDR, so they cannot veto direct output.
+        // An existing direct display path stays stable. Prefer a PQ GPU surface
+        // only when both the stream and display support the single-pass lift.
+        if (!directHdr.active && tryMidtones(view)) {
+            setDirectHostFit(false)
+            return
+        }
+        clearMidtones()
         val layoutAllowed = configuredVideoLayout == Triple(true, false, 1f)
         if (!layoutAllowed) leaveDirectHdr(true)
         if (gamma.isNullOrBlank() || (gamma == "pq" && primaries.isNullOrBlank())) return
@@ -1180,6 +1220,74 @@ class MpvPlayer(
         }
     }
 
+    private fun monitorHdrDrops() {
+        if (!hdrOutput.active || !surfaceAttached || !requestedPlay || nativePaused || focusSuppressed ||
+            !readiness.ready || status != Player.STATE_READY || failure != null) {
+            hdrDropGuard.reset()
+            return
+        }
+        val now = SystemClock.elapsedRealtime()
+        if (!hdrDropGuard.due(now)) return
+        if (MPVLib.getPropertyBoolean("seeking") == true) {
+            hdrDropGuard.reset()
+            return
+        }
+        if (hdrDropGuard.observe(now, spatialDroppedFrames(),
+                MPVLib.getPropertyDouble("container-fps"), playback.speed)) rejectMidtones()
+    }
+
+    private fun clearMidtones() {
+        hdrDropGuard.reset()
+        hdrDisplayListener.observe(null)
+        shaderChain.setHdrMidtones(null)
+    }
+
+    private fun supportsMidtoneVideo(): Boolean = mpvMidtoneVideo(
+        allowHdrMidtones && !midtonesRejected && playbackProfile.hardwareDecoder != "no",
+        playbackProfile.hardwareCodecs, MPVLib::getPropertyString)
+
+    private fun rejectMidtones() {
+        midtonesRejected = true
+        clearMidtones()
+        if (alive && !released && surfaceAttached) updateHdrOutput()
+    }
+
+    private fun onHdrDisplayChanged() {
+        if (!alive || released || !surfaceAttached) return
+        val display = (output as? SurfaceView)?.display
+        if (HdrMidtones.forDisplay(display) == null) {
+            clearMidtones()
+            hdrTransition.cancel()
+            main.removeCallbacks(verifyHdrWindow)
+            hdrOutput.reset(true)
+        }
+        updateHdrOutput()
+    }
+
+    /** Never replace the decoder. The output hook can only run with a verified
+     * HDR10 GPU window. Failed or unavailable windows retain the ordinary route. */
+    private fun tryMidtones(view: SurfaceView): Boolean {
+        if (!view.holder.surface.isValid || !supportsMidtoneVideo()) return false
+        val display = view.display ?: return false
+        val profile = HdrMidtones.forDisplay(display) ?: return false
+        val format = try { MpvHdrDisplay.format(display) } catch (_: RuntimeException) { null } ?: return false
+        val wasActive = hdrOutput.active
+        hdrOutput.update("pq", "bt.2020", { format }, true)
+        if (!hdrOutput.active) return false
+        if (!wasActive) {
+            hdrTransition.begin(positionMs)
+            main.removeCallbacks(verifyHdrWindow)
+            main.postDelayed(verifyHdrWindow, 3_000)
+        }
+        hdrDisplayListener.observe(display)
+        if (mpvMidtoneOutput(MPVLib::getPropertyString)) {
+            shaderChain.setHdrMidtones(profile)
+        } else {
+            shaderChain.setHdrMidtones(null)
+        }
+        return true
+    }
+
     private fun attach(surface: Surface) {
         if (!alive || !surface.isValid) return
         MPVLib.attachSurface(surface); surfaceAttached = true
@@ -1192,6 +1300,7 @@ class MpvPlayer(
         restorePausedDirectSurface()
     }
     private fun detach() {
+        clearMidtones()
         hdrTransition.cancel()
         if (alive && surfaceAttached) {
             leaveDirectHdr(false)
@@ -1246,6 +1355,7 @@ class MpvPlayer(
         positionUpdatedAt = SystemClock.elapsedRealtime()
     }
     private fun updatePlaybackReadiness() {
+        if (!readiness.ready) hdrDropGuard.reset()
         if (!loaded || stopRequested || failure != null || status == Player.STATE_ENDED || status == Player.STATE_IDLE) return
         status = if (readiness.ready) Player.STATE_READY else Player.STATE_BUFFERING
         loading = !readiness.ready

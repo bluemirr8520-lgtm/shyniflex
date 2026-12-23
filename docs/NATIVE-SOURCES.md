@@ -1,10 +1,10 @@
 # 네이티브 대응 소스
 
-shyniflex 1.0.159 버전은 1.0.74부터 사용한 공식 mpv-android **2026-09-17**의 ARM64·ARMv7·x86_64 소스를 바탕으로 Plezy의 Android EGL PQ 패치를 적용해 빌드한 MPV 및 FFmpeg 라이브러리를 사용합니다. JNI와 C++ 런타임은 공식 APK에서 가져옵니다. 전체 대응 소스는 APK와 함께 제공하는 `shyniflex-corresponding-source.zip`이며, 그 안의 `app-source.zip`이 해당 빌드의 앱 소스입니다.
+shyniflex 1.0.160 버전은 1.0.74부터 사용한 공식 mpv-android **2026-09-17**의 ARM64·ARMv7·x86_64 소스를 바탕으로 Plezy의 Android EGL PQ 패치를 적용해 빌드한 MPV 및 FFmpeg 라이브러리를 사용합니다. JNI와 C++ 런타임은 공식 APK에서 가져옵니다. 전체 대응 소스는 APK와 함께 제공하는 `shyniflex-corresponding-source.zip`이며, 그 안의 `app-source.zip`이 해당 빌드의 앱 소스입니다.
 
-- [통합 APK](https://github.com/bluemirr8520-lgtm/shyniflex/releases/tag/v1.0.159-renewed)
-- [전체 대응 소스 ZIP](https://github.com/bluemirr8520-lgtm/shyniflex/releases/download/v1.0.159-renewed/shyniflex-corresponding-source.zip)
-- [앱 소스 태그 v1.0.159-renewed](https://github.com/bluemirr8520-lgtm/shyniflex/tree/v1.0.159-renewed)
+- [통합 APK](https://github.com/bluemirr8520-lgtm/shyniflex/releases/tag/v1.0.160-renewed)
+- [전체 대응 소스 ZIP](https://github.com/bluemirr8520-lgtm/shyniflex/releases/download/v1.0.160-renewed/shyniflex-corresponding-source.zip)
+- [앱 소스 태그 v1.0.160-renewed](https://github.com/bluemirr8520-lgtm/shyniflex/tree/v1.0.160-renewed)
 
 이 배포의 통합 APK와 대응 소스 ZIP은 세 CPU의 네이티브 런타임과 전체 네이티브 소스를 함께 제공합니다.
 
@@ -12,7 +12,7 @@ shyniflex 1.0.159 버전은 1.0.74부터 사용한 공식 mpv-android **2026-09-
 
 `app-source.zip`은 해당 릴리스의 앱 소스입니다. `source-archives/`에는 원본 mpv-android 래퍼·빌드 스크립트와 주요 네이티브 의존성 14개, 하위 모듈 7개의 소스를 보관합니다. `native-source-manifest.json`에 각 아카이브의 출처·정확한 버전 또는 커밋·SHA-256·복원 위치를 기록하고, 원본 라이선스와 고지를 보존합니다. `jvm-source-jars/`에는 실제 런타임 Maven 의존성의 정확한 소스 JAR과 버전·해시 명세를 제공합니다. AndroidX Media3 ExoPlayer와 실제로 포함된 관련 모듈의 소스도 포함합니다. 코드가 없는 충돌 방지용 Guava JAR 1개는 빈 아티팩트임을 검증해 명세에 기록했습니다. QR 코드 생성용 `com.google.zxing:core:3.5.4`의 소스 JAR과 Apache-2.0 고지도 포함합니다. 서명키와 계정·서버 자료는 포함하지 않습니다.
 
-1.0.98은 SDR 영상의 ExoPlayer 직접 보정을 위해 `androidx.media3:media3-effect:1.10.1`을 포함합니다. 함께 사용되는 `androidx.concurrent:concurrent-futures:1.2.0`과 `org.jetbrains.kotlinx:kotlinx-coroutines-guava:1.10.2`의 소스도 제공하며, 이전 `concurrent-futures:1.1.0` 소스는 현재 묶음에서 교체합니다. `jvm-source-manifest.json`에 정확한 버전·공식 Maven 출처·크기·SHA-256을 기록하고 `jvm-source-additions-1.0.98.json`에 공식 체크섬과 대조한 추가 소스 정보를 보존합니다. HDR·Dolby Vision 보정에는 기존 MPV 경로를 사용합니다. 네이티브 명세의 1.0.74 표기는 그대로 사용하는 네이티브 런타임의 기준 배포입니다.
+1.0.98은 SDR 영상의 ExoPlayer 직접 보정을 위해 `androidx.media3:media3-effect:1.10.1`을 포함합니다. 함께 사용되는 `androidx.concurrent:concurrent-futures:1.2.0`과 `org.jetbrains.kotlinx:kotlinx-coroutines-guava:1.10.2`의 소스도 제공하며, 이전 `concurrent-futures:1.1.0` 소스는 현재 묶음에서 교체합니다. `jvm-source-manifest.json`에 정확한 버전·공식 Maven 출처·크기·SHA-256을 기록하고 `jvm-source-additions-1.0.98.json`에 공식 체크섬과 대조한 추가 소스 정보를 보존합니다. 네이티브 명세의 1.0.74 표기는 그대로 사용하는 네이티브 런타임의 기준 배포입니다.
 
 상위 저장소의 ZIP에는 Git 하위 모듈의 실제 내용이 포함되지 않습니다. 그래서 FreeType의 dlg와 libplacebo의 glad·Jinja·MarkupSafe·fast_float·Vulkan-Headers·Nuklear를 각각의 고정 커밋으로 함께 제공합니다. Vulkan과 데모가 비활성화된 구성에서도 원본 재귀 체크아웃을 복원할 수 있도록 전체 하위 모듈을 보존합니다.
 
