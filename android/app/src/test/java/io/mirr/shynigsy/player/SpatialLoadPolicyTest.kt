@@ -30,6 +30,18 @@ class SpatialLoadPolicyTest {
     }
 
     private val policy = SpatialLoadPolicy(SpatialCapacity.STANDARD)
+
+    @Test fun mpvFirstHookAlreadyMatchesPlaybackBudget() {
+        for ((width, height) in listOf(1920 to 1080, 3840 to 2160)) {
+            val expected = if (width == 3840) LIGHT else FULL
+            assertEquals(expected, policy.initialMode(width, height, 24.0, 1f))
+            policy.observe(0, width, height, 24.0, 1f, 0)
+            assertEquals(expected, policy.mode)
+            assertEquals(expected, policy.initialMode(width, height, null, 1f))
+        }
+        assertEquals(LIGHT, policy.initialMode(1920, 1080, 30.0, 2f))
+        assertEquals(LIGHT, policy.mode)
+    }
     private fun sample(seconds: Int, dropped: Long?, scale: Int = 1): SpatialLoadMode {
         policy.observe(seconds * 1000L, 1920 * scale, 1080 * scale, 30.0, 1f, dropped)
         return policy.mode

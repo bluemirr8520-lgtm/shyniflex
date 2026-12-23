@@ -43,6 +43,7 @@ import io.mirr.shynigsy.player.selectedLiveSubrip
 import io.mirr.shynigsy.player.subtitles.ManualSubtitleCue
 import io.mirr.shynigsy.player.PictureSettings
 import io.mirr.shynigsy.player.SpatialLoadMode
+import io.mirr.shynigsy.player.SpatialLoadPolicy
 import io.mirr.shynigsy.player.mpvSelectedEmbeddedTextMatches
 import java.io.File
 import java.util.Locale
@@ -107,6 +108,7 @@ class MpvPlayer(
     private var video = VideoSize.UNKNOWN
     private var decodedSdrVideo: MpvSpatialVideo? = null
     private var spatialMode = SpatialLoadMode.FULL
+    private val startupBudget by lazy { SpatialLoadPolicy.forDevice(app) }
     private var tracks = Tracks.EMPTY
     private var nativeTracks = emptyList<MpvNativeTrack>()
     private var cues = CueGroup.EMPTY_TIME_ZERO
@@ -789,6 +791,8 @@ class MpvPlayer(
             MPVLib.MpvEvent.MPV_EVENT_START_FILE -> {
                 if (!isExpectedNativeSource()) return@dispatchNative
                 startObserved = true; loaded = false; nativeFirstFrameSeen = false; loading = true; status = Player.STATE_BUFFERING
+                decodedSdrVideo = null
+                spatialMode = SpatialLoadMode.FULL
                 applyPictureSettings()
                 readiness.reset(); clearCues()
             }
@@ -798,7 +802,6 @@ class MpvPlayer(
                 if (!isExpectedNativeSource()) return@dispatchNative
                 loaded = true
                 configuredVideoLayout?.let { setVideoLayout(it.first, it.second, it.third) }
-                applyPictureSettings()
                 durationMs = sourceDuration(MPVLib.getPropertyDouble("duration"))
                 seekable = if (isServerConverted) durationMs > 0 else MPVLib.getPropertyBoolean("seekable") == true
                 nativePaused = MPVLib.getPropertyBoolean("pause") ?: (!requestedPlay || focusSuppressed)
@@ -806,6 +809,7 @@ class MpvPlayer(
                 updatePlaybackReadiness()
                 synchronizeNativePosition()
                 refreshTracks(); applyTrackPreferences(selection); updateVideoSize()
+                applyPictureSettings()
                 MPVLib.setPropertyDouble("sub-delay", subtitleDelaySeconds)
                 MPVLib.setPropertyBoolean("sub-visibility", nativeSubtitleVisibility)
                 setText(MPVLib.getPropertyString("sub-text").orEmpty())
@@ -953,6 +957,12 @@ class MpvPlayer(
     }
 
     private fun applySpatialEffects(eligible: Boolean) {
+        // Select the first hook before MPV compiles it. Switching immediately after
+        // the first frame can stall UHD playback on the SHIELD.
+        if (eligible && !nativeFirstFrameSeen && configuredPictureSettings.hasSpatialEffects) {
+            val video = decodedSdrVideo ?: return
+            spatialMode = startupBudget.initialMode(video.width, video.height, video.fps, playback.speed)
+        }
         if (!eligible || spatialMode == SpatialLoadMode.BYPASS) {
             shaderChain.setSpatialEffects(0, mode = SpatialLoadMode.BYPASS)
             return
