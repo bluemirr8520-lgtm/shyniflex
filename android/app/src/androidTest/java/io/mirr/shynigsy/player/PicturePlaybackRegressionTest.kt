@@ -72,7 +72,7 @@ class PicturePlaybackRegressionTest {
             }
         }
 
-    @Test fun firstBrightPresetEnablesVisibleExoEffectsAndPreservesPausedPlayback() = withFixture { fixture, settings ->
+    @Test fun firstManualCorrectionEnablesVisibleExoEffectsAndPreservesPausedPlayback() = withFixture { fixture, settings ->
         launch(fixture).use { scenario ->
             awaitVisibleAndPause(scenario, useExo = true)
             assertRenderedColor(scenario)
@@ -84,14 +84,9 @@ class PicturePlaybackRegressionTest {
                 oldPosition = oldPlayer.currentPosition
                 assertFalse(oldPlayer.playWhenReady)
                 assertEquals(SPEED, oldPlayer.playbackParameters.speed, 0.001f)
-                NativePlayerActivity::class.java.getDeclaredMethod("showPictureSettings")
-                    .apply { isAccessible = true }.invoke(activity)
-                val dialog = field<PictureSettingsDialog>(activity, "pictureDialog").dialog
-                assertTrue(dialog.window!!.decorView.findViewWithTag<View>("picture-presets").performClick())
-                assertTrue(dialog.window!!.decorView.findViewWithTag<View>("picture-lg-lg_bright_room").performClick())
-                assertTrue(dialog.window!!.decorView.findViewWithTag<View>("picture-close").performClick())
             }
-            waitFor(scenario, "The first preset must prepare a corrected Exo renderer with visible video") { activity ->
+            adjustPicture(scenario, PictureSettings(), BRIGHT)
+            waitFor(scenario, "The first manual adjustment must prepare a corrected Exo renderer with visible video") { activity ->
                 val active = field<Player?>(activity, "player")
                 active is ExoPlayer && active !== oldPlayer && active.playbackState == Player.STATE_READY &&
                     field<Boolean>(activity, "playbackFirstFrameReported") && field<Boolean>(activity, "exoValidated")
@@ -103,7 +98,7 @@ class PicturePlaybackRegressionTest {
                 assertTrue("The source position must survive engine replacement", abs(active.currentPosition - oldPosition) < 800)
                 assertEquals(SPEED, active.playbackParameters.speed, 0.001f)
                 assertEquals("exo", settings.getString("playback_engine", null))
-                assertEquals(BRIGHT, PicturePresetStore(settings).readCurrent())
+                assertEquals(BRIGHT, PictureSettingsStore(settings).readCurrent())
                 assertEquals(PART, field<PlaybackSpec>(activity, "spec").partId)
                 assertEquals(BRIGHT, field<PictureSettings>(activity, "pictureSettings"))
             }
@@ -111,7 +106,7 @@ class PicturePlaybackRegressionTest {
                 it.coloredSamples > 15 && it.meanLuma > originalFrame.meanLuma + 3
             }
             scenario.onActivity { field<Player>(it, "player").play() }
-            waitFor(scenario, "Playback must continue from the preserved position after applying the preset") {
+            waitFor(scenario, "Playback must continue from the preserved position after picture adjustment") {
                 val active = field<Player>(it, "player")
                 active is ExoPlayer && active.isPlaying && active.currentPosition >= oldPosition + 150
             }
@@ -138,12 +133,12 @@ class PicturePlaybackRegressionTest {
                 assertTrue(abs(active.currentPosition - position) < 800)
                 assertEquals(SPEED, active.playbackParameters.speed, .001f)
                 assertEquals(BRIGHT, field<PictureSettings>(activity, "pictureSettings"))
-                assertEquals(BRIGHT, PicturePresetStore(settings).readCurrent())
+                assertEquals(BRIGHT, PictureSettingsStore(settings).readCurrent())
             }
             assertRenderedColor(scenario)
         }
         // A newly opened neutral source must use the unchanged saved engine preference.
-        PicturePresetStore(settings).writeCurrent(PictureSettings())
+        PictureSettingsStore(settings).writeCurrent(PictureSettings())
         launch(fixture).use { scenario ->
             awaitVisibleAndPause(scenario, useExo = true)
             scenario.onActivity { activity ->
@@ -156,8 +151,7 @@ class PicturePlaybackRegressionTest {
     }
 
     @Test @SdkSuppress(minSdkVersion = 29)
-    fun engineMenuImmediatelySwitchesBothWaysAndKeepsPositionPauseSpeedAndSavedPresets() = withFixture(BRIGHT) { fixture, settings ->
-        val preset = PicturePresetStore(settings).save("엔진 전환 검사", BRIGHT)
+    fun engineMenuImmediatelySwitchesBothWaysAndKeepsPositionPauseSpeedAndSavedAdjustments() = withFixture(BRIGHT) { fixture, settings ->
         settings.edit().putString("playback_engine", "mpv").commit()
         launch(fixture).use { scenario ->
             awaitVisibleAndPause(scenario, useExo = false)
@@ -180,8 +174,7 @@ class PicturePlaybackRegressionTest {
                 assertEquals("exo", settings.getString("playback_engine", null))
                 assertEquals(PlaybackEnginePreference.EXO, field<PlaybackEnginePreference>(activity, "enginePreferenceForContent"))
                 assertEquals(BRIGHT, field<PictureSettings>(activity, "pictureSettings"))
-                assertEquals(BRIGHT, PicturePresetStore(settings).readCurrent())
-                assertEquals("An explicit Exo selection must retain named custom presets", listOf(preset), PicturePresetStore(settings).list())
+                assertEquals(BRIGHT, PictureSettingsStore(settings).readCurrent())
                 pausedPosition = active.currentPosition
                 previous = active
             }
@@ -196,16 +189,15 @@ class PicturePlaybackRegressionTest {
                 assertEquals(SPEED, active.playbackParameters.speed, 0.001f)
                 assertEquals("mpv", settings.getString("playback_engine", null))
                 assertEquals(PlaybackEnginePreference.MPV, field<PlaybackEnginePreference>(activity, "enginePreferenceForContent"))
-                assertEquals(listOf(preset), PicturePresetStore(settings).list())
                 assertEquals(BRIGHT, field<PictureSettings>(activity, "pictureSettings"))
-                assertEquals(BRIGHT, PicturePresetStore(settings).readCurrent())
+                assertEquals(BRIGHT, PictureSettingsStore(settings).readCurrent())
                 assertPictureProperties(BRIGHT)
             }
             assertRenderedColor(scenario)
         }
     }
 
-    @Test fun livePlezyPresetLoadsItsOrderedHooksAndClearsWithoutRestartingPlayback() = withFixture(BRIGHT) { fixture, settings ->
+    @Test fun liveShaderLoadsItsOrderedHooksAndClearsWithoutRestartingPlayback() = withFixture(BRIGHT) { fixture, settings ->
         settings.edit().putString("playback_engine", "mpv").commit()
         launch(fixture).use { scenario ->
             awaitVisibleAndPause(scenario, useExo = false)
@@ -215,7 +207,7 @@ class PicturePlaybackRegressionTest {
                 original = field<MpvPlayer>(activity, "player")
                 original.setPictureSettings(selected)
             }
-            waitFor(scenario, "The renderer must load the complete Plezy preset in order") { activity ->
+            waitFor(scenario, "The renderer must load the complete shader in order") { activity ->
                 val assets = requireNotNull(BundledShaderCatalog.from(activity).find(selected.libraryShaderId)).assetPaths
                 val paths = MPVLib.getPropertyString("glsl-shaders").orEmpty().split(':')
                 if (paths.size != assets.size || paths.any { it.isBlank() }) return@waitFor false
@@ -226,7 +218,7 @@ class PicturePlaybackRegressionTest {
                 true
             }
             scenario.onActivity { original.setPictureSettings(BRIGHT) }
-            waitFor(scenario, "Disabling the preset must keep color correction on the same paused player") { activity ->
+            waitFor(scenario, "Disabling the shader must keep color correction on the same paused player") { activity ->
                 if (!MPVLib.getPropertyString("glsl-shaders").isNullOrEmpty()) return@waitFor false
                 assertSame(original, field<Player>(activity, "player"))
                 assertFalse(original.playWhenReady)
@@ -250,11 +242,10 @@ class PicturePlaybackRegressionTest {
 
     @Test fun pausedExoColorUpdatesKeepRendererAndNeutralRestoresDirectOutput() =
         withFixture(assetName = "picture-static-h264.mp4") { fixture, settings ->
-        val store = PicturePresetStore(settings)
-        val neutral = store.save("원본 픽셀 검사", PictureSettings())
-        val brightness = store.save("밝기 픽셀 검사", PictureSettings(brightness = 30))
-        val contrast = store.save("대비 픽셀 검사", PictureSettings(contrast = -35))
-        val saturation = store.save("채도 픽셀 검사", PictureSettings(saturation = -100))
+        val neutral = PictureSettings()
+        val brightness = PictureSettings(brightness = 30)
+        val contrast = PictureSettings(contrast = -35)
+        val saturation = PictureSettings(saturation = -100)
         launch(fixture, withCaption = true).use { scenario ->
             awaitVisibleAndPause(scenario, useExo = true)
             awaitSyntheticCaption(scenario)
@@ -264,24 +255,24 @@ class PicturePlaybackRegressionTest {
             val originalPosition = pictureState(scenario).position
             assertTrue(original.meanChroma > 20)
             assertTrue(original.lumaDeviation > 20)
-            fun applyPreset(preset: PicturePreset, replaced: Boolean) {
+            fun applyPicture(expected: PictureSettings, replaced: Boolean) {
                 val before = pictureState(scenario)
-                selectPicturePreset(scenario, preset)
-                awaitPictureTransition(scenario, before, preset.settings, replaced, settings)
+                adjustPicture(scenario, PictureSettingsStore(settings).readCurrent(), expected)
+                awaitPictureTransition(scenario, before, expected, replaced, settings)
             }
-            applyPreset(brightness, replaced = true)
+            applyPicture(brightness, replaced = true)
             awaitFrame(scenario, "Brightness must visibly increase paused luminance") {
                 it.coloredSamples > 15 && it.meanLuma > original.meanLuma + 8
             }
-            applyPreset(contrast, replaced = false)
+            applyPicture(contrast, replaced = false)
             awaitFrame(scenario, "Contrast must update the same paused renderer") {
                 it.coloredSamples > 15 && it.lumaDeviation < original.lumaDeviation * .85
             }
-            applyPreset(saturation, replaced = false)
+            applyPicture(saturation, replaced = false)
             awaitFrame(scenario, "Saturation must update the same paused renderer") {
                 it.coloredSamples > 15 && it.meanChroma < 6
             }
-            applyPreset(neutral, replaced = true)
+            applyPicture(neutral, replaced = true)
             var lastDifference = Double.NaN
             try {
                 awaitFrame(scenario, "Direct output must restore the same original paused pixels") {
@@ -293,8 +284,8 @@ class PicturePlaybackRegressionTest {
                     "restoredPosition=${pictureState(scenario).position}; meanDifference=$lastDifference; ${error.message}", error)
             }
             // Repeat the boundary: a previously removed graph must be re-creatable.
-            applyPreset(brightness, replaced = true)
-            applyPreset(neutral, replaced = true)
+            applyPicture(brightness, replaced = true)
+            applyPicture(neutral, replaced = true)
             assertRenderedColor(scenario)
         }
     }
@@ -401,7 +392,7 @@ class PicturePlaybackRegressionTest {
                     assertNull(originalPlayer.playerError)
                     assertEquals(SPEED, originalPlayer.playbackParameters.speed, .001f)
                     assertEquals(BRIGHT, field<PictureSettings>(activity, "pictureSettings"))
-                    assertEquals(BRIGHT, PicturePresetStore(settings).readCurrent())
+                    assertEquals(BRIGHT, PictureSettingsStore(settings).readCurrent())
                 }
             }
 
@@ -462,7 +453,7 @@ class PicturePlaybackRegressionTest {
                 if (!before.playing) assertTrue("Paused position must survive graph changes", abs(active.currentPosition - before.position) < if (replaced) 800 else 150)
                 else assertTrue("Playing position must not reset", active.currentPosition >= before.position - 250)
                 assertEquals(expected, field<PictureSettings>(activity, "pictureSettings"))
-                assertEquals(expected, PicturePresetStore(settings).readCurrent())
+                assertEquals(expected, PictureSettingsStore(settings).readCurrent())
                 assertEquals(before.subtitlesEnabled, field<Boolean>(activity, "subtitlesEnabled"))
                 assertEquals(before.external, field<Int?>(activity, "externalSubtitleId"))
                 assertEquals(before.local, field<String?>(activity, "localSubtitleActiveId"))
@@ -495,20 +486,24 @@ class PicturePlaybackRegressionTest {
         }
     }
 
-    private fun selectPicturePreset(scenario: ActivityScenario<NativePlayerActivity>, preset: PicturePreset) {
-        scenario.onActivity { activity ->
-            NativePlayerActivity::class.java.getDeclaredMethod("showPictureSettings")
-                .apply { isAccessible = true }.invoke(activity)
-            val dialog = field<PictureSettingsDialog>(activity, "pictureDialog").dialog
-            fun click(tag: String) {
-                val view = requireNotNull(dialog.window!!.decorView.findViewWithTag<View>(tag)) { "Missing picture action: $tag" }
-                assertTrue("Picture action must be enabled: $tag", view.performClick())
-            }
-            click("picture-presets")
-            click("picture-custom-${preset.id}")
-            click("picture-apply")
-            click("picture-close")
+    private fun adjustPicture(scenario: ActivityScenario<NativePlayerActivity>, from: PictureSettings, to: PictureSettings) {
+        if (to == PictureSettings()) {
+            pictureActions(scenario, "picture-optimized-default")
+            return
         }
+        // Apply the new correction before clearing the old one so color-only
+        // changes never cross the neutral renderer boundary between clicks.
+        val tags = mutableListOf<String>()
+        fun move(channel: String, start: Int, target: Int) {
+            val step = if (target > start) "plus" else "minus"
+            repeat(abs(target - start)) { tags += "picture-$channel-$step" }
+        }
+        for (clear in listOf(false, true)) {
+            if ((to.brightness == 0) == clear) move("brightness", from.brightness, to.brightness)
+            if ((to.contrast == 0) == clear) move("contrast", from.contrast, to.contrast)
+            if ((to.saturation == 0) == clear) move("saturation", from.saturation, to.saturation)
+        }
+        pictureActions(scenario, *tags.toTypedArray())
     }
 
     private fun selectEngine(scenario: ActivityScenario<NativePlayerActivity>, preference: PlaybackEnginePreference) {
@@ -671,7 +666,7 @@ class PicturePlaybackRegressionTest {
         assertTrue(NetworkSecurityPolicy.getInstance().isCleartextTrafficPermitted("127.0.0.1"))
         val settings = context.getSharedPreferences("gsy_settings", Context.MODE_PRIVATE)
         val keys = setOf("playback_engine", "playback_speed", "resize_mode", "resize_scale", "subtitle_vertical",
-            "picture_settings_v1", "picture_presets_v1", "picture_selected_preset_v1", "picture_plezy_default_migrated_v1")
+            "picture_settings_v1", "picture_plezy_default_migrated_v1")
         val previous = keys.associateWith { settings.all[it] }
         val encrypted = context.getSharedPreferences("encrypted_sessions", Context.MODE_PRIVATE)
         val previousServer = encrypted.getString("last_server", null)
@@ -680,8 +675,8 @@ class PicturePlaybackRegressionTest {
             try {
                 settings.edit().putString("playback_engine", "exo").putFloat("playback_speed", SPEED)
                     .putInt("resize_mode", 0).putFloat("resize_scale", 1f).putBoolean("subtitle_vertical", false)
-                    .putString("picture_settings_v1", encodePictureSettings(initial)).remove("picture_presets_v1")
-                    .remove("picture_selected_preset_v1").putBoolean("picture_plezy_default_migrated_v1", true).commit()
+                    .putString("picture_settings_v1", encodePictureSettings(initial))
+                    .putBoolean("picture_plezy_default_migrated_v1", true).commit()
                 sessions.save(fixture.origin, "picture-synthetic-token", "합성 보정 검사")
                 action(fixture, settings)
                 fixture.assertHealthy()

@@ -203,7 +203,7 @@ class SuspendPlaybackLifecycleTest {
         assertFalse("Unlock the test device", (context.getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager).isKeyguardLocked)
         assertTrue(NetworkSecurityPolicy.getInstance().isCleartextTrafficPermitted("127.0.0.1"))
         val preferences = context.getSharedPreferences("gsy_settings", Context.MODE_PRIVATE)
-        val keys = setOf("playback_engine", "playback_speed", "picture_settings_v1", "picture_selected_preset_v1",
+        val keys = setOf("playback_engine", "playback_speed", "picture_settings_v1",
             "picture_plezy_default_migrated_v1", "subtitle_vertical", "continuous_playback", "audio_passthrough",
             "color_consistency_v1")
         val previous = keys.associateWith { preferences.all[it] }
@@ -217,7 +217,7 @@ class SuspendPlaybackLifecycleTest {
         Fixture(clip.readBytes()).use { fixture ->
             try {
                 preferences.edit().putString("playback_engine", engine).putFloat("playback_speed", 1.25f)
-                    .putString("picture_settings_v1", encodePictureSettings(PictureSettings())).remove("picture_selected_preset_v1")
+                    .putString("picture_settings_v1", encodePictureSettings(PictureSettings()))
                     .putBoolean("picture_plezy_default_migrated_v1", true).putBoolean("subtitle_vertical", false)
                     .putBoolean("continuous_playback", false).putBoolean("audio_passthrough", false)
                     .remove("color_consistency_v1").commit()

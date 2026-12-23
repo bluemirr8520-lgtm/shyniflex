@@ -6,9 +6,9 @@ import org.junit.Test
 
 class ColorConsistencyTest {
     @Test fun defaultsKeepTheOriginalPipelineAndNeverWriteOtherPreferences() {
-        val preferences = PicturePresetStoreTest.MemoryPreferences()
+        val preferences = PictureSettingsStoreTest.MemoryPreferences()
         preferences.edit().putString("picture_settings_v1", "existing picture settings")
-            .putString("picture_presets_v1", "existing presets").putString("account", "unchanged").apply()
+            .putString("account", "unchanged").apply()
         val previous = HashMap(preferences.all)
         val store = ColorConsistencyStore(preferences)
         assertEquals(ColorConsistencySettings(), store.read())
@@ -26,7 +26,7 @@ class ColorConsistencyTest {
     @Test fun rangesAreBoundedAndInvalidStorageCannotEnableCorrection() {
         val extreme = DeviceColorCalibration(Int.MAX_VALUE, Int.MIN_VALUE, 100, -100, 100)
         assertEquals(DeviceColorCalibration(10, -10, 20, -20, 20), extreme.normalized())
-        val preferences = PicturePresetStoreTest.MemoryPreferences()
+        val preferences = PictureSettingsStoreTest.MemoryPreferences()
         val store = ColorConsistencyStore(preferences)
         store.write(ColorConsistencySettings(20, true, extreme))
         assertEquals(ColorConsistencySettings(2, true, extreme.normalized()), store.read())
@@ -75,7 +75,7 @@ class ColorConsistencyTest {
         assertNull(invertColorMatrix(FloatArray(3)))
     }
 
-    @Test fun matchingInstallsOneLiveColorMatrixBeforeItsAdjustmentAndNeverLeaksIntoPresets() {
+    @Test fun matchingInstallsOneLiveColorMatrixBeforeItsAdjustmentAndKeepsManualSettingsIndependent() {
         val original = PictureSettings(brightness = 4, contrast = -3, saturation = 2)
         val active = original.copy(colorMatching = true, deviceColor = DeviceColorCalibration(temperature = 10))
         val pipeline = ExoPicturePipeline(active, exoPictureGraphPlan(active))
@@ -89,14 +89,10 @@ class ColorConsistencyTest {
         assertSame(effect, pipeline.effects.single())
         assertEquals(ExoPictureGraphPlan.COLOR, exoPictureGraphPlan(PictureSettings(colorMatching = true)))
         assertArrayEquals(identityColorMatrix(), exoPictureColorMatrix(PictureSettings(colorMatching = true)), 0f)
-        assertEquals(original.colorsOnly(), active.colorsOnly())
         assertEquals(original, decodePictureSettings(encodePictureSettings(active)))
-        val preferences = PicturePresetStoreTest.MemoryPreferences()
-        val store = PicturePresetStore(preferences)
-        val saved = store.save("화면 보기", active)
-        assertEquals(original, saved.settings)
+        val preferences = PictureSettingsStoreTest.MemoryPreferences()
+        val store = PictureSettingsStore(preferences)
         store.writeCurrent(active)
-        assertTrue(store.selectAppliedPreset(saved.id, active))
-        assertEquals(saved, store.currentPreset(active))
+        assertEquals(original, store.readCurrent())
     }
 }

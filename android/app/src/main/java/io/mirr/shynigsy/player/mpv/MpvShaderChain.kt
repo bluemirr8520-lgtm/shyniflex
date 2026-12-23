@@ -3,11 +3,11 @@ package io.mirr.shynigsy.player.mpv
 import io.mirr.shynigsy.player.RED_TONE_RANGE
 import io.mirr.shynigsy.player.PictureSettings
 import io.mirr.shynigsy.player.BALANCED_SDR_GLSL
+import io.mirr.shynigsy.player.LIGHT_SPATIAL_GLSL
+import io.mirr.shynigsy.player.SpatialLoadMode
 import io.mirr.shynigsy.player.SHARPNESS_GLSL
 import io.mirr.shynigsy.player.SHARPNESS_RANGE
 import io.mirr.shynigsy.player.DeviceColorCalibration
-import io.mirr.shynigsy.player.AndroidQualityMode
-import io.mirr.shynigsy.player.HdrPictureSettings
 import io.mirr.shynigsy.player.androidQualityMode
 import java.io.File
 import java.io.IOException
@@ -38,7 +38,7 @@ internal fun mpvShaderFailure(message: String): MpvShaderFailure? = when {
 
 private val sdrTransfers = setOf("bt.1886", "bt.709", "srgb", "gamma1.8", "gamma2.0", "gamma2.2", "gamma2.4", "gamma2.6", "gamma2.8", "prophoto")
 
-/** HDR must never inherit an SDR preset, shader or automatic color adjustment. */
+/** HDR retains mpv's normal color processing, without app-authored picture corrections. */
 internal fun mpvHdrVideo(property: (String) -> String?): Boolean =
     property("video-params/gamma") in setOf("pq", "hlg") ||
         property("video-params/colormatrix") == "dolbyvision"
@@ -76,6 +76,23 @@ internal fun mpvSdrSharpness(requested: Int, eligible: Boolean, property: (Strin
 internal fun deferMpvSharpness(previous: PictureSettings, next: PictureSettings, nowMs: Long, deadlineMs: Long): Boolean =
     nowMs < deadlineMs && previous.sharpness > 0 && next.sharpness > 0 &&
         next.sharpness != previous.sharpness && next == previous.copy(sharpness = next.sharpness)
+
+/** One horizontal three-sample pass, independent of the library shader and colour hooks. */
+private fun lightSpatialSource(level: Int, sharpness: Int): String {
+    val noise = when (level) { 2 -> "0.7"; 1 -> "0.4"; else -> "0.0" }
+    return """//!HOOK MAIN
+        |//!BIND HOOKED
+        |//!DESC SDR lightweight spatial filtering
+        |$LIGHT_SPATIAL_GLSL
+        |vec4 hook() {
+        |    vec4 c = HOOKED_tex(HOOKED_pos);
+        |    vec3 left = HOOKED_texOff(vec2(-1.0, 0.0)).rgb;
+        |    vec3 right = HOOKED_texOff(vec2(1.0, 0.0)).rgb;
+        |    vec3 filtered = lightSpatialSdr(c.rgb, left, right, $noise, $sharpness.0 / ${SHARPNESS_RANGE.last}.0);
+        |    return vec4(filtered, c.a);
+        |}
+    """.trimMargin()
+}
 
 /** Generate a single MAIN pass. Sharing the five samples keeps sharpening independent of
  * the optional upscaler without needing another full-frame texture when denoising. */
@@ -148,9 +165,6 @@ internal class MpvShaderChain(
     private val unavailable: (String) -> Unit,
     private val noiseUnavailable: () -> Unit = {},
     private val deviceColorUnavailable: () -> Unit = {},
-    private val hdrSaturationUnavailable: () -> Unit = {},
-    private val hdrShaderUnavailable: (String) -> Unit = {},
-    private val hdrSpatialUnavailable: () -> Unit = {},
     private val worker: ExecutorService = Executors.newSingleThreadExecutor(),
 ) {
     private var installedLibraryGeneration = 0L
@@ -158,14 +172,11 @@ internal class MpvShaderChain(
     private var tone: File? = null
     private var spatial: File? = null
     private var spatialKey: String? = null
-    private var hdrSpatial = false
-    private var spatialShaderId: String? = null
     private var spatialGeneration = 0L
     private var spatialPending: Future<*>? = null
     private var omitSpatial = false
     private var deviceColor: File? = null
     private var deviceColorValue = DeviceColorCalibration()
-    private var hdrSaturation = 0
     private var deviceColorGeneration = 0L
     private var deviceColorPending: Future<*>? = null
     private var omitDeviceColor = false
@@ -174,7 +185,6 @@ internal class MpvShaderChain(
     private var omitTone = false
     private var applied: List<File> = emptyList()
     private var requested: String? = null
-    private var hdrLibrary = false
     private var generation = 0L
     private var appliedRevision = 0L
     private val renderingGeneration = AtomicLong()
@@ -203,34 +213,19 @@ internal class MpvShaderChain(
         }
     }
 
-    /** Only the bounded geometric upscaler is shared with SDR. Fold HDR detail and
-     * debanding into the denoise/sharpness pass, ahead of any output resizing. */
-    fun setHdrEffects(settings: HdrPictureSettings, rgbSaturation: Int) {
-        val value = settings.normalized().takeIf { it.active } ?: HdrPictureSettings()
-        val mode = androidQualityMode(value.libraryShaderId)
-        val upscale = mode == AndroidQualityMode.UPSCALE
-        select(value.libraryShaderId.takeIf { upscale }, hdr = true)
-        setRedTone(0)
-        setSpatialEffects(value.darkNoise, sharpness = value.sharpness, hdr = true,
-            shaderId = value.libraryShaderId.takeIf { mode != null && !upscale })
-        setDeviceColor(DeviceColorCalibration(), if (value.active) rgbSaturation else 0)
-    }
-
-    fun select(id: String?, hdr: Boolean = false) {
-        if (closed || requested == id && hdr == hdrLibrary) return
-        val changedDomain = hdrLibrary != hdr
-        hdrLibrary = hdr
+    fun select(id: String?) {
+        if (closed || requested == id) return
         requested = id
         omitTone = false
         omitSpatial = false
         val request = ++generation
         pending?.cancel(true)
-        if (id == null || changedDomain) {
+        if (id == null) {
             library = emptyList()
             installedLibraryGeneration = request
             apply()
+            return
         }
-        if (id == null) return
         // Keep the installed chain playing until its entire replacement is ready.
         pending = worker.submit {
             val files = try {
@@ -248,14 +243,10 @@ internal class MpvShaderChain(
                     library = files
                     installedLibraryGeneration = request
                     apply()
-                    if (files.isEmpty()) reportLibraryFailure(id)
+                    if (files.isEmpty()) unavailable(id)
                 }
             }
         }
-    }
-
-    private fun reportLibraryFailure(id: String) {
-        if (hdrLibrary) hdrShaderUnavailable(id) else unavailable(id)
     }
 
     fun setRedTone(value: Int) {
@@ -282,99 +273,74 @@ internal class MpvShaderChain(
     }
 
     fun setSpatialEffects(darkNoise: Int, balanced: Boolean = false, sharpness: Int = 0,
-        hdr: Boolean = false, shaderId: String? = null) {
+        mode: SpatialLoadMode = SpatialLoadMode.FULL) {
         val level = darkNoise.coerceIn(0, 2)
         val detail = sharpness.coerceIn(SHARPNESS_RANGE)
-        val key = if (level == 0 && !balanced && detail == 0 && shaderId == null) null
-            else "spatial:$hdr:$level:$balanced:$detail:$shaderId"
+        val fullBalance = balanced && mode == SpatialLoadMode.FULL
+        val key = if (mode == SpatialLoadMode.BYPASS || level == 0 && !fullBalance && detail == 0) null
+            else "spatial:$mode:$level:$fullBalance:$detail"
         if (closed || key == spatialKey) return
-        val changedDomain = hdrSpatial != hdr
-        hdrSpatial = hdr
         spatialKey = key
         val ticket = ++spatialGeneration
         spatialPending?.cancel(true)
-        // Off or a change between HDR and SDR must clear immediately. For a strength change,
+        // Off/HDR must clear immediately. For a strength change, replace in one step so
         // the screen never flashes an unfiltered frame while the worker prepares the hook.
-        if (key == null || changedDomain) {
+        if (key == null) {
             spatial = null
-            spatialShaderId = null
             omitSpatial = false
             apply()
+            return
         }
-        if (key == null) return
         spatialPending = worker.submit {
             val file = try {
                 extracted.getOrPut(key) {
-                    val source = if (hdr) mpvHdrSpatialShaderSource(level, detail, shaderId)
-                        else spatialShaderSource(level, balanced, detail)
+                    val source = if (mode == SpatialLoadMode.LIGHT) lightSpatialSource(level, detail)
+                        else spatialShaderSource(level, fullBalance, detail)
                     store(source.toByteArray(Charsets.UTF_8))
                 }
-            } catch (_: Exception) { null }
+            } catch (_: IOException) { null }
             post {
                 if (!closed && ticket == spatialGeneration) {
                     spatial = file
-                    spatialShaderId = shaderId
                     omitSpatial = false
                     apply()
-                    if (file == null) reportSpatialFailure()
+                    if (file == null) noiseUnavailable()
                 }
             }
         }
     }
 
-    private fun reportSpatialFailure() {
-        val id = spatialShaderId
-        when {
-            !hdrSpatial -> noiseUnavailable()
-            id != null -> hdrShaderUnavailable(id)
-            else -> hdrSpatialUnavailable()
-        }
-    }
-
-    /** The two color hooks are mutually exclusive. Switching sources cancels any
-     * outstanding work, so an old HDR hook cannot appear over an SDR frame. */
-    fun setDeviceColor(value: DeviceColorCalibration, hdrRgbSaturation: Int = 0) {
-        val amount = hdrRgbSaturation.coerceIn(-100, 100)
-        val requested = if (amount != 0) DeviceColorCalibration() else value.normalized()
-        if (closed || requested == deviceColorValue && amount == hdrSaturation) return
-        val replacingHdr = amount != 0 && hdrSaturation != 0
-        hdrSaturation = amount
+    /** The final OUTPUT hook is static between manual profile changes; auto matching uses native EQ. */
+    fun setDeviceColor(value: DeviceColorCalibration) {
+        val requested = value.normalized()
+        if (closed || requested == deviceColorValue) return
         deviceColorValue = requested
         val ticket = ++deviceColorGeneration
         omitDeviceColor = false
         deviceColorPending?.cancel(true)
-        if (!replacingHdr) {
-            deviceColor = null
-            apply()
-        }
-        if (requested.isNeutral && amount == 0) return
+        deviceColor = null
+        apply()
+        if (requested.isNeutral) return
         deviceColorPending = worker.submit {
             val file = try {
-                val key = if (amount == 0) "device-color:$requested" else "hdr-saturation:$amount"
-                extracted.getOrPut(key) {
-                    val source = if (amount == 0) mpvDeviceColorShaderSource(requested)
-                        else mpvHdrSaturationShaderSource(amount)
-                    store(source.toByteArray(Charsets.UTF_8))
+                extracted.getOrPut("device-color:$requested") {
+                    store(mpvDeviceColorShaderSource(requested).toByteArray(Charsets.UTF_8))
                 }
             } catch (_: Exception) { null }
             post {
                 if (!closed && ticket == deviceColorGeneration && requested == deviceColorValue) {
                     deviceColor = file
                     apply()
-                    if (file == null) reportColorFailure()
+                    if (file == null) deviceColorUnavailable()
                 }
             }
         }
     }
 
-    private fun reportColorFailure() {
-        if (hdrSaturation != 0) hdrSaturationUnavailable() else deviceColorUnavailable()
-    }
-
     /** Frame analysis waits until the exact manual transform used for inversion is installed. */
     fun deviceColorReady(value: DeviceColorCalibration): Boolean {
         val requested = value.normalized()
-        return !closed && hdrSaturation == 0 && requested == deviceColorValue &&
+        return !closed && requested == deviceColorValue &&
             (requested.isNeutral || (deviceColor != null && !omitDeviceColor))
     }
 
@@ -410,12 +376,12 @@ internal class MpvShaderChain(
                 if (failure == MpvShaderFailure.TEXTURE_ALLOCATION && library.isNotEmpty() && id != null) {
                     library = emptyList()
                     apply()
-                    reportLibraryFailure(id)
+                    unavailable(id)
                 } else if (!omitDeviceColor && deviceColor != null) {
                     // A GPU error must leave usable video, not retry the same calibration each frame.
                     omitDeviceColor = true
                     apply()
-                    reportColorFailure()
+                    deviceColorUnavailable()
                 } else if (!omitTone && tone != null) {
                     // An anonymous native error can belong to either hook. Retry the library alone
                     // before reporting a bad preset, including when only the SDR balance failed.
@@ -424,18 +390,14 @@ internal class MpvShaderChain(
                 } else if (!omitSpatial && spatial != null) {
                     omitSpatial = true
                     omitTone = false
-                    // Keep the rejected HDR key until the user changes spatial
-                    // settings or playback resets. Resizing or removing the
-                    // upscaler must not reinstall a known failing hook.
-                    if (hdrSpatial) spatial = null
                     apply()
-                    reportSpatialFailure()
+                    noiseUnavailable()
                 } else if (library.isNotEmpty() && id != null) {
                     library = emptyList()
                     omitTone = false
                     omitSpatial = false
                     apply()
-                    reportLibraryFailure(id)
+                    unavailable(id)
                 }
             }
         }

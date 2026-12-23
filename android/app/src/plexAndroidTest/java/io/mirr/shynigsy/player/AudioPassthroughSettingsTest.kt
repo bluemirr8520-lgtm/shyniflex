@@ -43,7 +43,7 @@ class AudioPassthroughSettingsTest {
             (context.getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager).isKeyguardLocked)
         val settings = context.getSharedPreferences("gsy_settings", Context.MODE_PRIVATE)
         val keys = setOf("audio_passthrough", "playback_engine", "playback_speed", "picture_settings_v1",
-            "picture_selected_preset_v1", "resize_mode", "resize_scale", "subtitle_vertical")
+            "resize_mode", "resize_scale", "subtitle_vertical")
         val previousSettings = keys.associateWith { settings.all[it] }
         val encrypted = context.getSharedPreferences("encrypted_sessions", Context.MODE_PRIVATE)
         val server = "https://audio-passthrough-test.invalid"
@@ -54,7 +54,7 @@ class AudioPassthroughSettingsTest {
         try {
             settings.edit().remove("audio_passthrough").putString("playback_engine", engine)
                 .putFloat("playback_speed", 1f).putString("picture_settings_v1", encodePictureSettings(PictureSettings()))
-                .remove("picture_selected_preset_v1").putInt("resize_mode", 0).putFloat("resize_scale", 1f)
+                .putInt("resize_mode", 0).putFloat("resize_scale", 1f)
                 .putBoolean("subtitle_vertical", false).commit()
             instrumentation.context.assets.open("media3/gesture-av.mp4").use { source ->
                 clip.outputStream().use { source.copyTo(it) }

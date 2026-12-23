@@ -199,12 +199,9 @@ class NativePlayerActivity : AppCompatActivity() {
     private var resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
     private var resizeScale = 1f
     private var resizeNotice: Toast? = null
-    private val pictureStore by lazy { PicturePresetStore(getSharedPreferences("gsy_settings", MODE_PRIVATE)) }
-    private val hdrPictureStore by lazy { HdrPictureStore(this) }
-    private val tvFrameRate = TvFrameRateMatch()
-    private val tvSettings by lazy { getSharedPreferences("gsy_settings", MODE_PRIVATE) }
-    private var frameRateDialog: AlertDialog? = null
+    private val pictureStore by lazy { PictureSettingsStore(getSharedPreferences("gsy_settings", MODE_PRIVATE)) }
     private var pictureSettings = PictureSettings()
+    private var spatialLoad: SpatialLoadPolicy? = null
     private val colorStore by lazy { ColorConsistencyStore(getSharedPreferences("gsy_settings", MODE_PRIVATE)) }
     private var colorSettings = ColorConsistencySettings()
     private var colorDialog: ColorConsistencyDialog? = null
@@ -432,8 +429,8 @@ class NativePlayerActivity : AppCompatActivity() {
             pip?.refresh()
             ensureSpoilerPlaybackReauthentication()
             val active = player
-            if (television) updateTvFrameRate(active)
             if (active != null) samplePlaybackDiagnostics(active)
+            if (active != null && pictureSettings.hasSpatialEffects) updateSpatialLoad(active)
             syncColorMatching()
             exoNetworkRecoveryPolicy.observePlayback(SystemClock.elapsedRealtime(), active?.currentPosition ?: 0,
                 active is ExoPlayer && playbackFirstFrameReported && active.isPlaying &&
@@ -1400,6 +1397,7 @@ class NativePlayerActivity : AppCompatActivity() {
                 val mediaSource = if (subripSeek == null) DefaultMediaSourceFactory(data)
                     else DefaultMediaSourceFactory(data, subripSeek.extractors())
                 ExoPlayer.Builder(this).apply {
+                    setVideoChangeFrameRateStrategy(C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_OFF)
                     val passthrough = attemptingExoPassthrough
                     setRenderersFactory(if (picturePlan != ExoPictureGraphPlan.NONE)
                         ExoPictureRenderersFactory(this@NativePlayerActivity, passthrough, nativeSubtitleOffsetMs)
@@ -1495,32 +1493,13 @@ class NativePlayerActivity : AppCompatActivity() {
         applyNativeSubtitleOffset()
         playerTransportSpec = spec
         if (created is MpvPlayer) {
-            created.setHdrPictureSettings(hdrPictureStore.read())
             created.onLibraryShaderUnavailable = { id ->
                 if (player === created && pictureSettings.libraryShaderId == id) {
                     pictureSettings = pictureSettings.copy(libraryShaderId = null)
                     pictureStore.writeCurrent(pictureSettings)
                     created.setPictureSettings(renderPictureSettings())
-                    pictureDialog?.takeUnless { it.editingHdr }?.refreshShaderSelection()
+                    pictureDialog?.refreshShaderSelection()
                     toast("이 기기에서 셰이더를 적용할 수 없어 셰이더 모음을 껐습니다.")
-                }
-            }
-            created.onHdrSaturationUnavailable = {
-                if (player === created) toast("이 기기의 HDR 출력에서는 채도 조절을 적용할 수 없습니다.")
-            }
-            created.onHdrShaderUnavailable = { id ->
-                if (player === created && !exiting && !isDestroyed) {
-                    val hdr = hdrPictureStore.read()
-                    if (hdr.enabled && hdr.libraryShaderId == id) {
-                        applyHdrPicture(created, hdr.copy(libraryShaderId = null))
-                        pictureDialog?.takeIf { it.editingHdr }?.refreshShaderSelection()
-                        toast("이 기기에서 적용할 수 없어 HDR 셰이더를 껐습니다.")
-                    }
-                }
-            }
-            created.onHdrSpatialUnavailable = {
-                if (player === created && !exiting && !isDestroyed) {
-                    toast("이 영상에서는 HDR 선명도 보정과 노이즈 감소를 일시 중단합니다.")
                 }
             }
             created.onDeviceColorUnavailable = {
@@ -1622,7 +1601,10 @@ class NativePlayerActivity : AppCompatActivity() {
                     if (state == Player.STATE_ENDED) needsForegroundReconnect = true
                     return
                 }
-                if (state != Player.STATE_READY) exoNetworkRecoveryPolicy.interrupted()
+                if (state != Player.STATE_READY) {
+                    exoNetworkRecoveryPolicy.interrupted()
+                    spatialLoad?.interrupt()
+                }
                 if (state == Player.STATE_READY) {
                     if (created is ExoPlayer) {
                         if (liveSubripIdentity != null) bindLiveSubrip(created, created.currentTracks)
@@ -1666,6 +1648,7 @@ class NativePlayerActivity : AppCompatActivity() {
             }
             override fun onIsPlayingChanged(isPlaying: Boolean) {
                 if (player !== created) return
+                if (!isPlaying) spatialLoad?.interrupt()
                 if (mpvProbePending) return
                 if (isPlaying && !playbackFirstPlayReported) {
                     playbackFirstPlayReported = true
@@ -1757,6 +1740,7 @@ class NativePlayerActivity : AppCompatActivity() {
                         " elapsed_ms=${(SystemClock.elapsedRealtime() - diagnosticStartedAt).coerceAtLeast(0)}")
                 }
                 playbackFirstFrameReported = true
+                if (pictureSettings.hasSpatialEffects) updateSpatialLoad(created, force = true)
                 captureOriginalChapterCredits(created)
                 finishReplacementAfterFirstFrame(created)
                 pip?.refresh()
@@ -1766,6 +1750,7 @@ class NativePlayerActivity : AppCompatActivity() {
                 if (player === created && reason == Player.DISCONTINUITY_REASON_SEEK) stopColorSampler()
                 if (player !== created) return
                 if (reason == Player.DISCONTINUITY_REASON_SEEK) {
+                    spatialLoad?.interrupt()
                     exoNetworkRecoveryPolicy.interrupted()
                     cancelPendingExoNetworkRecovery(showFailure = true)
                     completionGate().seek(newPosition.positionMs)
@@ -2161,6 +2146,47 @@ class NativePlayerActivity : AppCompatActivity() {
         cinemaColorScheme(androidx.compose.ui.graphics.Color(appearance.backgroundArgb), appearance.style)
     }
 
+    private fun updateSpatialLoad(active: Player, force: Boolean = false) {
+        val playing = visible && playbackFirstFrameReported && active.isPlaying && !refreshing &&
+            !navigationLoading && !conversionLoading && !gestures.isSeekGestureActive &&
+            !isExoEmbeddedSeekPending(active)
+        if (!playing) {
+            spatialLoad?.interrupt()
+            if (!force) return
+        }
+        val now = SystemClock.elapsedRealtime()
+        val previous = spatialLoad?.mode ?: SpatialLoadMode.FULL
+        if (pictureSettings.hasSpatialEffects) {
+            val policy = spatialLoad ?: SpatialLoadPolicy.forDevice(this).also { spatialLoad = it }
+            if (!force && !policy.due(now)) return
+            val speed = active.playbackParameters.speed
+            when (active) {
+                is MpvPlayer -> {
+                    val video = active.spatialVideo()
+                    policy.observe(now, video?.width ?: 0, video?.height ?: 0, video?.fps, speed,
+                        if (playing && video != null) active.spatialDroppedFrames() else null)
+                }
+                is ExoPlayer -> {
+                    val video = active.videoFormat?.takeIf {
+                        exoPictureOwner === active && exoNoiseEffect != null && exoPictureUnsupportedReason(it) == null
+                    }
+                    val drops = if (playing && video != null)
+                        active.videoDecoderCounters?.apply { ensureUpdated() }?.droppedBufferCount?.toLong() else null
+                    policy.observe(now, video?.width ?: 0, video?.height ?: 0, video?.frameRate?.toDouble(), speed, drops)
+                }
+                else -> return
+            }
+        } else {
+            spatialLoad = null
+        }
+        val mode = spatialLoad?.mode ?: SpatialLoadMode.FULL
+        if (force || mode != previous) {
+            if (active is MpvPlayer) active.setSpatialLoadMode(mode)
+            if (active is ExoPlayer && exoPictureOwner === active) exoNoiseEffect?.setSpatialLoadMode(mode)
+            pictureDialog?.refreshSupportNote()
+        }
+    }
+
     /** Sparse numeric-only local logs. Private playback is never sampled into logcat. */
     private fun samplePlaybackDiagnostics(active: Player) {
         val now = SystemClock.elapsedRealtime()
@@ -2303,7 +2329,6 @@ class NativePlayerActivity : AppCompatActivity() {
             when (index) {
                 -1 -> {
                     addRow("영상 보정", pictureSettingsLabel()) { showPictureSettings() }
-                    if (television && player is MpvPlayer) addRow("주사율 자동 맞춤", frameRateLabel()) { showFrameRateChoice() }
                     addRow("색감 균일화", colorSettingsLabel()) { showColorConsistency() }
                     addRow("어학 학습", if (studyRepeat.range != null) "반복 중" else "문장 · 구간 반복 · 동시 자막") { showLanguageStudy() }
                     addRow("배속", speedLabel()) { showSpeed() }
@@ -2346,7 +2371,6 @@ class NativePlayerActivity : AppCompatActivity() {
                 }
                 1 -> {
                     addRow("영상 보정", pictureSettingsLabel()) { showPictureSettings() }
-                    if (television && player is MpvPlayer) addRow("주사율 자동 맞춤", frameRateLabel()) { showFrameRateChoice() }
                     addRow("색감 균일화", colorSettingsLabel()) { showColorConsistency() }
                     addRow(conversionMenuTitle, conversionLabel()) { showConversion() }
                     addRow("화면 크기", resizeLabel()) {
@@ -4011,53 +4035,11 @@ class NativePlayerActivity : AppCompatActivity() {
         sampler.start()
     }
 
-    private fun frameRateEnabled() = tvSettings.getBoolean("mpv_match_tv_refresh", false)
-
-    private fun updateTvFrameRate(active: Player?) {
-        tvFrameRate.update(window, active,
-            television && frameRateEnabled() && !isInMultiWindowMode && !isInPictureInPictureMode,
-            playbackFirstFrameReported && !mpvProbePending && !refreshing && !navigationLoading && !conversionLoading)
-    }
-
-    private fun frameRateLabel(): String {
-        if (!frameRateEnabled()) return "끔"
-        return tvFrameRate.matchedHz?.let { hz ->
-            "자동 · " + String.format(Locale.US, "%.3f", hz).trimEnd('0').trimEnd('.') + " Hz"
-        } ?: "자동"
-    }
-
-    private fun showFrameRateChoice() {
-        if (!television || exiting || isFinishing || isDestroyed) return
-        frameRateDialog?.dismiss()
-        val dialog = AlertDialog.Builder(this)
-            .setTitle("주사율 자동 맞춤")
-            .setMessage("MPV 재생 중에만 같은 해상도에서 영상에 맞는 주사율로 전환합니다. 전환할 때 화면이 잠깐 꺼질 수 있습니다.")
-            .setPositiveButton(if (frameRateEnabled()) "끄기" else "켜기") { _, _ ->
-                if (exiting || isDestroyed || player !is MpvPlayer) return@setPositiveButton
-                tvSettings.edit().putBoolean("mpv_match_tv_refresh", !frameRateEnabled()).apply()
-                updateTvFrameRate(player)
-                toast("주사율 자동 맞춤 · ${frameRateLabel()}")
-            }
-            .setNegativeButton("취소", null).create()
-        frameRateDialog = dialog
-        dialog.setOnDismissListener { if (frameRateDialog === dialog) frameRateDialog = null }
-        dialog.show()
-    }
-
     private fun pictureSettingsLabel(): String {
-        if ((player as? MpvPlayer)?.hdrPictureSupported() == true) {
-            return if (hdrPictureStore.enabled) "HDR · 켬" else "HDR · 끔"
-        }
-        val color = pictureStore.currentPreset(pictureSettings)?.name ?: "사용자 조절"
+        val color = if (pictureSettings.isNeutral) "기본" else "사용자 조절"
         return listOfNotNull(color,
             pictureSettings.libraryShaderId?.let { BundledShaderCatalog.from(this).find(it)?.label },
             if (pictureSettings.darkNoise != 0) "어두운 화면 노이즈 감소" else null).joinToString(" · ")
-    }
-
-    private fun applyHdrPicture(mpv: MpvPlayer, value: HdrPictureSettings) {
-        if (exiting || isDestroyed || player !== mpv) return
-        hdrPictureStore.write(value)
-        mpv.setHdrPictureSettings(value)
     }
 
     private fun showPictureSettings() {
@@ -4065,26 +4047,24 @@ class NativePlayerActivity : AppCompatActivity() {
         dismissColorConsistency()
         stopColorSampler()
         dismissPictureSettings()
-        val mpv = player as? MpvPlayer
-        if (mpv != null && mpv.hdrPictureSupported()) {
-            pictureDialog = PictureSettingsDialog(this, television, hdrPictureStore.presets,
-                current = { hdrPictureStore.presets.readCurrent() },
-                onApply = { applyHdrPicture(mpv, it.asHdr(enabled = true)) },
-                hdrEnabled = { hdrPictureStore.enabled },
-                onHdrEnabledChange = { applyHdrPicture(mpv, hdrPictureStore.read().copy(enabled = it)) },
-                supportNote = { "HDR 설정과 프리셋은 SDR과 따로 저장됩니다." })
-            pictureDialog?.show()
-            return
-        }
-        pictureDialog = PictureSettingsDialog(this, television, pictureStore, current = { pictureSettings },
+        pictureDialog = PictureSettingsDialog(this, television, current = { pictureSettings },
             onApply = { value ->
                 if (!exiting && !isDestroyed) {
+                    val wasSpatial = pictureSettings.hasSpatialEffects
                     pictureSettings = value.normalized()
                     pictureStore.writeCurrent(pictureSettings)
                     applyPictureToPlayer()
+                    if (wasSpatial != pictureSettings.hasSpatialEffects) {
+                        player?.let { updateSpatialLoad(it, force = true) }
+                    }
                 }
-            }, supportNote = { "이 설정은 SDR 영상에 적용됩니다. HDR 보정은 MPV에서 지원되는 HDR 영상을 재생할 때 사용할 수 있습니다." })
-        pictureDialog?.show()
+            }, supportNote = {
+                when (spatialLoad?.mode) {
+                    SpatialLoadMode.LIGHT -> "기기 성능과 영상에 맞춰 선명도·노이즈 감소를 가볍게 처리합니다."
+                    SpatialLoadMode.BYPASS -> "프레임 누락으로 선명도·노이즈 감소를 잠시 중단했습니다."
+                    else -> "HDR·Dolby Vision·보호된 영상은 보정 없이 재생합니다."
+                }
+            }).also { it.show() }
     }
 
     private fun dismissPictureSettings() {
@@ -4116,6 +4096,7 @@ class NativePlayerActivity : AppCompatActivity() {
                     if (!exoPictureGraphRequiresRestart(installedGraph, desiredGraph)) {
                         // Existing color/noise-only graphs retain their live update behavior.
                         val pipeline = ExoPicturePipeline(renderSettings, desiredPlan, outputSize)
+                        pipeline.noise?.setSpatialLoadMode(spatialLoad?.mode ?: SpatialLoadMode.FULL)
                         try { active.setVideoEffects(pipeline.effects) }
                         catch (_: Exception) { handleExoPictureFailure(active); return }
                         exoPictureEffect = pipeline.color; exoNoiseEffect = pipeline.noise
@@ -4975,7 +4956,6 @@ class NativePlayerActivity : AppCompatActivity() {
     private fun finishCompletedPlaybackNow(alreadyQueued: Boolean = false) {
         if (exiting || endingAfterCompletion || isDestroyed) return
         retryEpisodeStart = null
-        tvFrameRate.restore(window)
         capturePosition()
         completionGate().finish()
         endingAfterCompletion = true; exiting = true; completed = true; resumeWhenVisible = false
@@ -5192,8 +5172,7 @@ class NativePlayerActivity : AppCompatActivity() {
     }
 
     private fun releasePlayer() {
-        frameRateDialog?.dismiss()
-        if (pictureDialog?.editingHdr == true) dismissPictureSettings()
+        spatialLoad = null
         // Only fully decoded timelines can survive a player replacement.
         if (BuildConfig.IS_PLEX && subtitleJob?.isActive == true) {
             subtitleJob?.cancel()
@@ -5437,8 +5416,6 @@ class NativePlayerActivity : AppCompatActivity() {
     }
 
     override fun onStop() {
-        frameRateDialog?.dismiss()
-        tvFrameRate.restore(window)
         handler.removeCallbacks(pauseWithoutPip)
         if (visible) suspendBackgroundPlayback()
         studyDialog?.dismiss(); studyDialog = null
@@ -5592,7 +5569,6 @@ class NativePlayerActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
-        tvFrameRate.restore(window)
         pip?.close()
         pip = null
         cancelForegroundReconnect()

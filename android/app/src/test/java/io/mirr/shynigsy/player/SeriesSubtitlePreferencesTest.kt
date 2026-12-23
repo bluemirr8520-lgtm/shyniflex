@@ -8,7 +8,7 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class SeriesSubtitlePreferencesTest {
-    private val prefs = PicturePresetStoreTest.MemoryPreferences()
+    private val prefs = PictureSettingsStoreTest.MemoryPreferences()
     private val server = "https://example.invalid"
     private fun user(name: String = "alice", token: String = "session-a", url: String = server) =
         SeriesSubtitlePreferences(prefs, subtitleAccountScope(url, name, token))

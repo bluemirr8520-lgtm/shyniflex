@@ -1,6 +1,7 @@
 package io.mirr.shynigsy.player.mpv
 
 import io.mirr.shynigsy.player.PictureSettings
+import io.mirr.shynigsy.player.SpatialLoadMode
 import java.io.File
 import java.io.FileNotFoundException
 import java.util.concurrent.LinkedBlockingQueue
@@ -79,6 +80,60 @@ class MpvShaderChainTest {
         }
         props["video-params/colormatrix"] = "bt.709"
         assertEquals(50, detail())
+    }
+
+    @Test fun spatialLoadModesSwitchThreeAndFiveSamplesWithoutReplacingTheLibrary() {
+        val chain = newChain()
+        try {
+            chain.select("single"); next().invoke()
+            val library = applied.last().single()
+            chain.setSpatialEffects(2, sharpness = 25)
+            next().invoke()
+            val full = applied.last().first()
+            assertEquals(4, full.readText().split("HOOKED_texOff(").size - 1)
+            chain.setSpatialEffects(2, sharpness = 25, mode = SpatialLoadMode.LIGHT)
+            assertEquals(listOf(full, library), applied.last())
+            next().invoke()
+            val light = applied.last().first().readText()
+            assertEquals(2, light.split("HOOKED_texOff(").size - 1)
+            assertEquals(1, light.split("HOOKED_tex(").size - 1)
+            assertTrue("lightSpatialSdr(c.rgb, left, right, 0.7, 25.0 / 50.0)" in light)
+            assertTrue("return vec4(filtered, c.a);" in light)
+            assertEquals(library, applied.last().last())
+            chain.setSpatialEffects(2, sharpness = 25, mode = SpatialLoadMode.BYPASS)
+            assertEquals(listOf(library), applied.last())
+            chain.setSpatialEffects(2, sharpness = 25, mode = SpatialLoadMode.FULL)
+            next().invoke()
+            assertEquals(listOf(full, library), applied.last())
+            assertTrue(failed.isEmpty())
+        } finally { chain.close() }
+    }
+
+    @Test fun spatialBypassInvalidatesPendingJobsAndRestoresOnlyTheLatestSliderValues() {
+        val chain = newChain()
+        try {
+            chain.setSpatialEffects(1, sharpness = 21)
+            val pendingFull = next()
+            chain.setSpatialEffects(1, sharpness = 21, mode = SpatialLoadMode.LIGHT)
+            val pendingLight = next()
+            chain.setSpatialEffects(1, sharpness = 21, mode = SpatialLoadMode.BYPASS)
+            chain.setSpatialEffects(2, sharpness = 36, mode = SpatialLoadMode.BYPASS)
+            pendingLight(); pendingFull()
+            assertTrue(applied.isEmpty())
+            chain.setSpatialEffects(2, sharpness = 36, mode = SpatialLoadMode.LIGHT)
+            next().invoke()
+            fun source() = applied.last().single().readText()
+            assertTrue("right, 0.7, 36.0 / 50.0)" in source())
+            chain.setSpatialEffects(1, sharpness = 0, mode = SpatialLoadMode.LIGHT)
+            next().invoke()
+            assertTrue("right, 0.4, 0.0 / 50.0)" in source())
+            chain.setSpatialEffects(0, sharpness = 100, mode = SpatialLoadMode.LIGHT)
+            next().invoke()
+            assertTrue("right, 0.0, 50.0 / 50.0)" in source())
+            chain.setSpatialEffects(0, sharpness = 0, mode = SpatialLoadMode.LIGHT)
+            assertTrue(applied.last().isEmpty())
+            assertTrue(failed.isEmpty())
+        } finally { chain.close() }
     }
 
     @Test fun sharpnessAndDenoiseShareOneHookWithoutReplacingTheLibraryOrFlashingBetweenSteps() {

@@ -38,11 +38,11 @@ import com.google.common.util.concurrent.ListenableFuture
 import `is`.xyz.mpv.MPVLib
 import io.mirr.shynigsy.data.SubtitleTrack
 import io.mirr.shynigsy.player.BundledShaderCatalog
-import io.mirr.shynigsy.player.HdrPictureSettings
 import io.mirr.shynigsy.player.LiveSubripHandoff
 import io.mirr.shynigsy.player.selectedLiveSubrip
 import io.mirr.shynigsy.player.subtitles.ManualSubtitleCue
 import io.mirr.shynigsy.player.PictureSettings
+import io.mirr.shynigsy.player.SpatialLoadMode
 import io.mirr.shynigsy.player.mpvSelectedEmbeddedTextMatches
 import java.io.File
 import java.util.Locale
@@ -105,14 +105,15 @@ class MpvPlayer(
     private var gain = 1f
     private var ducked = false
     private var video = VideoSize.UNKNOWN
+    private var decodedSdrVideo: MpvSpatialVideo? = null
+    private var spatialMode = SpatialLoadMode.FULL
     private var tracks = Tracks.EMPTY
     private var nativeTracks = emptyList<MpvNativeTrack>()
     private var cues = CueGroup.EMPTY_TIME_ZERO
     private var surfaceSize = Size.ZERO
     private var configuredVideoLayout: Triple<Boolean, Boolean, Float>? = null
     private var configuredPictureSettings = PictureSettings()
-    private var configuredHdrPicture = HdrPictureSettings()
-    private var appliedEqualizer: MpvEqualizer? = null
+    private var appliedEqualizer: PictureSettings? = null
     private var nextSharpnessPreviewMs = 0L
     private val previewSharpness = Runnable { applyPictureSettings() }
     private val shaderChain = MpvShaderChain(
@@ -125,12 +126,6 @@ class MpvPlayer(
         unavailable = { onLibraryShaderUnavailable?.invoke(it) },
         noiseUnavailable = { onDarkNoiseUnavailable?.invoke() },
         deviceColorUnavailable = { onDeviceColorUnavailable?.invoke() },
-        hdrSaturationUnavailable = { if (hdrPictureSupported()) onHdrSaturationUnavailable?.invoke() },
-        hdrShaderUnavailable = { id ->
-            if (hdrPictureSupported() && configuredHdrPicture.libraryShaderId == id)
-                onHdrShaderUnavailable?.invoke(id)
-        },
-        hdrSpatialUnavailable = { if (hdrPictureSupported()) onHdrSpatialUnavailable?.invoke() },
     )
     private val shaderLogObserver = object : MPVLib.LogObserver {
         override fun logMessage(prefix: String, level: Int, text: String) {
@@ -178,9 +173,6 @@ class MpvPlayer(
     var onLibraryShaderUnavailable: ((String) -> Unit)? = null
     var onDarkNoiseUnavailable: (() -> Unit)? = null
     var onDeviceColorUnavailable: (() -> Unit)? = null
-    var onHdrSaturationUnavailable: (() -> Unit)? = null
-    var onHdrShaderUnavailable: ((String) -> Unit)? = null
-    var onHdrSpatialUnavailable: (() -> Unit)? = null
     var onNativePosition: ((Long) -> Unit)? = null
     /** Called after the current file's headers/tracks are loaded, before a frame
      * is required. Hosts must post a handoff instead of releasing in this callback. */
@@ -270,10 +262,9 @@ class MpvPlayer(
                 "gpu-context" to "android", "opengl-es" to "yes",
                 "ao" to "audiotrack,opensles", "audio-client-name" to "Shyni MPV",
                 "audio-spdif" to "",
-                "audio-pitch-correction" to "yes", "tls-verify" to "yes", "tls-ca-file" to ca.path,
+                "tls-verify" to "yes", "tls-ca-file" to ca.path,
                 "rebase-start-time" to "yes",
-                "network-timeout" to "20", "sub-ass-override" to "no", "embeddedfonts" to "yes",
-                "sub-auto" to "no", "sub-delay" to "0", "sub-codepage" to "auto", "input-default-bindings" to "no",
+                "network-timeout" to "20", "sub-auto" to "no", "input-default-bindings" to "no",
                 "input-vo-keyboard" to "no", "osc" to "no", "osd-level" to "0",
                 "gpu-shader-cache-dir" to File(app.cacheDir, "mpv-shaders").apply { mkdirs() }.path
             )
@@ -508,9 +499,6 @@ class MpvPlayer(
         onLibraryShaderUnavailable = null
         onDarkNoiseUnavailable = null
         onDeviceColorUnavailable = null
-        onHdrSaturationUnavailable = null
-        onHdrShaderUnavailable = null
-        onHdrSpatialUnavailable = null
         onNativeHeadersReady = null
         loadGeneration++
         main.removeCallbacksAndMessages(null)
@@ -580,10 +568,16 @@ class MpvPlayer(
         return nativeTracks.firstOrNull { it.type == "sub" && it.streamIndex == streamIndex }?.id?.toString()
     }
 
-    internal fun displayMatchFps(): Double? =
-        if (alive && loaded && !released && !stopRequested) MPVLib.getPropertyDouble("container-fps") else null
-
     /** Numeric transport/decoder observations only: no URL, path, account or subtitle text. */
+    internal fun spatialVideo(): MpvSpatialVideo? =
+        if (alive && loaded && !released && !stopRequested && surfaceAttached &&
+            item?.localConfiguration?.drmConfiguration == null) decodedSdrVideo else null
+
+    internal fun spatialDroppedFrames(): Long? =
+        if (!alive || !loaded || released || stopRequested) null else
+            mpvDroppedFrames(MPVLib.getPropertyInt("decoder-frame-drop-count"),
+                MPVLib.getPropertyInt("frame-drop-count"))
+
     internal fun streamDiagnostics(): MpvStreamDiagnostics? {
         if (!alive || !loaded || released) return null
         fun number(property: String) = readMpvDiagnosticNumber(property,
@@ -597,7 +591,7 @@ class MpvPlayer(
             cacheSeconds = number("demuxer-cache-duration"),
             cachePaused = MPVLib.getPropertyBoolean("paused-for-cache") == true,
             hardwareDecoder = MPVLib.getPropertyString("hwdec-current"),
-            droppedFrames = MPVLib.getPropertyInt("decoder-frame-drop-count")?.toLong(),
+            droppedFrames = spatialDroppedFrames(),
             rebufferTargetSeconds = rebufferPolicy.waitSeconds,
         )
     }
@@ -706,6 +700,13 @@ class MpvPlayer(
         val width = MPVLib.getPropertyInt("dwidth") ?: 0
         val height = MPVLib.getPropertyInt("dheight") ?: 0
         video = if (width > 0 && height > 0) VideoSize(width, height) else VideoSize.UNKNOWN
+        decodedSdrVideo = null
+        if (item?.localConfiguration?.drmConfiguration != null || sdrDarkNoise(1, MPVLib::getPropertyString) == 0) return
+        val track = nativeTracks.firstOrNull { it.type == "video" && it.selected }
+        val w = MPVLib.getPropertyInt("video-params/w")?.takeIf { it > 0 } ?: track?.width ?: width
+        val h = MPVLib.getPropertyInt("video-params/h")?.takeIf { it > 0 } ?: track?.height ?: height
+        if (w > 0 && h > 0) decodedSdrVideo = MpvSpatialVideo(w, h,
+            MPVLib.getPropertyDouble("container-fps")?.takeIf { it.isFinite() && it > 0 })
     }
 
     private fun setText(text: String) {
@@ -879,7 +880,7 @@ class MpvPlayer(
         MPVLib.setPropertyBoolean("keepaspect", keepAspect)
         MPVLib.setPropertyDouble("panscan", if (crop) 1.0 else 0.0)
         MPVLib.setPropertyDouble("video-zoom", kotlin.math.ln(zoom.toDouble()) / kotlin.math.ln(2.0))
-        if (loaded && hasLibraryShader()) applyLibraryShader()
+        if (loaded && configuredPictureSettings.libraryShaderId != null) applyLibraryShader()
     }
 
     /** Native GPU color controls affect video pixels without CPU filters or source reloads. */
@@ -896,24 +897,6 @@ class MpvPlayer(
         applyPictureSettings()
     }
 
-    internal fun hdrPictureSupported(): Boolean =
-        alive && loaded && !released && !stopRequested && surfaceAttached &&
-            item?.localConfiguration?.drmConfiguration == null && mpvHdrPictureSupported(MPVLib::getPropertyString)
-
-    internal fun setHdrPictureSettings(value: HdrPictureSettings) {
-        val normalized = value.normalized()
-        val previous = configuredHdrPicture
-        if (released || previous == normalized) return
-        main.removeCallbacks(previewSharpness)
-        if (alive && loaded && deferMpvSharpness(previous, normalized, SystemClock.uptimeMillis(), nextSharpnessPreviewMs)) {
-            configuredHdrPicture = normalized
-            main.postAtTime(previewSharpness, nextSharpnessPreviewMs)
-            return
-        }
-        configuredHdrPicture = normalized
-        applyPictureSettings()
-    }
-
     internal fun colorMatchingSupportNote(): String? = mpvColorMatchingSupportNote(
         alive && !released && loaded && surfaceAttached,
         item?.localConfiguration?.drmConfiguration != null, MPVLib::getPropertyString)
@@ -926,27 +909,25 @@ class MpvPlayer(
     private fun applyPictureSettings() {
         if (!alive || released) return
         val eligible = loaded && surfaceAttached && item?.localConfiguration?.drmConfiguration == null
-        val effective = mpvEqualizer(configuredPictureSettings, configuredHdrPicture, eligible, MPVLib::getPropertyString)
+        val effective = effectiveMpvPictureSettings(configuredPictureSettings, eligible, MPVLib::getPropertyString)
         if (effective.sharpness != appliedEqualizer?.sharpness && effective.sharpness > 0)
             nextSharpnessPreviewMs = SystemClock.uptimeMillis() + 100L
         if (appliedEqualizer?.brightness != effective.brightness)
-            MPVLib.setPropertyDouble("brightness", effective.brightness)
+            MPVLib.setPropertyDouble("brightness", effective.brightness.toDouble())
         if (appliedEqualizer?.contrast != effective.contrast)
-            MPVLib.setPropertyDouble("contrast", effective.contrast)
+            MPVLib.setPropertyDouble("contrast", effective.contrast.toDouble())
         if (appliedEqualizer?.saturation != effective.saturation)
-            MPVLib.setPropertyDouble("saturation", effective.saturation)
-        if (appliedEqualizer?.gamma != effective.gamma)
-            MPVLib.setPropertyDouble("gamma", effective.gamma)
+            MPVLib.setPropertyDouble("saturation", effective.saturation.toDouble())
         appliedEqualizer = effective
         applyLibraryShader()
     }
 
-    private fun hasLibraryShader(): Boolean = configuredPictureSettings.libraryShaderId != null ||
-        (configuredHdrPicture.active && configuredHdrPicture.libraryShaderId != null)
-
-    private fun fittedShader(id: String?): String? {
-        if (id == null) return null
-        val size = ShaderFrameSize(
+    private fun applyLibraryShader() {
+        val eligible = loaded && surfaceAttached && item?.localConfiguration?.drmConfiguration == null &&
+            !mpvHdrVideo(MPVLib::getPropertyString)
+        val requested = configuredPictureSettings.libraryShaderId.takeIf { eligible }
+        val id = effectivePlezyShader(requested, MPVLib::getPropertyString)
+        val size = if (id == null) ShaderFrameSize(0, 0, 0, 0) else ShaderFrameSize(
             MPVLib.getPropertyInt("video-params/w") ?: 0, MPVLib.getPropertyInt("video-params/h") ?: 0,
             surfaceSize.width.takeIf { it > 0 } ?: MPVLib.getPropertyInt("osd-dimensions/w") ?: 0,
             surfaceSize.height.takeIf { it > 0 } ?: MPVLib.getPropertyInt("osd-dimensions/h") ?: 0)
@@ -955,34 +936,31 @@ class MpvPlayer(
         // Let its OUTPUT predicate decide when rotation makes this early check ambiguous.
         val rotatedQuality = id == "plezy/quality_upscale" &&
             (MPVLib.getPropertyInt("video-params/rotate") ?: 0) % 360 != 0
-        return id.takeIf { minOf(size.width, size.height, size.outputWidth, size.outputHeight) > 0 &&
+        val effective = id?.takeIf { minOf(size.width, size.height, size.outputWidth, size.outputHeight) > 0 &&
             !size.allPassesInactive(it, zoomed || rotatedQuality) }
-    }
-
-    private fun hdrPictureForOutput(eligible: Boolean): HdrPictureSettings? {
-        val hdr = effectiveMpvHdrPicture(configuredHdrPicture, eligible, MPVLib::getPropertyString) ?: return null
-        // Retain the saved upscaler but don't force GPU output at native size.
-        return if (hdr.libraryShaderId == "plezy/quality_upscale" && fittedShader(hdr.libraryShaderId) == null)
-            hdr.copy(libraryShaderId = null).takeIf { it.active } else hdr
-    }
-
-    private fun applyLibraryShader() {
-        val ready = loaded && surfaceAttached && item?.localConfiguration?.drmConfiguration == null
-        val hdr = hdrPictureForOutput(ready)
-        if (hdr != null) {
-            shaderChain.setHdrEffects(hdr, appliedEqualizer?.hdrRgbSaturation ?: 0)
-            return
-        }
-        val eligible = ready && !mpvHdrVideo(MPVLib::getPropertyString)
-        val requested = configuredPictureSettings.libraryShaderId.takeIf { eligible }
-        shaderChain.select(fittedShader(effectivePlezyShader(requested, MPVLib::getPropertyString)))
+        shaderChain.select(effective)
         shaderChain.setRedTone(0)
-        val noise = if (eligible) sdrDarkNoise(configuredPictureSettings.darkNoise, MPVLib::getPropertyString) else 0
-        val balanced = mpvBalancedSdrApplies(configuredPictureSettings.balanced, eligible, MPVLib::getPropertyString)
-        val sharpness = mpvSdrSharpness(configuredPictureSettings.sharpness, eligible, MPVLib::getPropertyString)
-        shaderChain.setSpatialEffects(noise, balanced, sharpness)
+        applySpatialEffects(eligible)
         shaderChain.setDeviceColor(effectiveMpvDeviceColor(configuredPictureSettings.deviceColor,
             eligible, item?.localConfiguration?.drmConfiguration != null, MPVLib::getPropertyString))
+    }
+
+    /** Switch the existing MAIN hook only. Never replace the source, surface or user settings. */
+    internal fun setSpatialLoadMode(mode: SpatialLoadMode) {
+        if (released || spatialMode == mode) return
+        spatialMode = mode
+        if (alive) applySpatialEffects(spatialVideo() != null)
+    }
+
+    private fun applySpatialEffects(eligible: Boolean) {
+        if (!eligible || spatialMode == SpatialLoadMode.BYPASS) {
+            shaderChain.setSpatialEffects(0, mode = SpatialLoadMode.BYPASS)
+            return
+        }
+        val noise = sdrDarkNoise(configuredPictureSettings.darkNoise, MPVLib::getPropertyString)
+        val balanced = mpvBalancedSdrApplies(configuredPictureSettings.balanced, eligible, MPVLib::getPropertyString)
+        val sharpness = mpvSdrSharpness(configuredPictureSettings.sharpness, eligible, MPVLib::getPropertyString)
+        shaderChain.setSpatialEffects(noise, balanced, sharpness, mode = spatialMode)
     }
 
     private fun setShaderPaths(paths: List<File>) {
@@ -1022,7 +1000,7 @@ class MpvPlayer(
     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
         if (this.holder !== holder || !alive) return
         surfaceSize = Size(width, height); MPVLib.setPropertyString("android-surface-size", "${width}x$height"); invalidateState()
-        if (loaded && hasLibraryShader()) applyLibraryShader()
+        if (loaded && configuredPictureSettings.libraryShaderId != null) applyLibraryShader()
     }
     override fun surfaceDestroyed(holder: SurfaceHolder) { if (this.holder === holder) { detach(); surfaceSize = Size.ZERO; invalidateState() } }
     override fun onSurfaceTextureAvailable(surface: SurfaceTexture, width: Int, height: Int) {
@@ -1030,7 +1008,7 @@ class MpvPlayer(
     }
     override fun onSurfaceTextureSizeChanged(surface: SurfaceTexture, width: Int, height: Int) {
         surfaceSize = Size(width, height); if (alive) MPVLib.setPropertyString("android-surface-size", "${width}x$height"); invalidateState()
-        if (alive && loaded && hasLibraryShader()) applyLibraryShader()
+        if (alive && loaded && configuredPictureSettings.libraryShaderId != null) applyLibraryShader()
     }
     override fun onSurfaceTextureDestroyed(surface: SurfaceTexture): Boolean { detach(); surfaceSize = Size.ZERO; return true }
     override fun onSurfaceTextureUpdated(surface: SurfaceTexture) = Unit

@@ -11,18 +11,21 @@ import androidx.media3.effect.BaseGlShaderProgram
 import androidx.media3.effect.GlEffect
 import androidx.media3.effect.GlShaderProgram
 
-/** One live-updatable five-tap SDR pass. HDR uses a pure copy shader. */
+/** One live SDR pass. Runtime load changes leave the user's settings and the effect graph intact. */
 @UnstableApi
 internal class ExoDarkNoiseEffect(initial: PictureSettings) : GlEffect {
     @Volatile var settings = initial.spatialPicture()
         private set
+    @Volatile var loadMode = SpatialLoadMode.FULL
+        private set
 
     fun update(value: PictureSettings) { settings = value.spatialPicture() }
+    fun setSpatialLoadMode(mode: SpatialLoadMode) { loadMode = mode }
 
     override fun isNoOp(inputWidth: Int, inputHeight: Int): Boolean = false
 
     override fun toGlShaderProgram(context: Context, useHdr: Boolean): GlShaderProgram =
-        ExoDarkNoiseProgram(useHdr) { settings }
+        ExoDarkNoiseProgram(useHdr, { loadMode }) { settings }
 }
 
 internal data class SpatialPicture(val noise: Int, val balanced: Boolean = false, val sharpness: Int = 0)
@@ -32,7 +35,9 @@ private fun PictureSettings.spatialPicture() =
 
 /** Media3 invokes all methods on its GL thread, with the output framebuffer focused. */
 @UnstableApi
-internal class ExoDarkNoiseProgram(private val useHdr: Boolean, private val settings: () -> SpatialPicture) :
+internal class ExoDarkNoiseProgram(private val useHdr: Boolean,
+    private val loadMode: () -> SpatialLoadMode = { SpatialLoadMode.FULL },
+    private val settings: () -> SpatialPicture) :
     BaseGlShaderProgram(useHdr, 1) {
     private val program = try {
         GlProgram(EXO_NOISE_VERTEX_SHADER, exoNoiseFragmentShader(useHdr)).apply {
@@ -57,6 +62,11 @@ internal class ExoDarkNoiseProgram(private val useHdr: Boolean, private val sett
             program.setSamplerTexIdUniform("uTexSampler", inputTexId, 0)
             if (!useHdr) {
                 val value = settings()
+                program.setFloatUniform("uSpatialMode", when (loadMode()) {
+                    SpatialLoadMode.BYPASS -> 0f
+                    SpatialLoadMode.LIGHT -> 1f
+                    SpatialLoadMode.FULL -> 2f
+                })
                 program.setFloatsUniform("uPixelStep", pixelStep)
                 program.setFloatUniform("uStrength", when (value.noise.coerceIn(0, 2)) {
                     1 -> 0.40f
@@ -106,19 +116,21 @@ void main() { gl_FragColor = texture2D(uTexSampler, vTexSamplingCoord); }
 precision highp float;
 uniform highp sampler2D uTexSampler;
 uniform vec2 uPixelStep;
+uniform float uSpatialMode;
 uniform float uStrength;
 uniform float uBalanced;
 uniform float uSharpness;
 varying highp vec2 vTexSamplingCoord;
 $BALANCED_SDR_GLSL
 $SHARPNESS_GLSL
+$LIGHT_SPATIAL_GLSL
 vec4 weightedNeighbor(vec3 value, float center) {
     float weight = 1.0 - smoothstep(0.015, 0.09, abs(balancedLuma(value) - center));
     return vec4(value * weight, weight);
 }
 void main() {
     vec4 c = texture2D(uTexSampler, vTexSamplingCoord);
-    if (uStrength <= 0.0 && uBalanced <= 0.0 && uSharpness <= 0.0) {
+    if (uSpatialMode < 0.5 || (uStrength <= 0.0 && uBalanced <= 0.0 && uSharpness <= 0.0)) {
         gl_FragColor = c;
         return;
     }
@@ -130,6 +142,10 @@ void main() {
     }
     vec3 left = texture2D(uTexSampler, vTexSamplingCoord - vec2(uPixelStep.x, 0.0)).rgb;
     vec3 right = texture2D(uTexSampler, vTexSamplingCoord + vec2(uPixelStep.x, 0.0)).rgb;
+    if (uSpatialMode < 1.5) {
+        gl_FragColor = vec4(lightSpatialSdr(c.rgb, left, right, uStrength, uSharpness), c.a);
+        return;
+    }
     vec3 up = texture2D(uTexSampler, vTexSamplingCoord - vec2(0.0, uPixelStep.y)).rgb;
     vec3 down = texture2D(uTexSampler, vTexSamplingCoord + vec2(0.0, uPixelStep.y)).rgb;
     vec3 result = c.rgb;

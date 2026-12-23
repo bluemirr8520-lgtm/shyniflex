@@ -57,12 +57,23 @@ class MpvDeviceColorTest {
         assertEquals(cool, effective()) // HDR bypass never rewrites the stored profile.
     }
 
-    @Test fun sdrOnlyMatchingDoesNotDisqualifyTheExistingDirectHdrOutput() {
-        assertTrue(mpvDirectHdrPictureNeutral(PictureSettings(deviceColor = cool, colorMatching = true)))
-        assertTrue(mpvDirectHdrPictureNeutral(PictureSettings(sharpness = 50, deviceColor = cool)))
-        assertFalse(mpvDirectHdrPictureNeutral(PictureSettings(brightness = 2, deviceColor = cool)))
-        assertTrue(mpvDirectHdrPictureNeutral(PictureSettings(balanced = true, deviceColor = cool)))
-        assertFalse(mpvDirectHdrPictureNeutral(PictureSettings(libraryShaderId = "plezy/quality_detail", deviceColor = cool)))
+    @Test fun hdrBypassesAllSdrCorrectionsAndRestoresThemWhenSdrResumes() {
+        val properties = sdr()
+        val saved = PictureSettings(brightness = 7, contrast = 4, saturation = -15, sharpness = 8,
+            darkNoise = 2, libraryShaderId = "plezy/quality_detail", deviceColor = cool, colorMatching = true)
+        for ((transfer, matrix) in listOf("pq" to "bt.2020-ncl", "hlg" to "bt.2020-ncl", "bt.1886" to "dolbyvision")) {
+            properties["video-params/gamma"] = transfer
+            properties["video-params/colormatrix"] = matrix
+            assertTrue(mpvHdrVideo(properties::get))
+            assertEquals(PictureSettings(), effectiveMpvPictureSettings(saved, true, properties::get))
+            assertNull(effectivePlezyShader(saved.libraryShaderId, properties::get))
+            assertEquals(0, mpvSdrSharpness(saved.sharpness, true, properties::get))
+            assertEquals(0, sdrDarkNoise(saved.darkNoise, properties::get))
+            assertTrue(effectiveMpvDeviceColor(cool, true, false, properties::get).isNeutral)
+        }
+        properties.putAll(sdr())
+        assertEquals(saved, effectiveMpvPictureSettings(saved, true, properties::get))
+        assertEquals(saved.libraryShaderId, effectivePlezyShader(saved.libraryShaderId, properties::get))
     }
 
     @Test fun outputShaderUsesTheSharedAffineMatrixWithoutChangingAlphaGeometryOrLocale() {

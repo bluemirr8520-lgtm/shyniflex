@@ -1,7 +1,6 @@
 package io.mirr.shynigsy.player
 
 import android.content.SharedPreferences
-import java.util.UUID
 import org.json.JSONObject
 
 /** Device-local video preferences. No media identity, playback engine or subtitle settings are stored here. */
@@ -10,7 +9,23 @@ private fun JSONObject.hasObsoleteShaderSelection(): Boolean {
     return id is Number || id is String && !validLibraryShaderId(id)
 }
 
-internal class PicturePresetStore(private val preferences: SharedPreferences) {
+/** Called at process startup. Never clear the shared account, playback or SDR preferences. */
+internal fun removeRetiredVideoSettings(settings: SharedPreferences, hdr: SharedPreferences) {
+    val retired = listOf("mpv_match_tv_refresh", "mpv_hdr_enabled", "mpv_hdr_brightness",
+        "mpv_hdr_contrast", "mpv_hdr_saturation", "picture_presets_v1", "picture_selected_preset_v1")
+    if (retired.any(settings::contains)) {
+        val edit = settings.edit()
+        // Once the selection is gone, its saved SDR values still represent a manual choice.
+        if (settings.contains("picture_selected_preset_v1"))
+            edit.putBoolean("picture_plezy_default_migrated_v1", true)
+        retired.forEach { edit.remove(it) }
+        edit.apply()
+    }
+    // The dedicated file contains only the removed HDR controls and their saved looks.
+    if (hdr.all.isNotEmpty()) hdr.edit().clear().apply()
+}
+
+internal class PictureSettingsStore(private val preferences: SharedPreferences) {
     fun readCurrent(): PictureSettings = synchronized(lock) {
         val stored = preferences.all[CURRENT_KEY]
         if (stored == null) return@synchronized defaultAndroidPicture
@@ -26,7 +41,7 @@ internal class PicturePresetStore(private val preferences: SharedPreferences) {
             return@synchronized decodePictureSettings(migrated)
         }
         val current = decodePictureSettings(raw)
-        // Migrate only exact defaults from earlier releases. A selected preset
+        // Migrate only exact defaults from earlier releases. A legacy selection
         // represents explicit user intent and must remain unchanged.
         // The former balanced-only default is neutralized by decoding for every saved selection.
         val oldDefaults = setOf(PictureSettings(brightness = 8, redTone = -8, darkNoise = 1))
@@ -41,57 +56,8 @@ internal class PicturePresetStore(private val preferences: SharedPreferences) {
     }
 
     fun writeCurrent(value: PictureSettings) = synchronized(lock) {
-        val normalized = value.normalized()
-        val selected = selectedPreset(normalized)
-        preferences.edit().putString(CURRENT_KEY, encodePictureSettings(normalized))
-            .putBoolean(PLEZY_DEFAULT_MIGRATED_KEY, true).apply {
-            if (selected == null) remove(SELECTED_KEY)
-        }.apply()
-    }
-
-    /** Identity distinguishes neutral LG modes from Original without changing the color values. */
-    fun currentPreset(value: PictureSettings = readCurrent()): PicturePreset? = synchronized(lock) {
-        val colors = value.normalized().colorsOnly()
-        selectedPreset(colors) ?: builtInPicturePresets().firstOrNull { it.settings == colors }
-    }
-
-    fun selectAppliedPreset(id: String, value: PictureSettings): Boolean = synchronized(lock) {
-        val normalized = value.normalized()
-        val colors = normalized.colorsOnly()
-        val found = availablePresets().firstOrNull { it.id == id && it.settings.colorsOnly() == colors }
-        if (found == null ||
-            readCurrent().copy(deviceColor = DeviceColorCalibration(), colorMatching = false) !=
-            normalized.copy(deviceColor = DeviceColorCalibration(), colorMatching = false)) return@synchronized false
-        preferences.edit().putString(SELECTED_KEY, found.id).apply()
-        true
-    }
-
-    fun clearSelectedPreset() { preferences.edit().remove(SELECTED_KEY).apply() }
-
-    private fun availablePresets() = builtInPicturePresets() + lgInspiredPicturePresets() + list()
-
-    private fun selectedPreset(value: PictureSettings): PicturePreset? {
-        val id = preferences.all[SELECTED_KEY] as? String ?: return null
-        val colors = value.colorsOnly()
-        return availablePresets().firstOrNull { it.id == id && it.settings.colorsOnly() == colors }
-    }
-
-    fun list(): List<PicturePreset> = synchronized(lock) {
-        decodePicturePresets(preferences.all[PRESETS_KEY] as? String)
-    }
-
-    fun save(name: String, settings: PictureSettings, replaceId: String? = null): PicturePreset = synchronized(lock) {
-        val next = updatedPicturePresets(list(), name, settings, replaceId, "custom_${UUID.randomUUID()}")
-        preferences.edit().putString(PRESETS_KEY, encodePicturePresets(next)).apply()
-        next.first { it.id == (replaceId ?: next.last().id) }
-    }
-
-    fun delete(id: String) = synchronized(lock) {
-        val previous = list()
-        val next = previous.filterNot { it.id == id }
-        if (next.size != previous.size) preferences.edit().putString(PRESETS_KEY, encodePicturePresets(next)).apply {
-            if (preferences.all[SELECTED_KEY] == id) remove(SELECTED_KEY)
-        }.apply()
+        preferences.edit().putString(CURRENT_KEY, encodePictureSettings(value))
+            .putBoolean(PLEZY_DEFAULT_MIGRATED_KEY, true).apply()
     }
 
     // Match the original default before decoding removes the retired flag.
@@ -105,7 +71,6 @@ internal class PicturePresetStore(private val preferences: SharedPreferences) {
 
     private companion object {
         const val CURRENT_KEY = "picture_settings_v1"
-        const val PRESETS_KEY = "picture_presets_v1"
         const val SELECTED_KEY = "picture_selected_preset_v1"
         const val PLEZY_DEFAULT_MIGRATED_KEY = "picture_plezy_default_migrated_v1"
         // Older releases also set this marker after saving an explicit playback preference.
