@@ -47,6 +47,14 @@ function Get-VerifiedMpvArtifact {
 $mpvApkPath = Join-Path $mpvSourceDir "mpv-android-$mpvTag.apk"
 $mpvSourcesPath = Join-Path $mpvSourceDir "mpv-android-$mpvTag-source.zip"
 $sourceManifest = Get-Content -Raw -LiteralPath (Join-Path $mpvLicenseDir 'NATIVE-SOURCE-MANIFEST.json') | ConvertFrom-Json
+# The original workflow emits both "shyni" (EGL PQ) and "plex" (GLES only).
+# Keep the upstream FFmpeg, JNI and C++ libraries, but install the EGL PQ variant.
+$build = $sourceManifest.gles_compute_build
+if ($build.artifact_variant -cne 'shyni' -or
+    'experiments/mpv-hdr/plezy-hdr-egl.patch' -cnotin $build.patches.path -or
+    'experiments/mpv-hdr/gles-compute-storage.patch' -cnotin $build.patches.path) {
+    throw 'Expected the Android EGL PQ and GLES compute build of libmpv.'
+}
 if ($sourceManifest.hdr_build -or $RuntimeApk) {
     # The APK embeds this manifest, so pin the distributed native entries individually.
     if ($sourceManifest.hdr_build) { $mpvApkUrl = $sourceManifest.hdr_build.apk_url }
@@ -90,8 +98,10 @@ try {
     foreach ($library in $sourceManifest.native_library_hashes) {
         if ($sourceManifest.gles_compute_build -and $library.path.EndsWith('/libmpv.so')) {
             $relativePath = $library.path.Substring('jniLibs/'.Length)
+            $abi = $relativePath.Split('/')[0]
             $override = Join-Path $PSScriptRoot "native-overrides/$relativePath"
-            if (!(Test-Path -LiteralPath $override -PathType Leaf) -or
+            if ($build.abi_sha256.$abi -cne $library.sha256 -or
+                !(Test-Path -LiteralPath $override -PathType Leaf) -or
                 (Get-FileHash -LiteralPath $override -Algorithm SHA256).Hash -ne $library.sha256) {
                 throw "Missing or invalid compute-enabled runtime: $relativePath"
             }

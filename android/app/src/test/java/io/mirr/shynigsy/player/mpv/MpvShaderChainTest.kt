@@ -2,6 +2,7 @@ package io.mirr.shynigsy.player.mpv
 
 import io.mirr.shynigsy.player.PictureSettings
 import io.mirr.shynigsy.player.SpatialLoadMode
+import io.mirr.shynigsy.player.HdrMidtones
 import java.io.File
 import java.io.FileNotFoundException
 import java.util.concurrent.LinkedBlockingQueue
@@ -48,6 +49,37 @@ class MpvShaderChainTest {
         { assets[it]?.byteInputStream() ?: throw FileNotFoundException() }, { MpvShaderGpu() },
         { posted.add(it) }, { applied.add(it) }, { failed.add(it) })
     private fun next() = requireNotNull(posted.poll(5, TimeUnit.SECONDS))
+
+    @Test fun hdrMidtonesAreExclusiveAndDropLateOrFailedShaders() {
+        val chain = newChain()
+        val profile = HdrMidtones.Profile(24)
+        try {
+            chain.setHdrMidtones(profile)
+            val stale = next()
+            chain.setHdrMidtones(null)
+            chain.setHdrMidtones(profile)
+            stale()
+            assertFalse(chain.activeHdrMidtones)
+            assertTrue(applied.isEmpty())
+            next()()
+            assertTrue(chain.activeHdrMidtones)
+            assertEquals(mpvMidtoneSource(profile), applied.last().single().readText())
+            chain.setHdrMidtones(profile)
+            chain.setSpatialEffects(2, sharpness = 35)
+            next()()
+            assertEquals(1, applied.size)
+            chain.setSpatialEffects(0)
+            chain.rendererFailed()
+            next()()
+            assertFalse(chain.activeHdrMidtones)
+            assertTrue(applied.last().isEmpty())
+            assertTrue(failed.isEmpty())
+            chain.setHdrMidtones(null)
+            chain.select("single")
+            next()()
+            assertEquals("first", applied.last().single().readText())
+        } finally { chain.close() }
+    }
 
     @Test fun onlyRepeatSharpnessStepsAreCoalescedAndTheyNeverPostponeResetOrOtherControls() {
         val first = PictureSettings(sharpness = 1)

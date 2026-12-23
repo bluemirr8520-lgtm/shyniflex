@@ -11,7 +11,7 @@ import androidx.media3.effect.RgbMatrix
 import java.util.Locale
 
 /** Build the graph from the active types of correction. */
-internal enum class ExoPictureGraphPlan { NONE, COLOR, SPATIAL, QUALITY, QUALITY_SPATIAL }
+internal enum class ExoPictureGraphPlan { NONE, COLOR, SPATIAL, QUALITY, QUALITY_SPATIAL, HDR_MIDTONES }
 
 internal fun exoPictureGraphPlan(settings: PictureSettings, bypassed: Boolean = false): ExoPictureGraphPlan = when {
     bypassed -> ExoPictureGraphPlan.NONE
@@ -138,7 +138,7 @@ internal fun exoPictureUnsupportedReason(tracks: Tracks): ExoPictureUnsupportedR
 internal fun exoPictureUnsupportedReason(format: Format): ExoPictureUnsupportedReason? {
     val codec = format.codecs?.trim()?.lowercase(Locale.ROOT)?.substringBefore('.')
     return when {
-        format.drmInitData != null -> ExoPictureUnsupportedReason.DRM
+        format.drmInitData != null || format.cryptoType != C.CRYPTO_TYPE_NONE -> ExoPictureUnsupportedReason.DRM
         format.sampleMimeType == MimeTypes.VIDEO_DOLBY_VISION || codec in setOf("dvhe", "dvh1", "dvav", "dva1") ->
             ExoPictureUnsupportedReason.DOLBY_VISION
         format.colorInfo?.colorTransfer in setOf(C.COLOR_TRANSFER_ST2084, C.COLOR_TRANSFER_HLG) ||
