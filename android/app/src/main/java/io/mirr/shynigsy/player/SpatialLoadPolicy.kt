@@ -45,6 +45,15 @@ internal class SpatialLoadPolicy(private val capacity: SpatialCapacity) {
         stableMs = 0
     }
 
+    private fun effectiveRate(fps: Double?, speed: Float) =
+        (fps?.takeIf { it.isFinite() && it > 0 } ?: 30.0) *
+            (speed.takeIf { it.isFinite() && it > 0 } ?: 1f)
+
+    /** Use the same budget before the first MPV shader is compiled and during playback. */
+    fun initialMode(width: Int, height: Int, fps: Double?, speed: Float): SpatialLoadMode =
+        if (width.toDouble() * height * effectiveRate(fps, speed) > capacity.budget * 1_000_000.0)
+            SpatialLoadMode.LIGHT else SpatialLoadMode.FULL
+
     fun observe(nowMs: Long, width: Int, height: Int, fps: Double?, speed: Float, dropped: Long?) {
         val elapsed = checkedAt?.let { nowMs - it }
         checkedAt = nowMs
@@ -56,10 +65,8 @@ internal class SpatialLoadPolicy(private val capacity: SpatialCapacity) {
             clearHistory()
             return
         }
-        val rate = (fps?.takeIf { it.isFinite() && it > 0 } ?: 30.0) *
-            (speed.takeIf { it.isFinite() && it > 0 } ?: 1f)
-        val target = if (width.toDouble() * height * rate > capacity.budget * 1_000_000.0)
-            SpatialLoadMode.LIGHT else SpatialLoadMode.FULL
+        val rate = effectiveRate(fps, speed)
+        val target = initialMode(width, height, fps, speed)
         if (this.width != width || this.height != height) {
             this.width = width
             this.height = height
