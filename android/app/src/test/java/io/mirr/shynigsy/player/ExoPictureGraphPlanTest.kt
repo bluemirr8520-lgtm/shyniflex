@@ -4,6 +4,26 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class ExoPictureGraphPlanTest {
+    @Test fun liveColorCalibrationCrossesZeroAndRestoresTheMinimalGraphAfterDismissal() {
+        val frame = 1920 to 1080
+        val neutral = PictureSettings()
+        val initial = neutral.copy(colorMatching = true)
+        val graph = exoPictureGraphIdentity(initial)
+        assertEquals(ExoPictureGraphPlan.COLOR, graph.plan)
+        val effect = requireNotNull(ExoPicturePipeline(initial, graph.plan, frame).color)
+        for (value in listOf(-10, -1, 0, 1, 10, 0)) {
+            val profile = DeviceColorCalibration(value, value, value, value, -value)
+            val next = neutral.copy(deviceColor = profile)
+            val preview = exoPreviewGraph(graph, next, frame, editingSdr = true)
+            assertFalse(exoPictureGraphRequiresRestart(graph, preview))
+            effect.update(next)
+            assertArrayEquals(deviceColorMatrix(profile), effect.getMatrix(0, false), 0f)
+            assertArrayEquals(identityColorMatrix(), effect.getMatrix(0, true), 0f)
+        }
+        assertEquals(graph, exoPreviewGraph(graph, initial, frame, editingSdr = false))
+        assertEquals(ExoPictureGraphPlan.NONE, exoPreviewGraph(graph, neutral, frame, editingSdr = false).plan)
+    }
+
     @Test fun editingSdrRetainsTheInstalledPassAcrossNeutralUntilDismissed() {
         val frame = 1920 to 1080
         val neutral = PictureSettings()

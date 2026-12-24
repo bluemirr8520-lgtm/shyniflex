@@ -115,7 +115,8 @@ internal class PictureLiveControls(
 
     /** Keep the same view and SeekBar during all increments, including key repeats. */
     fun addChannel(label: String, key: String, range: IntRange, read: () -> Int,
-                   format: (Int) -> String, change: (Int) -> Unit) {
+                   format: (Int) -> String, enabled: Boolean = true, trackLabel: String = label,
+                   change: (Int) -> Unit) {
         val index = tabs.childCount
         val row = strip().apply { setPadding(dp(8), 0, dp(4), 0) }
         val value = TextView(context).apply {
@@ -127,14 +128,17 @@ internal class PictureLiveControls(
         }
         val slider = SeekBar(context).apply {
             tag = "$key-slider"
+            isEnabled = enabled
             max = range.last - range.first
             isFocusable = false
-            contentDescription = label
+            contentDescription = trackLabel
             progressTintList = ColorStateList.valueOf(accent)
             progressBackgroundTintList = ColorStateList.valueOf(colors.outlineVariant.toArgb())
             thumbTintList = ColorStateList.valueOf(accent)
         }
         val tab = makeButton(label, key) { select(index) }.apply {
+            isEnabled = enabled
+            isFocusable = enabled
             textSize = if (television) 15f else 14f
             setSingleLine()
             if (television) setOnFocusChangeListener { _, focused -> if (focused) select(index) }
@@ -143,11 +147,12 @@ internal class PictureLiveControls(
             val amount = read().coerceIn(range)
             val display = format(amount)
             value.text = display
-            tab.contentDescription = "$label, $display" + if (television) ", 좌우로 조절" else ""
+            tab.contentDescription = "$trackLabel, $display" + if (television) ", 좌우로 조절" else ""
             val offset = amount - range.first
             if (slider.progress != offset) slider.progress = offset
         }
         fun update(amount: Int) {
+            if (!enabled) return
             val clamped = amount.coerceIn(range)
             if (read() != clamped) change(clamped)
             render()
@@ -179,13 +184,14 @@ internal class PictureLiveControls(
         })
         fun stepButton(caption: String, suffix: String, delta: Int) =
             makeButton(caption, "$key-$suffix") { step(delta) }.apply {
-                isFocusable = !television
+                isEnabled = enabled
+                isFocusable = enabled && !television
                 textSize = 21f
                 contentDescription = "$label " + if (delta < 0) "낮추기" else "높이기"
             }
         row.addView(TextView(context).apply {
-            text = label
-            textSize = if (television) 15f else 13f
+            text = trackLabel
+            textSize = if (television) 15f else if (trackLabel == label) 13f else 12f
             setTextColor(colors.onSurface.toArgb())
             gravity = Gravity.CENTER
         }, LayoutParams(-2, -2))
@@ -198,7 +204,10 @@ internal class PictureLiveControls(
             topMargin = dp(3)
             bottomMargin = dp(3)
         })
-        focusRows.add(tab)
+        if (enabled) focusRows.add(tab) else {
+            tab.alpha = .5f
+            row.alpha = .5f
+        }
         render()
         select(selected)
     }

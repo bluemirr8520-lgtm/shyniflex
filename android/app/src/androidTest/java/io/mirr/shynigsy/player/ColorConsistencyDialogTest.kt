@@ -10,6 +10,9 @@ import android.view.InputDevice
 import android.view.KeyCharacterMap
 import android.view.KeyEvent
 import android.view.View
+import android.view.MotionEvent
+import android.view.WindowManager
+import android.widget.SeekBar
 import android.widget.TextView
 import androidx.activity.ComponentActivity
 import androidx.test.core.app.ActivityScenario
@@ -82,6 +85,7 @@ class ColorConsistencyDialogTest {
             assertFalse(view("color-reanalyze").isEnabled)
         }
         tap("color-device-open")
+        tap("color-device-temperature")
         tap("color-device-temperature-plus")
         scenario.onActivity {
             assertEquals(0, current.autoLevel)
@@ -186,7 +190,7 @@ class ColorConsistencyDialogTest {
         }
     }
 
-    @Test fun reanalysisRequiresAutoAndClosesThePanelWithoutChangingCalibration() {
+    @Test fun reanalysisRequiresAutoAndKeepsThePanelOpenWithoutChangingCalibration() {
         val device = DeviceColorCalibration(tint = 5)
         current = ColorConsistencySettings(deviceEnabled = true, device = device)
         show(television = false)
@@ -198,10 +202,55 @@ class ColorConsistencyDialogTest {
         tap("color-reanalyze")
         scenario.onActivity {
             assertEquals(1, reanalysisCount)
-            assertFalse(helper.dialog.isShowing)
+            assertTrue(helper.dialog.isShowing)
+            assertEquals(0, helper.dialog.window!!.attributes.flags and WindowManager.LayoutParams.FLAG_DIM_BEHIND)
+            assertEquals(0f, helper.dialog.window!!.attributes.dimAmount, 0f)
             assertEquals(ColorConsistencySettings(1, true, device), current)
             assertEquals(1, applied.size)
         }
+    }
+
+    @Test fun draggingTintPreviewsBeforeReleaseAndDoesNotTouchAutomaticMatching() {
+        current = ColorConsistencySettings(autoLevel = 2, deviceEnabled = true)
+        show(television = false)
+        tap("color-device-open")
+        tap("color-device-tint")
+        scenario.onActivity {
+            val bar = view("color-device-tint-slider") as SeekBar
+            val start = SystemClock.uptimeMillis()
+            val initial = referenceMidGray()
+            fun move(action: Int, x: Float) {
+                val event = MotionEvent.obtain(start, SystemClock.uptimeMillis(), action,
+                    bar.width * x, bar.height / 2f, 0)
+                try { assertTrue(bar.dispatchTouchEvent(event)) } finally { event.recycle() }
+            }
+            move(MotionEvent.ACTION_DOWN, .5f)
+            move(MotionEvent.ACTION_MOVE, .8f)
+            assertTrue(current.device.tint > 0)
+            assertTrue(Color.green(referenceMidGray()) < Color.green(initial))
+            move(MotionEvent.ACTION_MOVE, .2f)
+            assertTrue(current.device.tint < 0)
+            assertTrue(Color.green(referenceMidGray()) > Color.green(initial))
+            move(MotionEvent.ACTION_UP, .2f)
+            assertEquals(current, store.read())
+            assertEquals(2, current.autoLevel)
+            assertTrue(helper.dialog.isShowing)
+        }
+    }
+
+    @Test fun hdrNeverShowsSdrSlidersAndOffersTheExistingMidtoneControl() {
+        var opened = false
+        scenario.onActivity {
+            helper = ColorConsistencyDialog(it, false, { current }, { fail("Unexpected SDR edit") },
+                onReanalyze = { fail("Unexpected analysis") },
+                output = { PictureEditTarget(automatic = HdrMidtones.Profile(24)) },
+                onOpenHdr = { opened = true })
+            helper.show()
+            assertNull(helper.dialog.window!!.decorView.findViewWithTag<View>("color-device-open"))
+            assertNull(helper.dialog.window!!.decorView.findViewWithTag<View>("color-auto-1"))
+        }
+        click("color-hdr-open")
+        assertTrue(opened)
     }
 
     private fun referenceMidGray(): Int {

@@ -15,6 +15,7 @@ internal data class VideoColorMatchProgress(
     val attempts: Int,
     val acceptedSamples: Int,
     val adjustment: VideoColorAdjustment,
+    val levels: VideoColorLevels? = null,
 )
 
 /**
@@ -37,6 +38,10 @@ internal class VideoColorSampler(
     @Volatile private var closed = false
     private var started = false
     private var inFlight = false
+    private var preview = false
+    private val intervalMs get() = if (preview) 650L else 3_000L
+    private fun progress() = VideoColorMatchProgress(normalizer.complete, normalizer.insufficient,
+        normalizer.attempts, normalizer.acceptedSamples, normalizer.adjustment, normalizer.levels)
     private var lastProgress = VideoColorMatchProgress(false, false, 0, 0, VideoColorAdjustment())
     private val capture = Runnable { captureNext() }
     private val deadline = Runnable {
@@ -46,11 +51,22 @@ internal class VideoColorSampler(
         }
     }
 
-    fun start() {
+    fun start(preview: Boolean = false) {
         if (closed || started) return
         started = true
-        main.postDelayed(capture, 4_000L)
+        this.preview = preview
+        main.postDelayed(capture, if (preview) 450L else 4_000L)
         main.postDelayed(deadline, 35_000L)
+    }
+
+    /** Opening the panel accelerates a pending run without losing accepted samples. */
+    fun previewNow() {
+        if (closed || !started || preview) return
+        preview = true
+        if (!inFlight) {
+            main.removeCallbacks(capture)
+            main.postDelayed(capture, 450L)
+        }
     }
 
     fun stop() {
@@ -65,7 +81,7 @@ internal class VideoColorSampler(
         if (closed || inFlight) return
         val source = surface()
         if (!canSample()) {
-            main.postDelayed(capture, 3_000L)
+            main.postDelayed(capture, intervalMs)
             return
         }
         if (source == null || !source.isAttachedToWindow || !source.holder.surface.isValid ||
@@ -93,14 +109,12 @@ internal class VideoColorSampler(
                                     bitmap.getPixels(pixels, 0, bitmap.width, 0, 0, bitmap.width, bitmap.height)
                                     normalizer.offer(pixels, device)
                                 } else normalizer.failSample()
-                                VideoColorMatchProgress(normalizer.complete, normalizer.insufficient,
-                                    normalizer.attempts, normalizer.acceptedSamples, normalizer.adjustment)
+                                progress()
                             }
                         } catch (_: RuntimeException) {
                             if (closed) null else {
                                 normalizer.failSample()
-                                VideoColorMatchProgress(normalizer.complete, normalizer.insufficient,
-                                    normalizer.attempts, normalizer.acceptedSamples, normalizer.adjustment)
+                                progress()
                             }
                         } finally {
                             bitmap.recycle()
@@ -110,7 +124,7 @@ internal class VideoColorSampler(
                             if (!closed && progress != null) {
                                 lastProgress = progress
                                 onProgress(progress)
-                                if (!closed && !progress.complete) main.postDelayed(capture, 3_000L)
+                                if (!closed && !progress.complete) main.postDelayed(capture, intervalMs)
                                 else stop()
                             }
                         }
@@ -134,14 +148,13 @@ internal class VideoColorSampler(
             worker.execute {
                 if (closed) return@execute
                 normalizer.failSample()
-                val progress = VideoColorMatchProgress(normalizer.complete, normalizer.insufficient,
-                    normalizer.attempts, normalizer.acceptedSamples, normalizer.adjustment)
+                val progress = progress()
                 main.post {
                     inFlight = false
                     if (!closed) {
                         lastProgress = progress
                         onProgress(progress)
-                        if (!closed && !progress.complete) main.postDelayed(capture, 3_000L)
+                        if (!closed && !progress.complete) main.postDelayed(capture, intervalMs)
                         else stop()
                     }
                 }

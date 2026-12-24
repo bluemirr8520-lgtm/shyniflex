@@ -62,7 +62,9 @@ class ColorConsistencyPlaybackTest {
 
     @Test fun mpvCompletesAutomaticMatchingWithoutReplacingThePlayerOrSeeking() = verifyPlayback("mpv")
 
-    private fun verifyPlayback(engine: String) = withFixture(engine) { fixture, preferences ->
+    @Test fun openPanelShowsMatchingAndCanReanalyzeWhilePlaying() = verifyPlayback("mpv", openPanel = true)
+
+    private fun verifyPlayback(engine: String, openPanel: Boolean = false) = withFixture(engine) { fixture, preferences ->
         val launchedAt = SystemClock.elapsedRealtime()
         launch(fixture).use { scenario ->
             await(scenario, "The selected engine must render the synthetic SDR video") { activity ->
@@ -95,6 +97,12 @@ class ColorConsistencyPlaybackTest {
             val before = pixels(scenario)
             assertTrue("The video surface must contain visible synthetic pixels", before.visible > 40)
             assertTrue("Positive temperature must warm neutral reference pixels on the video surface", before.neutralWarmth > 2.0)
+            if (openPanel) scenario.onActivity { activity ->
+                activity.javaClass.getDeclaredMethod("showColorConsistency").apply { isAccessible = true }.invoke(activity)
+                val panel = field<ColorConsistencyDialog>(activity, "colorDialog")
+                assertTrue(panel.dialog.isShowing)
+                assertTrue(panel.dialog.window!!.decorView.findViewWithTag<android.view.View>("color-reanalyze").performClick())
+            }
             var lowestBufferedMs = Long.MAX_VALUE
             await(scenario, "Three useful samples must complete one bounded color adjustment", 35_000) { activity ->
                 val active = field<Player>(activity, "player")
@@ -123,7 +131,12 @@ class ColorConsistencyPlaybackTest {
                 assertNull(active.playerError)
                 assertTrue(active.isPlaying)
                 finalPosition = active.currentPosition
-                assertTrue(finalPosition > initialPosition + 5_000)
+                if (openPanel) {
+                    val panel = field<ColorConsistencyDialog>(activity, "colorDialog")
+                    assertTrue(panel.dialog.isShowing)
+                    assertNotNull(completed.levels)
+                    assertTrue(finalPosition > initialPosition + 500)
+                } else assertTrue(finalPosition > initialPosition + 5_000)
                 assertEquals(engine, preferences.getString("playback_engine", null))
                 assertEquals(ColorConsistencySettings(2, true, DEVICE), ColorConsistencyStore(preferences).read())
                 assertEquals(PictureSettings(), PictureSettingsStore(preferences).readCurrent())

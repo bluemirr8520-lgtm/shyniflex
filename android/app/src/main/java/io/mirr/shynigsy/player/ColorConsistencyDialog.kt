@@ -11,7 +11,6 @@ import android.os.SystemClock
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.View
-import android.view.ViewGroup
 import android.view.WindowManager
 import android.widget.Button
 import android.widget.FrameLayout
@@ -32,11 +31,16 @@ internal class ColorConsistencyDialog(
     private val onApply: (ColorConsistencySettings) -> Unit,
     private val onReanalyze: () -> Unit,
     private val statusNote: () -> String? = { null },
+    private val output: () -> PictureEditTarget = { PictureEditTarget() },
+    private val onOpenHdr: () -> Unit = {},
+    private val onClosed: (ColorConsistencyDialog) -> Unit = {},
 ) {
     private val colors = CinemaAppearancePreferences(context).read().let {
         cinemaColorScheme(androidx.compose.ui.graphics.Color(it.backgroundArgb), it.style)
     }
     private var value = current().normalized()
+    private var target = PictureEditTarget()
+    private var nextRefresh = 0L
     private var dismissed = false
     private var pageGeneration = 0
     private var pageShownAt = Long.MAX_VALUE
@@ -46,7 +50,7 @@ internal class ColorConsistencyDialog(
     private val focusRows = mutableListOf<View>()
     private val content = LinearLayout(context).apply {
         orientation = LinearLayout.VERTICAL
-        setPadding(dp(12), dp(10), dp(12), dp(10))
+        setPadding(dp(6), dp(6), dp(6), dp(6))
     }
     private val scroll = object : ScrollView(context) {
         override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
@@ -58,13 +62,20 @@ internal class ColorConsistencyDialog(
         }
     }.apply {
         tag = "color-consistency-panel"
-        setBackgroundColor(colors.surface.toArgb())
+        isVerticalScrollBarEnabled = false
         addView(content, FrameLayout.LayoutParams(-1, -2))
     }
     val dialog: AlertDialog = AlertDialog.Builder(context).setView(scroll).create()
 
     init {
-        dialog.setOnDismissListener { dismissed = true; pageGeneration++ }
+        dialog.window?.apply {
+            setGravity(Gravity.BOTTOM)
+            setWindowAnimations(0)
+            setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+            clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND)
+            setDimAmount(0f)
+        }
+        dialog.setOnDismissListener { dismissed = true; pageGeneration++; onClosed(this) }
         dialog.setOnKeyListener { _, key, event ->
             if (key == KeyEvent.KEYCODE_BACK && back != null) {
                 if (event.action == KeyEvent.ACTION_UP && !event.isCanceled) back?.invoke()
@@ -79,17 +90,18 @@ internal class ColorConsistencyDialog(
 
     fun show() {
         if (dismissed || dialog.isShowing) return
+        target = output()
         showOverview()
         dialog.show()
         pageShownAt = SystemClock.uptimeMillis()
         dialog.window?.apply {
-            setGravity(if (television) Gravity.END or Gravity.CENTER_VERTICAL else Gravity.BOTTOM)
-            setLayout(minOf(dp(380), context.resources.displayMetrics.widthPixels - dp(24)),
+            clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND)
+            setLayout(minOf(dp(if (television) 510 else 472), context.resources.displayMetrics.widthPixels - dp(12)),
                 WindowManager.LayoutParams.WRAP_CONTENT)
-            setBackgroundDrawableResource(android.R.color.transparent)
+            attributes = attributes.apply { y = dp(if (television) 16 else 6) }
             setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN)
         }
-        focus("color-auto-${value.autoLevel}")
+        focus(if (target == PictureEditTarget()) "color-auto-${value.autoLevel}" else "color-hdr-open")
     }
 
     fun dismiss() {
@@ -98,13 +110,32 @@ internal class ColorConsistencyDialog(
         dialog.dismiss()
     }
 
-    /** Analysis notifications must not recreate rows or steal the remote's current focus. */
-    fun refreshStatus() {
-        if (!dismissed) statusLabel?.text = statusNote()?.takeIf { it.isNotBlank() }
-            ?: if (value.autoLevel == 0) "영상별 자동 맞춤이 꺼져 있습니다." else "재생 중인 영상의 맞춤 상태를 확인합니다."
+    fun refreshOutput() {
+        val now = SystemClock.uptimeMillis()
+        if (dismissed || !dialog.isShowing || now < nextRefresh) return
+        nextRefresh = now + 400L
+        val next = output()
+        if (target != next) {
+            target = next
+            showOverview()
+        } else refreshStatus()
     }
 
-    private fun beginPage(title: String, description: String) {
+    /** The status can change without moving the slider or taking focus. */
+    fun refreshStatus() {
+        if (dismissed) return
+        val label = statusLabel ?: return
+        val note = statusNote()?.takeIf { it.isNotBlank() }
+            ?: if (value.autoLevel == 0) "영상별 자동 맞춤 꺼짐" else "영상 색감 분석 중"
+        if (label.text != note) label.text = note
+    }
+
+    private fun surface() = GradientDrawable().apply {
+        cornerRadius = dp(14).toFloat()
+        setColor(this@ColorConsistencyDialog.colors.surface.copy(alpha = .94f).toArgb())
+    }
+
+    private fun beginPage() {
         pageGeneration++
         pageShownAt = SystemClock.uptimeMillis()
         back = null
@@ -113,149 +144,135 @@ internal class ColorConsistencyDialog(
         focusRows.clear()
         content.removeAllViews()
         scroll.scrollTo(0, 0)
-        content.addView(text(title, 16f).apply {
-            tag = "color-page-title"
-            setPadding(dp(4), 0, dp(4), dp(8))
-        }, matchWrap())
-        content.addView(text(description, 12f, secondary = true).apply {
-            setPadding(dp(4), 0, dp(4), dp(8))
-        }, matchWrap())
+        content.background = surface()
+        value = current().normalized()
     }
 
     private fun showOverview(preferred: String = "color-auto-${value.autoLevel}") {
-        value = current().normalized()
-        beginPage("색감 균일화", "영상별 자동 맞춤과 기기별 화면 보정을 따로 저장합니다. SDR 영상에 적용하며 HDR 색감은 변경하지 않습니다.")
-        content.addView(text("영상별 자동 맞춤", 14f).apply {
-            setPadding(dp(4), dp(4), dp(4), dp(4))
-        }, matchWrap())
+        beginPage()
+        val header = strip()
+        header.addView(text("색감 균일화", 16f).apply {
+            tag = "color-page-title"
+            setPadding(dp(8), dp(4), dp(8), dp(4))
+        }, LinearLayout.LayoutParams(0, -2, 1f))
+        if (target != PictureEditTarget()) {
+            val hdr = target.automatic != null
+            content.addView(text(if (hdr) "HDR10은 영상 보정에서 중간 밝기를 조절할 수 있습니다."
+                else target.unavailable.orEmpty(), 13f, secondary = true).apply {
+                setPadding(dp(8), dp(4), dp(8), dp(4))
+            }, matchWrap())
+            val actions = strip()
+            if (hdr) action(actions, "중간 밝기 조절", "color-hdr-open", weight = 2f) { onOpenHdr() }
+            action(actions, "닫기", "color-close") { dismiss() }
+            finishPage(if (hdr) "color-hdr-open" else "color-close")
+            return
+        }
+        header.addView(text("영상별 자동 맞춤", 13f, secondary = true).apply { setPadding(0, 0, dp(8), 0) })
+        val modes = strip()
         listOf("끔", "약하게", "표준").forEachIndexed { level, label ->
-            action((if (value.autoLevel == level) "✓ " else "") + label, "color-auto-$level") {
-                apply(value.copy(autoLevel = level))
-                showOverview("color-auto-$level")
-            }
+            val selected = value.autoLevel == level
+            action(modes, (if (selected) "✓ " else "") + label, "color-auto-$level") {
+                if (value.autoLevel != level) {
+                    apply(value.copy(autoLevel = level))
+                    showOverview("color-auto-$level")
+                }
+            }.isSelected = selected
         }
-        content.addView(text("설정창을 닫은 뒤 잠시 분석하여 밝기·채도 차이를 줄입니다. 분석이 끝나면 같은 보정값을 유지합니다.",
-            12f, secondary = true).apply { setPadding(dp(4), dp(4), dp(4), dp(8)) }, matchWrap())
-        addStatus()
-        action("현재 영상 다시 맞춤", "color-reanalyze", enabled = value.autoLevel > 0) {
+        addStatus(content)
+        val actions = strip()
+        action(actions, "다시 맞춤", "color-reanalyze", enabled = value.autoLevel > 0, weight = 1.3f) {
             onReanalyze()
-            dismiss()
-        }
-        val deviceDescription = if (value.deviceEnabled) "켬" else "끔"
-        action("기기 화면 맞춤 · $deviceDescription", "color-device-open") { showDevice() }
-        action("닫기", "color-close") { dismiss() }
+            refreshStatus()
+        }.contentDescription = "현재 영상 다시 맞춤"
+        action(actions, "기기 화면 맞춤 · ${if (value.deviceEnabled) "켬" else "끔"}",
+            "color-device-open", weight = 2.3f) { showDevice() }
+        action(actions, "닫기", "color-close") { dismiss() }
         finishPage(preferred)
     }
 
     private fun showDevice(preferred: String = "color-device-enabled") {
-        value = current().normalized()
-        beginPage("기기 화면 맞춤", "같은 기준 화면을 다른 기기와 비교해 회색과 색감을 맞추세요. 패널 차이를 줄이는 수동 보정이며 설정은 이 기기에 저장됩니다.")
+        beginPage()
+        content.background = null
         back = { showOverview("color-device-open") }
-        action("기기 보정 · ${if (value.deviceEnabled) "켬" else "끔"}", "color-device-enabled") {
+        val header = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            background = surface()
+            content.addView(this, matchWrap())
+        }
+        val row = strip(header)
+        action(row, if (value.deviceEnabled) "기기 보정 · 켬" else "기기 보정 켜기", "color-device-enabled") {
             apply(value.copy(deviceEnabled = !value.deviceEnabled))
-            showDevice("color-device-enabled")
+            showDevice(if (value.deviceEnabled) "color-device-brightness" else "color-device-enabled")
         }
         chart = ColorReferenceView(context).apply {
             tag = "color-reference"
-            contentDescription = "기기 보정 기준 화면: 검정부터 흰색까지의 회색 단계와 색상 막대"
+            contentDescription = "기기 보정 기준 화면 · 회색 단계와 색상 막대"
             update(value.effectiveDevice())
-            content.addView(this, LinearLayout.LayoutParams(-1, dp(100)).apply {
-                setMargins(dp(4), dp(8), dp(4), dp(8))
-            })
+            row.addView(this, LinearLayout.LayoutParams(0, dp(28), 1.45f).apply { marginEnd = dp(10) })
         }
-        content.addView(text("회색 단계가 구분되고 회색에 붉거나 푸른 기운이 덜 보이도록 조절합니다." +
-            if (television) "\n좌우로 조절 · 위아래로 이동" else "\n− / + 버튼으로 조절",
-            12f, secondary = true).apply { setPadding(dp(4), 0, dp(4), dp(8)) }, matchWrap())
-        adjustment("밝기", "color-device-brightness", -10..10, { it.brightness }) { c, n -> c.copy(brightness = n) }
-        adjustment("대비", "color-device-contrast", -10..10, { it.contrast }) { c, n -> c.copy(contrast = n) }
-        adjustment("채도", "color-device-saturation", -20..20, { it.saturation }) { c, n -> c.copy(saturation = n) }
-        adjustment("색온도", "color-device-temperature", -20..20, { it.temperature }) { c, n -> c.copy(temperature = n) }
-        adjustment("녹색·자홍 균형", "color-device-tint", -20..20, { it.tint }) { c, n -> c.copy(tint = n) }
-        content.addView(text("색온도: − 차갑게 / + 따뜻하게\n녹색·자홍 균형: − 녹색 / + 자홍",
-            12f, secondary = true).apply { setPadding(dp(4), dp(4), dp(4), dp(8)) }, matchWrap())
-        addStatus()
-        action("기기 보정 초기화", "color-device-reset") {
+        addStatus(header)
+        val controls = PictureLiveControls(context, television, colors, focusRows, ::button)
+        controls.support = header
+        content.addView(controls, matchWrap())
+        fun channel(label: String, key: String, range: IntRange, read: (DeviceColorCalibration) -> Int,
+                    change: (DeviceColorCalibration, Int) -> DeviceColorCalibration) {
+            val trackLabel = when (key) {
+                "temperature" -> "색온도\n차갑게 ↔ 따뜻하게"
+                "tint" -> "색조\n녹색 ↔ 자홍"
+                else -> label
+            }
+            controls.addChannel(label, "color-device-$key", range, { read(value.device) }, ::signed,
+                enabled = value.deviceEnabled, trackLabel = trackLabel) { amount ->
+                if (value.deviceEnabled) apply(value.copy(device = change(value.device, amount)))
+            }
+        }
+        channel("밝기", "brightness", -10..10, { it.brightness }) { c, n -> c.copy(brightness = n) }
+        channel("대비", "contrast", -10..10, { it.contrast }) { c, n -> c.copy(contrast = n) }
+        channel("채도", "saturation", -20..20, { it.saturation }) { c, n -> c.copy(saturation = n) }
+        channel("색온도", "temperature", -20..20, { it.temperature }) { c, n -> c.copy(temperature = n) }
+        channel("색조", "tint", -20..20, { it.tint }) { c, n -> c.copy(tint = n) }
+        controls.addAction("기기 초기화", "color-device-reset", 1.4f) {
             apply(value.copy(deviceEnabled = false, device = DeviceColorCalibration()))
-            showDevice("color-device-reset")
+            showDevice("color-device-enabled")
         }
-        action("색감 균일화로", "color-device-back") { showOverview("color-device-open") }
-        action("닫기", "color-close") { dismiss() }
+        controls.addAction("색감 균일화로", "color-device-back", 1.6f) { showOverview("color-device-open") }
+        controls.addAction("닫기", "color-close") { dismiss() }
         finishPage(preferred)
     }
 
-    private fun adjustment(label: String, tagName: String, range: IntRange,
-        read: (DeviceColorCalibration) -> Int, change: (DeviceColorCalibration, Int) -> DeviceColorCalibration) {
-        val enabled = value.deviceEnabled
-        val amount = text(signed(read(value.device)), 13f).apply { tag = "$tagName-value"; gravity = Gravity.CENTER }
-        val row = LinearLayout(context).apply {
-            id = View.generateViewId(); tag = tagName
-            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
-            isFocusable = television && enabled; isEnabled = enabled
-            alpha = if (enabled) 1f else .5f
-            setPadding(dp(4), 0, 0, 0)
-            highlight(this)
-        }
-        fun updateDescription() { row.contentDescription = "$label, ${signed(read(value.device))}, 좌우로 조절" }
-        fun changeBy(delta: Int) {
-            if (!value.deviceEnabled) return
-            val next = (read(value.device) + delta).coerceIn(range)
-            if (next == read(value.device)) return
-            apply(value.copy(device = change(value.device, next)))
-            amount.text = signed(read(value.device))
-            updateDescription()
-        }
-        row.addView(text(label, 13f), LinearLayout.LayoutParams(0, -2, 1f))
-        val minus = button("−", "$tagName-minus") { changeBy(-1) }.apply {
-            contentDescription = "$label 낮추기"; isFocusable = !television && enabled; isEnabled = enabled
-        }
-        val plus = button("+", "$tagName-plus") { changeBy(1) }.apply {
-            contentDescription = "$label 높이기"; isFocusable = !television && enabled; isEnabled = enabled
-        }
-        row.addView(minus, LinearLayout.LayoutParams(dp(44), dp(44)))
-        row.addView(amount, LinearLayout.LayoutParams(dp(34), dp(44)))
-        row.addView(plus, LinearLayout.LayoutParams(dp(44), dp(44)))
-        if (television) {
-            row.descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS
-            row.setOnKeyListener { _, key, event ->
-                if (key !in setOf(KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_DPAD_RIGHT)) false
-                else {
-                    if (event.action == KeyEvent.ACTION_DOWN) changeBy(if (key == KeyEvent.KEYCODE_DPAD_LEFT) -1 else 1)
-                    true
-                }
-            }
-            if (enabled) focusRows += row
-        } else if (enabled) { focusRows += minus; focusRows += plus }
-        updateDescription()
-        content.addView(row, LinearLayout.LayoutParams(-1, dp(48)))
+    private fun strip(host: LinearLayout = content) = LinearLayout(context).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+        host.addView(this, matchWrap())
     }
 
-    private fun addStatus() {
+    private fun addStatus(host: LinearLayout) {
         statusLabel = text("", 12f, secondary = true).apply {
             tag = "color-status"
-            setPadding(dp(4), dp(4), dp(4), dp(8))
-            content.addView(this, matchWrap())
+            gravity = Gravity.CENTER
+            setPadding(dp(4), dp(3), dp(4), dp(5))
+            host.addView(this, matchWrap())
         }
         refreshStatus()
     }
 
     private fun apply(settings: ColorConsistencySettings) {
-        value = settings.normalized()
-        onApply(value)
+        onApply(settings.normalized())
         value = current().normalized()
         chart?.update(value.effectiveDevice())
         refreshStatus()
     }
 
-    private fun action(label: String, tagName: String, enabled: Boolean = true, onClick: () -> Unit) {
+    private fun action(row: LinearLayout, label: String, tagName: String, enabled: Boolean = true,
+                       weight: Float = 1f, onClick: () -> Unit): Button {
         val view = button(label, tagName, onClick).apply {
-            isEnabled = enabled; isFocusable = enabled
-            setSingleLine(false)
-            gravity = Gravity.CENTER_VERTICAL or Gravity.START
+            isEnabled = enabled
+            isFocusable = enabled
             alpha = if (enabled) 1f else .5f
-            setPadding(dp(8), dp(4), dp(8), dp(4))
         }
-        content.addView(view, matchWrap())
+        row.addView(view, LinearLayout.LayoutParams(0, dp(48), weight))
         if (enabled) focusRows += view
+        return view
     }
 
     private fun button(label: String, tagName: String, operation: () -> Unit) = Button(context).apply {
@@ -282,6 +299,10 @@ internal class ColorConsistencyDialog(
         view.background = StateListDrawable().apply {
             addState(intArrayOf(android.R.attr.state_pressed), selected())
             addState(intArrayOf(android.R.attr.state_focused), selected())
+            addState(intArrayOf(android.R.attr.state_selected), GradientDrawable().apply {
+                cornerRadius = dp(9).toFloat()
+                setColor(this@ColorConsistencyDialog.colors.primary.copy(alpha = .16f).toArgb())
+            })
             addState(intArrayOf(), ColorDrawable(Color.TRANSPARENT))
         }
         view.backgroundTintList = null; view.stateListAnimator = null; view.elevation = 0f
@@ -291,7 +312,10 @@ internal class ColorConsistencyDialog(
         if (television) focusRows.forEachIndexed { index, view ->
             view.nextFocusUpId = focusRows.getOrNull(index - 1)?.id ?: view.id
             view.nextFocusDownId = focusRows.getOrNull(index + 1)?.id ?: view.id
-            view.nextFocusLeftId = view.id; view.nextFocusRightId = view.id
+            val siblings = focusRows.filter { it.parent === view.parent }
+            val column = siblings.indexOf(view)
+            view.nextFocusLeftId = siblings.getOrNull(column - 1)?.id ?: view.id
+            view.nextFocusRightId = siblings.getOrNull(column + 1)?.id ?: view.id
         }
         focus(preferred)
     }

@@ -9,6 +9,15 @@ import kotlin.math.sqrt
 internal data class VideoColorAdjustment(val brightness: Int = 0, val contrast: Int = 0,
     val saturation: Int = 0)
 
+/** Only these two results are retained for the current video, never its sample pixels. */
+internal data class VideoColorLevels(val weak: VideoColorAdjustment, val standard: VideoColorAdjustment) {
+    fun forLevel(level: Int): VideoColorAdjustment = when (level) {
+        1 -> weak
+        2 -> standard
+        else -> VideoColorAdjustment()
+    }
+}
+
 /**
  * Consumes a few small SDR samples before its adjustment is applied, then locks the result.
  * The host owns timing/cropping and must never feed already auto-corrected frames back here.
@@ -18,6 +27,8 @@ internal data class VideoColorAdjustment(val brightness: Int = 0, val contrast: 
 internal class VideoColorNormalizer(level: Int) {
     private val level = level.coerceIn(0, 2)
     private val samples = mutableListOf<VideoColorSample>()
+    var levels: VideoColorLevels? = null
+        private set
     var adjustment: VideoColorAdjustment = VideoColorAdjustment()
         private set
     var complete: Boolean = this.level == 0
@@ -45,7 +56,10 @@ internal class VideoColorNormalizer(level: Int) {
 
     private fun finishIfReady(): Boolean {
         if (samples.size >= REQUIRED_SAMPLES) {
-            adjustment = deriveVideoColorAdjustment(samples, level)
+            val measured = VideoColorLevels(deriveVideoColorAdjustment(samples, 1),
+                deriveVideoColorAdjustment(samples, 2))
+            levels = measured
+            adjustment = measured.forLevel(level)
             complete = true
         } else if (attempts >= MAX_ATTEMPTS) {
             complete = true
