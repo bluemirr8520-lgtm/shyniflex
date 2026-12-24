@@ -7,7 +7,10 @@ import android.view.Gravity
 import android.view.InputDevice
 import android.view.KeyCharacterMap
 import android.view.KeyEvent
+import android.view.MotionEvent
+import android.view.WindowManager
 import android.view.View
+import android.widget.SeekBar
 import android.widget.TextView
 import androidx.activity.ComponentActivity
 import androidx.test.core.app.ActivityScenario
@@ -60,7 +63,9 @@ class PictureSettingsDialogTest {
 
     @Test fun touchAdjustmentsPersistIndependentSharpnessAndContrast() {
         show(television = false)
+        tap("picture-contrast")
         tap("picture-contrast-minus")
+        tap("picture-sharpness")
         tap("picture-sharpness-plus")
         val look = PictureSettings(contrast = -1, sharpness = 1)
         scenario.onActivity {
@@ -76,6 +81,58 @@ class PictureSettingsDialogTest {
         scenario.onActivity { assertEquals(look, current) }
         click("picture-optimized-default")
         scenario.onActivity { assertEquals(PictureSettings(), store.readCurrent()) }
+    }
+
+    @Test fun undimmedTouchTrackPreviewsBeforeTheFingerLifts() {
+        show(television = false)
+        scenario.onActivity {
+            val window = helper.dialog.window!!
+            assertEquals(0f, window.attributes.dimAmount, 0f)
+            assertEquals(0, window.attributes.flags and WindowManager.LayoutParams.FLAG_DIM_BEHIND)
+            val bar = view("picture-brightness-slider") as SeekBar
+            val start = SystemClock.uptimeMillis()
+            fun send(action: Int, fraction: Float) {
+                val event = MotionEvent.obtain(start, SystemClock.uptimeMillis(), action,
+                    bar.width * fraction, bar.height / 2f, 0)
+                try { assertTrue(bar.dispatchTouchEvent(event)) } finally { event.recycle() }
+            }
+            send(MotionEvent.ACTION_DOWN, .50f)
+            send(MotionEvent.ACTION_MOVE, .85f)
+            assertTrue("drag must preview before UP", current.brightness > 0)
+            send(MotionEvent.ACTION_MOVE, .15f)
+            assertTrue(current.brightness < 0)
+            send(MotionEvent.ACTION_UP, .15f)
+            assertTrue(helper.dialog.isShowing)
+            assertEquals(current, store.readCurrent())
+            assertEquals(0, current.contrast)
+        }
+    }
+
+    @Test fun hdrControlsKeepSdrSeparateAndFollowOutputChanges() {
+        var target = PictureEditTarget(HdrMidtones.Profile(24))
+        var overridePercent: Int? = null
+        scenario.onActivity { activity ->
+            helper = PictureSettingsDialog(activity, false, { current }, { fail("unexpected SDR edit") },
+                output = { target }, hdrAmount = { overridePercent }, onHdrChange = { overridePercent = it })
+            helper.show()
+        }
+        awaitTouchWindow()
+        scenario.onActivity {
+            assertNull(helper.dialog.window!!.decorView.findViewWithTag<View>("picture-brightness"))
+            assertEquals(24, (view("picture-hdr-midtone-slider") as SeekBar).progress)
+        }
+        click("picture-hdr-midtone-plus")
+        assertEquals(25, overridePercent)
+        click("picture-hdr-auto")
+        assertNull(overridePercent)
+        scenario.onActivity {
+            assertEquals(24, (view("picture-hdr-midtone-slider") as SeekBar).progress)
+            target = PictureEditTarget(unavailable = "직접 출력")
+            helper.refreshOutput()
+            assertNull(helper.dialog.window!!.decorView.findViewWithTag<View>("picture-hdr-midtone"))
+            assertNull(helper.dialog.window!!.decorView.findViewWithTag<View>("picture-brightness"))
+            assertNotNull(view("picture-close"))
+        }
     }
 
     @Test fun retiredShaderReopensOffWithManualOptionsIntact() {
@@ -141,6 +198,8 @@ class PictureSettingsDialogTest {
     @Test fun remoteAdjustmentsPreserveFocusAndSupportNoteWhileDownNavigates() {
         show()
         val originalWindow = helper.dialog.window
+        assertEquals(Gravity.BOTTOM, originalWindow!!.attributes.gravity)
+        assertEquals(0f, originalWindow.attributes.dimAmount, 0f)
         val originalRow = onMainView("picture-brightness")
         press(KeyEvent.KEYCODE_DPAD_RIGHT)
         scenario.onActivity {

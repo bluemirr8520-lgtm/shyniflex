@@ -8,6 +8,18 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class HdrMidtonesTest {
+    @Test fun manualZeroIsDistinctFromAutoAndCannotPromoteAnUnsupportedScreen() {
+        val auto = HdrMidtones.Profile(24)
+        assertSame(auto, HdrMidtones.withOverride(auto, null))
+        assertSame(auto, HdrMidtones.withOverride(auto, -1))
+        assertSame(auto, HdrMidtones.withOverride(auto, 41))
+        assertEquals(0.0, HdrMidtones.withOverride(auto, 0).logGain, 0.0)
+        assertEquals(40, HdrMidtones.withOverride(auto, 40).gainPercent)
+        assertNull(HdrMidtones.profile(false, 500f)?.let { HdrMidtones.withOverride(it, 25) })
+        assertEquals(HdrMidtones.linearGlsl(auto),
+            HdrMidtones.linearUniformGlsl().replace("uMidtoneLogGain", auto.logGain.toString()))
+    }
+
     @Test fun onlyHdr10DisplaysReceiveBoundedGainAndMissingPeakIsSafe() {
         assertNull(HdrMidtones.profile(false, 500f))
         assertNull(HdrMidtones.forDisplay(null))
@@ -45,7 +57,7 @@ class HdrMidtonesTest {
     }
 
     @Test fun pqAndLinearCurvesPreserveBlacksHighlightsAndColorWithinOneCode() {
-        for (gain in listOf(20, 24, 30)) {
+        for (gain in HdrMidtones.manualRange) {
             val profile = HdrMidtones.Profile(gain)
             val pq = HdrMidtones.pqGlsl(profile)
             val linearShader = HdrMidtones.linearGlsl(profile)

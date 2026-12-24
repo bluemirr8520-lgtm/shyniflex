@@ -1,10 +1,10 @@
 # 네이티브 대응 소스
 
-PLEXMINI 1.0.61 버전은 공식 mpv-android **2026-09-17**의 ARM64·ARMv7·x86_64 라이브러리 중 27개를 사용하며, libmpv.so는 Android EGL PQ와 GLES 컴퓨트 셰이더 패치를 적용한 빌드를 사용합니다. 전체 대응 소스는 APK와 함께 제공하는 `PLEXMINI-1.0.61-corresponding-source.zip`이며, 그 안의 `app-source.zip`이 해당 빌드의 앱 소스입니다.
+PLEXMINI 1.0.62 버전은 공식 mpv-android **2026-09-17**의 ARM64·ARMv7·x86_64 라이브러리 중 27개를 사용하며, libmpv.so는 Android EGL PQ와 GLES 컴퓨트 셰이더 패치를 적용한 빌드를 사용합니다. 전체 대응 소스는 APK와 함께 제공하는 `PLEXMINI-1.0.62-corresponding-source.zip`이며, 그 안의 `app-source.zip`이 해당 빌드의 앱 소스입니다.
 
-- [통합 APK](https://github.com/bluemirr8520-lgtm/shyniflex/releases/tag/plexmini-renewed-v1.0.61)
-- [전체 대응 소스 ZIP](https://github.com/bluemirr8520-lgtm/shyniflex/releases/download/plexmini-renewed-v1.0.61/PLEXMINI-1.0.61-corresponding-source.zip)
-- [앱 소스 태그 plexmini-renewed-v1.0.61](https://github.com/bluemirr8520-lgtm/shyniflex/tree/plexmini-renewed-v1.0.61)
+- [통합 APK](https://github.com/bluemirr8520-lgtm/shyniflex/releases/tag/plexmini-renewed-v1.0.62)
+- [전체 대응 소스 ZIP](https://github.com/bluemirr8520-lgtm/shyniflex/releases/download/plexmini-renewed-v1.0.62/PLEXMINI-1.0.62-corresponding-source.zip)
+- [앱 소스 태그 plexmini-renewed-v1.0.62](https://github.com/bluemirr8520-lgtm/shyniflex/tree/plexmini-renewed-v1.0.62)
 
 이 배포의 통합 APK와 대응 소스 ZIP은 세 CPU의 네이티브 런타임과 전체 네이티브 소스를 함께 제공합니다.
 

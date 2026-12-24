@@ -26,6 +26,17 @@ internal fun removeRetiredVideoSettings(settings: SharedPreferences, hdr: Shared
 }
 
 internal class PictureSettingsStore(private val preferences: SharedPreferences) {
+    // A missing key follows the current display. Explicit zero means no lift.
+    fun readMidtonePercent(): Int? =
+        (preferences.all[MIDTONE_KEY] as? Int)?.takeIf { it in HdrMidtones.manualRange }
+
+    fun writeMidtonePercent(percent: Int?) {
+        val edit = preferences.edit()
+        if (percent != null && percent in HdrMidtones.manualRange) edit.putInt(MIDTONE_KEY, percent)
+        else edit.remove(MIDTONE_KEY)
+        edit.apply()
+    }
+
     fun readCurrent(): PictureSettings = synchronized(lock) {
         val stored = preferences.all[CURRENT_KEY]
         if (stored == null) return@synchronized defaultAndroidPicture
@@ -71,6 +82,7 @@ internal class PictureSettingsStore(private val preferences: SharedPreferences) 
 
     private companion object {
         const val CURRENT_KEY = "picture_settings_v1"
+        const val MIDTONE_KEY = "hdr10_midtone_lift_v1"
         const val SELECTED_KEY = "picture_selected_preset_v1"
         const val PLEZY_DEFAULT_MIGRATED_KEY = "picture_plezy_default_migrated_v1"
         // Older releases also set this marker after saving an explicit playback preference.

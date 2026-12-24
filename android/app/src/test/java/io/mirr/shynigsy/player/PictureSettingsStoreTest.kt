@@ -6,6 +6,27 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class PictureSettingsStoreTest {
+    @Test fun hdrMidtonePreferenceIsIndependentOfSdrAndSurvivesZero() {
+        val prefs = MemoryPreferences()
+        val store = PictureSettingsStore(prefs)
+        val sdr = PictureSettings(brightness = -6, contrast = 7, saturation = 10, sharpness = 5)
+        store.writeCurrent(sdr)
+        assertNull(store.readMidtonePercent())
+        for (gain in listOf(0, 40, 21)) {
+            store.writeMidtonePercent(gain)
+            removeRetiredVideoSettings(prefs, MemoryPreferences())
+            assertEquals(gain, PictureSettingsStore(prefs).readMidtonePercent())
+            assertEquals(sdr, store.readCurrent())
+        }
+        store.writeMidtonePercent(null)
+        assertNull(store.readMidtonePercent())
+        prefs.edit().putString("hdr10_midtone_lift_v1", "legacy").apply()
+        assertNull(store.readMidtonePercent())
+        prefs.edit().putInt("hdr10_midtone_lift_v1", 999).apply()
+        assertNull(store.readMidtonePercent())
+        assertEquals(sdr, store.readCurrent())
+    }
+
 
     @Test fun retiredShaderSelectionIsRemovedWithoutRewritingOtherPreferences() {
         val removed = listOf("c4f16", "c4f32").flatMap { model ->

@@ -48,6 +48,51 @@ internal fun mpvMidtoneSource(profile: HdrMidtones.Profile): String =
         |}
     """.trimMargin()
 
+/**
+ * Main-thread handoff to the existing PQ pass. A slider cannot opt a stream into
+ * HDR. Only a verified window supplies the automatic profile, and losing it
+ * cancels any queued edit. The latest preference survives until the next window.
+ */
+internal class MpvHdrPreview(
+    private val clock: () -> Long,
+    private val schedule: (Runnable, Long) -> Unit,
+    private val cancel: (Runnable) -> Unit,
+    private val install: (HdrMidtones.Profile?) -> Unit,
+) : Runnable {
+    var automatic: HdrMidtones.Profile? = null
+        private set
+    private var percent: Int? = null
+    private var pending = false
+    private var nextPreviewMs = 0L
+
+    fun output(profile: HdrMidtones.Profile?) {
+        if (automatic == profile) return
+        if (pending) cancel(this)
+        pending = false
+        automatic = profile
+        nextPreviewMs = 0L
+        install(profile?.let { HdrMidtones.withOverride(it, percent) })
+    }
+
+    fun adjust(value: Int?) {
+        if (percent == value) return
+        percent = value
+        if (automatic == null || pending) return
+        // Preview immediately, then coalesce repeats without pushing out the deadline.
+        if (clock() >= nextPreviewMs) run() else {
+            pending = true
+            schedule(this, nextPreviewMs)
+        }
+    }
+
+    override fun run() {
+        pending = false
+        val profile = automatic ?: return
+        nextPreviewMs = clock() + 100L
+        install(HdrMidtones.withOverride(profile, percent))
+    }
+}
+
 /** Observe the existing one-second playback timer. Skip shader compilation and
  * decoder startup, then require two consecutive lossy windows. The player owns
  * the per-source rejection so that a seek cannot re-enable a failed hook. */
@@ -60,6 +105,11 @@ internal class MpvHdrDropGuard {
         since = nowMs
         baseline = null
         previousLoss = false
+    }
+
+    // A live gain change must not repeatedly restart the warm-up period.
+    fun installed(nowMs: Long) {
+        if (since == null) reset(nowMs)
     }
 
     fun due(nowMs: Long): Boolean {

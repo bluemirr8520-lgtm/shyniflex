@@ -7,6 +7,7 @@ import androidx.media3.common.C
 import androidx.media3.common.Format
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
+import androidx.media3.common.VideoFrameProcessor
 import androidx.media3.common.VideoFrameProcessingException
 import androidx.media3.common.util.GlProgram
 import androidx.media3.common.util.GlUtil
@@ -39,6 +40,10 @@ internal fun exoMidtoneFormat(format: Format): Boolean {
 
 internal enum class ExoOutputRoute { DIRECT, SDR, MIDTONES }
 
+/** REDRAW replays the current graph. Replacing that graph with SDR effects would lose HDR. */
+internal fun exoEffectMessageAllowed(output: ExoOutputRoute, message: Any?): Boolean =
+    output == ExoOutputRoute.SDR || output == ExoOutputRoute.MIDTONES && message == VideoFrameProcessor.REDRAW
+
 /** No GL probing for SDR, tunneling, ambiguous tracks, or when retrying without effects. */
 internal fun exoOutputRoute(formats: Array<out Format>, tunneling: Boolean, sdk: Int,
     profile: HdrMidtones.Profile?, glReady: () -> Boolean): ExoOutputRoute = when {
@@ -58,6 +63,15 @@ internal class ExoHdrMidtoneRoute(private val profile: HdrMidtones.Profile?) {
     @Volatile private var route: ExoOutputRoute? = null
     val active get() = route == ExoOutputRoute.MIDTONES
     val direct get() = route == ExoOutputRoute.DIRECT
+    val automaticHdrMidtones get() = profile
+    @Volatile internal var midtoneLogGain = profile?.logGain?.toFloat() ?: 0f
+        private set
+
+    // Publish one value to the GL thread. Leave the display profile and routing checks intact.
+    fun setHdrMidtonePercent(percent: Int?) {
+        val automatic = profile ?: return
+        midtoneLogGain = HdrMidtones.withOverride(automatic, percent).logGain.toFloat()
+    }
 
     // A TV or an external display can change its HDR capability without resizing
     // the Surface. Wait for two matching readings across HDMI renegotiation.
@@ -92,11 +106,13 @@ internal class ExoHdrMidtoneRoute(private val profile: HdrMidtones.Profile?) {
 
         override fun handleMessage(messageType: Int, message: Any?) {
             if (messageType == Renderer.MSG_SET_VIDEO_EFFECTS) {
-                when (route) {
-                    null -> { pendingSdrEffects = message; return }
-                    ExoOutputRoute.SDR -> graphAttached = true
-                    else -> return // Never install manual SDR changes over HDR or a protected surface.
+                val output = route
+                if (output == null) {
+                    if (message != VideoFrameProcessor.REDRAW) pendingSdrEffects = message
+                    return
                 }
+                if (!exoEffectMessageAllowed(output, message)) return
+                graphAttached = true
             }
             super.handleMessage(messageType, message)
         }
@@ -109,7 +125,7 @@ internal class ExoHdrMidtoneRoute(private val profile: HdrMidtones.Profile?) {
                 route = target
                 if (active) {
                     graphAttached = true
-                    codec.setVideoEffects(listOf(ExoHdrMidtoneEffect(requireNotNull(profile))))
+                    codec.setVideoEffects(listOf(ExoHdrMidtoneEffect { midtoneLogGain }))
                 } else if (target == ExoOutputRoute.SDR) {
                     pendingSdrEffects?.let {
                         graphAttached = true
@@ -143,21 +159,22 @@ internal class ExoHdrMidtoneRoute(private val profile: HdrMidtones.Profile?) {
 }
 
 @UnstableApi
-private class ExoHdrMidtoneEffect(private val profile: HdrMidtones.Profile) : GlEffect {
+private class ExoHdrMidtoneEffect(private val logGain: () -> Float) : GlEffect {
     override fun isNoOp(inputWidth: Int, inputHeight: Int) = false
 
     override fun toGlShaderProgram(context: Context, useHdr: Boolean): GlShaderProgram {
         if (!useHdr) throw VideoFrameProcessingException("PQ output unavailable")
-        return ExoHdrMidtoneProgram(profile)
+        return ExoHdrMidtoneProgram(logGain)
     }
 }
 
 /** Media3's high precision HDR textures use linear BT.2020 with 1.0 representing 10,000 nits. */
-internal fun exoMidtoneFragmentShader(profile: HdrMidtones.Profile) = """
+internal fun exoMidtoneFragmentShader() = """
 precision highp float;
 uniform highp sampler2D uTexSampler;
+uniform highp float uMidtoneLogGain;
 varying highp vec2 vTexSamplingCoord;
-${HdrMidtones.linearGlsl(profile)}
+${HdrMidtones.linearUniformGlsl()}
 void main() {
     vec4 source = texture2D(uTexSampler, vTexSamplingCoord);
     gl_FragColor = vec4(liftLinearMidtones(source.rgb), source.a);
@@ -165,9 +182,9 @@ void main() {
 """
 
 @UnstableApi
-private class ExoHdrMidtoneProgram(profile: HdrMidtones.Profile) : BaseGlShaderProgram(true, 1) {
+private class ExoHdrMidtoneProgram(private val logGain: () -> Float) : BaseGlShaderProgram(true, 1) {
     private val program = try {
-        GlProgram(EXO_NOISE_VERTEX_SHADER, exoMidtoneFragmentShader(profile)).apply {
+        GlProgram(EXO_NOISE_VERTEX_SHADER, exoMidtoneFragmentShader()).apply {
             setBufferAttribute("aFramePosition", GlUtil.getNormalizedCoordinateBounds(), GlUtil.HOMOGENEOUS_COORDINATE_VECTOR_SIZE)
         }
     } catch (e: GlUtil.GlException) {
@@ -180,6 +197,7 @@ private class ExoHdrMidtoneProgram(profile: HdrMidtones.Profile) : BaseGlShaderP
         try {
             program.use()
             program.setSamplerTexIdUniform("uTexSampler", inputTexId, 0)
+            program.setFloatUniform("uMidtoneLogGain", logGain())
             program.bindAttributesAndUniforms()
             GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
             GlUtil.checkGlError()

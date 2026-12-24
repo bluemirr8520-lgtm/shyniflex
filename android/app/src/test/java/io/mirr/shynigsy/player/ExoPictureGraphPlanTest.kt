@@ -4,6 +4,68 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class ExoPictureGraphPlanTest {
+    @Test fun editingSdrRetainsTheInstalledPassAcrossNeutralUntilDismissed() {
+        val frame = 1920 to 1080
+        val neutral = PictureSettings()
+        val color = PictureSettings(brightness = 8)
+        val sharp = PictureSettings(sharpness = 9)
+        val upscale = PictureSettings(libraryShaderId = "plezy/quality_upscale")
+        for ((initial, reduced) in listOf(color to neutral, sharp to neutral, sharp to color,
+            upscale.copy(sharpness = 4) to upscale)) {
+            val graph = exoPictureGraphIdentity(initial, outputSize = frame)
+            val preview = exoPreviewGraph(graph, reduced, frame, editingSdr = true)
+            assertSame(graph, preview)
+            assertFalse(exoPictureGraphRequiresRestart(graph, preview))
+            val pipeline = ExoPicturePipeline(initial, graph.plan, frame)
+            val effect = requireNotNull(pipeline.color)
+            effect.update(reduced)
+            pipeline.noise?.update(reduced)
+            assertArrayEquals(exoPictureColorMatrix(reduced), effect.getMatrix(100, false), 0f)
+            pipeline.noise?.let { assertEquals(SpatialPicture(0), it.settings) }
+            assertEquals(graph, exoPreviewGraph(graph, initial, frame, editingSdr = true))
+            assertEquals(exoPictureGraphIdentity(reduced, outputSize = frame),
+                exoPreviewGraph(graph, reduced, frame, editingSdr = false))
+        }
+    }
+
+    @Test fun editingNeverReusesChangedQualityOrBypassedOrHdrGraphs() {
+        val frame = 1920 to 1080
+        val initial = PictureSettings(sharpness = 9, libraryShaderId = "plezy/quality_upscale")
+        val reduced = initial.copy(sharpness = 0)
+        val installed = exoPictureGraphIdentity(initial, outputSize = frame)
+        val neutral = PictureSettings()
+        val direct = exoPictureGraphIdentity(neutral)
+        val hdr = ExoPictureGraphIdentity(ExoPictureGraphPlan.HDR_MIDTONES, null)
+        for ((change, size) in listOf(reduced to (1280 to 720),
+            reduced.copy(libraryShaderId = "plezy/quality_detail") to frame, neutral to frame)) {
+            val plan = exoPreviewGraph(installed, change, size, editingSdr = true)
+            assertEquals(exoPictureGraphIdentity(change, outputSize = size), plan)
+            assertTrue(exoPictureGraphRequiresRestart(installed, plan))
+        }
+        val color = exoPictureGraphIdentity(PictureSettings(brightness = 6))
+        assertEquals(direct, exoPreviewGraph(color, initial, frame, editingSdr = true, bypassed = true))
+        assertEquals(direct, exoPreviewGraph(hdr, neutral, frame, editingSdr = true))
+        assertEquals(direct, exoPreviewGraph(direct, neutral, frame, editingSdr = true))
+        assertEquals(installed, exoPreviewGraph(direct, initial, frame, editingSdr = true))
+    }
+
+    @Test fun pausedLivePreviewOnlyQueuesOneRedrawWithoutStarvingRepeatInput() {
+        assertNull(exoPausedRedrawDelay(ready = false, playWhenReady = false, pending = false, editing = true))
+        assertNull(exoPausedRedrawDelay(ready = true, playWhenReady = true, pending = false, editing = true))
+        assertEquals(80L, exoPausedRedrawDelay(ready = true, playWhenReady = false, pending = false, editing = false))
+        var due: Long? = null
+        val frames = mutableListOf<Long>()
+        for (now in 0L..240L step 10) {
+            val delay = exoPausedRedrawDelay(true, false, due != null, editing = true)
+            if (delay != null) due = now + delay
+            if (now == due) {
+                frames.add(now)
+                due = null
+            }
+        }
+        assertEquals(listOf(50L, 110L, 170L, 230L), frames)
+    }
+
     @Test fun spatialLoadChangesKeepTheGraphAndManualValues() {
         val initial = PictureSettings(brightness = 7, darkNoise = 2, sharpness = 25)
         val pipeline = ExoPicturePipeline(initial, exoPictureGraphPlan(initial))

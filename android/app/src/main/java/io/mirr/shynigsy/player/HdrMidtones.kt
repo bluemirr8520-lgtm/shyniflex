@@ -5,12 +5,17 @@ import android.view.Display
 import java.util.Locale
 import kotlin.math.ln
 
-/** Shared HDR10 rendering intent. No persisted calibration, system brightness or mode changes. */
+/** Exposure control for a verified HDR10 output. Never changes the display's brightness or mode. */
 internal object HdrMidtones {
+    val manualRange = 0..40
+
     data class Profile(val gainPercent: Int) {
-        init { require(gainPercent in 1..30) }
+        init { require(gainPercent in manualRange) }
         val logGain get() = ln(1.0 + gainPercent / 100.0)
     }
+
+    fun withOverride(automatic: Profile, percent: Int?): Profile =
+        percent?.takeIf { it in manualRange }?.let(::Profile) ?: automatic
 
     // Only a conservative strength hint. Android's desired peak is not a panel measurement.
     fun profile(hdr10: Boolean, desiredPeak: Float): Profile? = when {
@@ -49,9 +54,9 @@ internal object HdrMidtones {
 
     // The peak component determines ONE exposure for the pixel, including saturated colours.
     // ST 2084 code points for 0.1 / 8 / 80 / 350 nits. Leave blacks and highlights untouched.
-    private fun exposure(profile: Profile) = """
+    private fun exposure(gain: String) = """
         float hdrMidtoneExposure(float peakPq) {
-            return ${profile.logGain} * smoothstep(0.06233687, 0.28239118, peakPq)
+            return $gain * smoothstep(0.06233687, 0.28239118, peakPq)
                 * (1.0 - smoothstep(0.48585677, 0.63828548, peakPq));
         }
     """.trimIndent()
@@ -60,7 +65,7 @@ internal object HdrMidtones {
     // without decoding/re-encoding all three channels with pow() per UHD pixel.
     // Fit through zero to (PQ(exp(.23)*EOTF(x))-x)/.23 on [0, PQ(350 nits)].
     // Tested against exact linear-light gain to within one 10-bit code value.
-    fun pqGlsl(profile: Profile) = exposure(profile) + """
+    fun pqGlsl(profile: Profile) = exposure(profile.logGain.toString()) + """
 
         vec3 liftPqMidtones(vec3 rgb) {
             float peak = max(rgb.r, max(rgb.g, rgb.b));
@@ -74,7 +79,10 @@ internal object HdrMidtones {
 
     // Media3 uses linear BT.2020 with 1.0 at 10,000 nits. Only the maximum component
     // needs the forward PQ transform. Keep the RGB ratios and the full output range.
-    fun linearGlsl(profile: Profile) = exposure(profile) + """
+    fun linearUniformGlsl() = linearGlsl("uMidtoneLogGain")
+    fun linearGlsl(profile: Profile) = linearGlsl(profile.logGain.toString())
+
+    private fun linearGlsl(gain: String) = exposure(gain) + """
 
         vec3 liftLinearMidtones(vec3 rgb) {
             float peak = max(rgb.r, max(rgb.g, rgb.b));

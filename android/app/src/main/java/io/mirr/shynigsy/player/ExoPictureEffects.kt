@@ -33,6 +33,30 @@ internal fun exoPictureGraphIdentity(settings: PictureSettings, bypassed: Boolea
         outputSize.takeIf { mode == AndroidQualityMode.UPSCALE })
 }
 
+/** A neutral matrix and zero-strength spatial pass are identities. Keep an existing pass
+ * while a slider crosses zero, then restore the minimal graph when the editor closes. */
+internal fun exoPreviewGraph(installed: ExoPictureGraphIdentity, settings: PictureSettings,
+    outputSize: Pair<Int, Int>, editingSdr: Boolean, bypassed: Boolean = false): ExoPictureGraphIdentity {
+    val desired = exoPictureGraphIdentity(settings, bypassed, outputSize)
+    if (!editingSdr || bypassed || installed.qualityMode != desired.qualityMode ||
+        installed.outputSize != desired.outputSize) return desired
+    val canReuse = when (installed.plan) {
+        ExoPictureGraphPlan.COLOR -> desired.plan == ExoPictureGraphPlan.NONE
+        ExoPictureGraphPlan.SPATIAL -> desired.plan == ExoPictureGraphPlan.NONE || desired.plan == ExoPictureGraphPlan.COLOR
+        ExoPictureGraphPlan.QUALITY_SPATIAL -> desired.plan == ExoPictureGraphPlan.QUALITY
+        else -> false
+    }
+    return if (canReuse) installed else desired
+}
+
+/** Keep the first deadline during a drag. The GL thread will read the latest values. */
+internal fun exoPausedRedrawDelay(ready: Boolean, playWhenReady: Boolean, pending: Boolean,
+    editing: Boolean): Long? = when {
+    !ready || playWhenReady || pending -> null
+    editing -> 50L
+    else -> 80L
+}
+
 /** Media3 1.10.1 can stall paused input-stream handoff when a quality graph is replaced live. */
 internal fun exoPictureGraphRequiresRestart(installed: ExoPictureGraphIdentity, desired: ExoPictureGraphIdentity): Boolean =
     installed != desired && (installed.plan == ExoPictureGraphPlan.NONE || desired.plan == ExoPictureGraphPlan.NONE ||

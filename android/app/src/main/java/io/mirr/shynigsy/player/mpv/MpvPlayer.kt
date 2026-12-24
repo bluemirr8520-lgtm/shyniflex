@@ -147,6 +147,22 @@ class MpvPlayer(
     private var surfaceAttached = false
     internal var allowHdrMidtones = true
     internal val activeHdrMidtones get() = shaderChain.activeHdrMidtones
+    private val hdrPreview = MpvHdrPreview(
+        clock = SystemClock::uptimeMillis,
+        schedule = { task, at -> main.postAtTime(task, at) },
+        cancel = { main.removeCallbacks(it) },
+        install = shaderChain::setHdrMidtones,
+    )
+    internal val automaticHdrMidtones: HdrMidtones.Profile? get() = hdrPreview.automatic
+    internal val manualSdrBlocked: Boolean
+        get() = alive && !released && mpvManualSdrBlocked(loaded,
+            item?.localConfiguration?.drmConfiguration != null, MPVLib::getPropertyString)
+
+    /** Only replace the OUTPUT hook. mpv redraws paused video when glsl-shaders changes. */
+    internal fun setHdrMidtonePercent(percent: Int?) {
+        if (!released) hdrPreview.adjust(percent)
+    }
+
     private var midtonesRejected = false
     private var omitLiftForLoad = false
     private val hdrDropGuard = MpvHdrDropGuard()
@@ -1015,7 +1031,7 @@ class MpvPlayer(
     }
 
     private fun setShaderPaths(paths: List<File>) {
-        if (activeHdrMidtones) hdrDropGuard.reset(SystemClock.elapsedRealtime())
+        if (activeHdrMidtones) hdrDropGuard.installed(SystemClock.elapsedRealtime())
         // Only GPU errors are needed for shader fallback. Keep streams, demuxers and all other logs disabled.
         val shadersEnabled = paths.isNotEmpty()
         MPVLib.setPropertyString("msg-level", if (shadersEnabled) "all=no,vo/gpu=error" else "all=no")
@@ -1081,14 +1097,14 @@ class MpvPlayer(
             // The PQ window is valid. Drop only the extra pass for this file,
             // retaining HDR and the current playback clock, decoder and captions.
             omitLiftForLoad = true
-            shaderChain.setHdrMidtones(null)
+            hdrPreview.output(null)
         }
     }
 
     private fun clearMidtones() {
         hdrDropGuard.reset()
         hdrDisplayListener.observe(null)
-        shaderChain.setHdrMidtones(null)
+        hdrPreview.output(null)
     }
 
     private fun supportsMidtoneVideo(): Boolean = mpvMidtoneVideo(
@@ -1130,9 +1146,9 @@ class MpvPlayer(
         }
         hdrDisplayListener.observe(display)
         if (!omitLiftForLoad && mpvMidtoneOutput(MPVLib::getPropertyString)) {
-            shaderChain.setHdrMidtones(profile)
+            hdrPreview.output(profile)
         } else {
-            shaderChain.setHdrMidtones(null)
+            hdrPreview.output(null)
         }
         return true
     }
