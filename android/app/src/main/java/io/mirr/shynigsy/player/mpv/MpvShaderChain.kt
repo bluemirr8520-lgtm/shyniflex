@@ -24,6 +24,7 @@ import java.util.concurrent.Future
 import java.util.concurrent.atomic.AtomicLong
 
 internal const val MPV_SHADER_CACHE_DIR = "mpv-plezy-shaders-v3"
+internal const val MPV_DEVICE_COLOR_CACHE_LIMIT = 48
 internal enum class MpvShaderFailure { SHADER, TEXTURE_ALLOCATION }
 
 internal fun mpvShaderFailure(message: String): MpvShaderFailure? = when {
@@ -186,11 +187,11 @@ internal class MpvShaderChain(
     private var spatialGeneration = 0L
     private var spatialPending: Future<*>? = null
     private var omitSpatial = false
-    private var deviceColor: File? = null
+    @Volatile private var deviceColor: File? = null
+    private var installedDeviceColor: DeviceColorCalibration? = null
     private var deviceColorValue = DeviceColorCalibration()
     private var deviceColorGeneration = 0L
     private var deviceColorPending: Future<*>? = null
-    private var omitDeviceColor = false
     private var toneValue = 0
     private var tonePending: Future<*>? = null
     private var omitTone = false
@@ -321,25 +322,26 @@ internal class MpvShaderChain(
         }
     }
 
-    /** The final OUTPUT hook is static between manual profile changes; auto matching uses native EQ. */
+    /** Swap a completed OUTPUT hook in one step so drags never flash an uncorrected frame. */
     fun setDeviceColor(value: DeviceColorCalibration) {
         val requested = value.normalized()
         if (closed || requested == deviceColorValue) return
         deviceColorValue = requested
         val ticket = ++deviceColorGeneration
-        omitDeviceColor = false
         deviceColorPending?.cancel(true)
-        deviceColor = null
-        apply()
-        if (requested.isNeutral) return
+        if (requested.isNeutral) {
+            installedDeviceColor = null
+            deviceColor = null
+            apply()
+            return
+        }
         deviceColorPending = worker.submit {
             val file = try {
-                extracted.getOrPut("device-color:$requested") {
-                    store(mpvDeviceColorShaderSource(requested).toByteArray(Charsets.UTF_8))
-                }
+                cachedDeviceColor(requested)
             } catch (_: Exception) { null }
             post {
                 if (!closed && ticket == deviceColorGeneration && requested == deviceColorValue) {
+                    installedDeviceColor = requested.takeIf { file != null }
                     deviceColor = file
                     apply()
                     if (file == null) deviceColorUnavailable()
@@ -352,7 +354,7 @@ internal class MpvShaderChain(
     fun deviceColorReady(value: DeviceColorCalibration): Boolean {
         val requested = value.normalized()
         return !closed && requested == deviceColorValue &&
-            (requested.isNeutral || (deviceColor != null && !omitDeviceColor))
+            (requested.isNeutral || (installedDeviceColor == requested && deviceColor != null && midtoneProfile == null))
     }
 
     /** The PQ hook is exclusive. A surface or source change invalidates any late worker reply. */
@@ -389,7 +391,7 @@ internal class MpvShaderChain(
         val paths = if (midtoneProfile != null) listOfNotNull(midtones) else
             (if (omitSpatial) emptyList() else listOfNotNull(spatial)) + library +
             (if (omitTone) emptyList() else listOfNotNull(tone)) +
-            (if (omitDeviceColor) emptyList() else listOfNotNull(deviceColor))
+            listOfNotNull(deviceColor)
         if (applied != paths) {
             applied = paths
             appliedRevision++
@@ -424,11 +426,13 @@ internal class MpvShaderChain(
                     library = emptyList()
                     apply()
                     unavailable(id)
-                } else if (!omitDeviceColor && deviceColor != null) {
-                    // A GPU error must leave usable video, not retry the same calibration each frame.
-                    omitDeviceColor = true
+                } else if (deviceColor != null) {
+                    // An error from the old hook must not cancel a different pending profile.
+                    val currentFailed = installedDeviceColor == deviceColorValue
+                    installedDeviceColor = null
+                    deviceColor = null
                     apply()
-                    deviceColorUnavailable()
+                    if (currentFailed) deviceColorUnavailable()
                 } else if (!omitTone && tone != null) {
                     // An anonymous native error can belong to either hook. Retry the library alone
                     // before reporting a bad preset, including when only the SDR balance failed.
@@ -463,11 +467,50 @@ internal class MpvShaderChain(
         return store(original)
     }
 
-    private fun store(bytes: ByteArray): File {
+    // mpv caches each shader body by its pathname. Never overwrite a fixed slot
+    // with another gain. Keep immutable names and bound only this worker's generated
+    // calibration files, separate from the library and the SDR/HDR picture passes.
+    private val colorDirectory = File(directory, "device-color-v1")
+    private val colorFiles = linkedMapOf<File, DeviceColorCalibration?>()
+    private val generatedName = Regex("[0-9a-f]{64}\\.glsl")
+
+    private fun cachedDeviceColor(profile: DeviceColorCalibration): File {
+        if (Files.isSymbolicLink(directory.toPath()) || Files.isSymbolicLink(colorDirectory.toPath()))
+            throw IOException("Invalid shader directory")
+        if (colorFiles.isEmpty()) {
+            colorDirectory.listFiles()?.filter { generatedName.matches(it.name) }
+                ?.sortedBy { it.lastModified() }?.forEach { colorFiles[it] = null }
+        }
+        val file = colorFiles.entries.firstOrNull { it.value == profile }?.key
+            ?.takeIf { it.isFile && !Files.isSymbolicLink(it.toPath()) }
+            ?: store(mpvDeviceColorShaderSource(profile).toByteArray(Charsets.UTF_8), colorDirectory)
+        colorFiles.remove(file)
+        colorFiles[file] = profile
+        while (colorFiles.size > MPV_DEVICE_COLOR_CACHE_LIMIT) {
+            val oldest = colorFiles.keys.first { it != deviceColor && it != file }
+            colorFiles.remove(oldest)
+            // Verify ownership even on a cold cache. Ignore unrelated or changed files.
+            if (!Files.isSymbolicLink(oldest.toPath()) && oldest.isFile && oldest.length() in 1L..4096L) {
+                val bytes = runCatching { oldest.readBytes() }.getOrNull() ?: continue
+                if (oldest.nameWithoutExtension == shaderDigest(bytes) &&
+                    bytes.toString(Charsets.UTF_8).startsWith("//!HOOK OUTPUT\n//!BIND HOOKED\n//!DESC SDR device colour calibration\n")) {
+                    oldest.delete()
+                }
+            }
+        }
+        return file
+    }
+
+    private fun shaderDigest(bytes: ByteArray) =
+        MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
+
+    private fun store(bytes: ByteArray, directory: File = this.directory): File {
         if (!directory.isDirectory && !directory.mkdirs() && !directory.isDirectory) throw IOException("Shader directory")
-        val digest = MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
+        val digest = shaderDigest(bytes)
         val target = File(directory, "$digest.glsl")
+        if (Files.isSymbolicLink(target.toPath())) throw IOException("Invalid shader file")
         if (target.isFile && target.length() == bytes.size.toLong() && target.readBytes().contentEquals(bytes)) return target
+        if (directory == colorDirectory && target.exists()) throw IOException("Unexpected calibration cache entry")
         val temporary = File.createTempFile("shader-", ".tmp", directory)
         try {
             temporary.writeBytes(bytes)

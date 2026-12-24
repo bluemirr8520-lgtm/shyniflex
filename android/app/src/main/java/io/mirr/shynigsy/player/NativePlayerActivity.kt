@@ -215,7 +215,10 @@ class NativePlayerActivity : AppCompatActivity() {
     private var hdrMidtonePercent: Int? = null
     private var pendingSdrSave = false
     private var pendingHdrSave = false
+    private var pendingColorSave = false
     private val savePictureEdits = Runnable {
+        if (pendingColorSave) colorStore.write(colorSettings)
+        pendingColorSave = false
         if (pendingSdrSave) pictureStore.writeCurrent(pictureSettings)
         if (pendingHdrSave) pictureStore.writeMidtonePercent(hdrMidtonePercent)
         pendingSdrSave = false
@@ -442,6 +445,7 @@ class NativePlayerActivity : AppCompatActivity() {
             if (active != null) samplePlaybackDiagnostics(active)
             if (active != null && pictureSettings.hasSpatialEffects) updateSpatialLoad(active)
             pictureDialog?.refreshOutput()
+            colorDialog?.refreshOutput()
             val hdrRoute = exoMidtones
             if (active is ExoPlayer && hdrRoute?.active == true && exoPictureOwner === active &&
                 playbackFirstFrameReported && prepared && visible && playerView.isAttachedToWindow &&
@@ -1020,7 +1024,7 @@ class NativePlayerActivity : AppCompatActivity() {
 
     private fun updateSegmentSkipButton(positionMs: Long? = null) {
         if (!::segmentActions.isInitialized) return
-        if (isInPictureInPictureMode || pictureDialog?.dialog?.isShowing == true) {
+        if (isInPictureInPictureMode || livePictureEditorOpen()) {
             if (segmentActions.visibility == View.VISIBLE) hideSegmentActions()
             return
         }
@@ -3970,15 +3974,28 @@ class NativePlayerActivity : AppCompatActivity() {
         else -> "영상이 재생되면 색감을 확인합니다."
     }
 
+    private fun colorEditTarget(): PictureEditTarget {
+        val target = pictureEditTarget()
+        if (target.automatic != null || target.unavailable != null) return target
+        // Do not tear down a slider during the first Exo effect attachment.
+        if (!prepared || !playbackFirstFrameReported || exoPictureRestartPending != null) return target
+        return PictureEditTarget(unavailable = colorSupportNote())
+    }
+
     private fun colorStatusNote(): String {
         colorSupportNote()?.let { return it }
-        if (colorSettings.autoLevel == 0) return "영상별 자동 맞춤은 꺼져 있습니다. 기기 맞춤은 별도로 저장됩니다."
+        if (colorDeviceBypassedKey != null && colorDeviceBypassedKey == colorContentKey && colorSettings.deviceEnabled)
+            return "현재 영상에서는 기기 보정을 적용할 수 없습니다."
+        if (colorSettings.autoLevel == 0) return "영상별 자동 맞춤 꺼짐 · 기기 보정은 별도로 적용됩니다."
         val progress = colorProgress
         return when {
-            progress?.insufficient == true -> "장면 정보가 부족해 자동 보정을 적용하지 않았습니다. 다른 장면에서 다시 맞춤을 누르세요."
-            progress?.complete == true -> "영상별 맞춤 완료 · 이 영상에서는 같은 보정값을 유지합니다."
-            progress != null -> "영상 색감 확인 중 · ${progress.acceptedSamples}/3"
-            else -> "설정창을 닫고 재생하면 잠시 후 영상별 밝기·채도를 확인합니다."
+            progress?.insufficient == true -> "분석할 장면이 부족합니다. 다른 장면에서 다시 맞춰 주세요."
+            progress?.complete == true -> {
+                fun signed(n: Int) = if (n > 0) "+$n" else n.toString()
+                "맞춤 완료 · 밝기 ${signed(videoColorAdjustment.brightness)} · 채도 ${signed(videoColorAdjustment.saturation)}"
+            }
+            player?.isPlaying != true -> "영상을 재생하면 자동 분석을 시작합니다."
+            else -> "영상 색감 분석 중 · ${progress?.acceptedSamples ?: 0}/3"
         }
     }
 
@@ -3986,31 +4003,53 @@ class NativePlayerActivity : AppCompatActivity() {
         if (exiting || isFinishing || isDestroyed) return
         dismissPictureSettings()
         dismissColorConsistency()
-        stopColorSampler()
+        ensureColorContent()
+        playerView.hideController()
+        hideLockControl()
+        hideSegmentActions()
+        var edited = false
         colorDialog = ColorConsistencyDialog(this, television, current = { colorSettings }, onApply = { next ->
             val normalized = next.normalized()
-            if (normalized != colorSettings) {
+            if (!exiting && !isDestroyed && normalized != colorSettings && colorEditTarget() == PictureEditTarget()) {
                 val levelChanged = normalized.autoLevel != colorSettings.autoLevel
                 stopColorSampler()
                 colorSettings = normalized
-                colorStore.write(normalized)
+                edited = true
+                pendingColorSave = true
+                handler.removeCallbacks(savePictureEdits)
+                handler.postDelayed(savePictureEdits, 250L)
                 if (levelChanged) {
-                    colorProgress = null
-                    videoColorAdjustment = VideoColorAdjustment()
+                    // Compare strengths from exactly the same frames, including after switching off.
+                    val levels = colorProgress?.levels
+                    videoColorAdjustment = levels?.forLevel(normalized.autoLevel) ?: VideoColorAdjustment()
+                    colorProgress = colorProgress?.takeIf { levels != null }?.copy(adjustment = videoColorAdjustment)
                 }
                 applyPictureToPlayer()
             }
         }, onReanalyze = {
-            stopColorSampler()
-            colorProgress = null
-            videoColorAdjustment = VideoColorAdjustment()
-            applyPictureToPlayer()
-        }, statusNote = ::colorStatusNote).also { it.show() }
+            if (colorSettings.autoLevel > 0 && !exiting && !isDestroyed) {
+                stopColorSampler()
+                colorProgress = null
+                videoColorAdjustment = VideoColorAdjustment()
+                applyPictureToPlayer()
+                syncColorMatching()
+            }
+        }, statusNote = ::colorStatusNote, output = ::colorEditTarget, onOpenHdr = ::showPictureSettings,
+            onClosed = { closed ->
+                if (colorDialog === closed) {
+                    colorDialog = null
+                    flushPictureSave()
+                    if (edited && visible && !exiting && !isDestroyed && player is ExoPlayer) applyPictureToPlayer()
+                }
+            }).also { it.show() }
+        colorSampler?.previewNow()
+        syncColorMatching()
     }
 
     private fun dismissColorConsistency() {
         val dialog = colorDialog
         colorDialog = null
+        if (pendingColorSave) flushPictureSave()
         dialog?.dismiss()
     }
 
@@ -4021,49 +4060,57 @@ class NativePlayerActivity : AppCompatActivity() {
         if (colorProgress?.complete != true) colorProgress = null
     }
 
+    /** PixelCopy reads the video SurfaceView, never the dialog or reference chart. */
+    private fun readyForColorSample(active: Player): Boolean {
+        if (player !== active || !visible || exiting || isDestroyed || !prepared || !playbackFirstFrameReported ||
+            !active.isPlaying || pendingColorSave || refreshing || conversionLoading || navigationLoading ||
+            gestures.isSeekGestureActive || remoteSeek != null || pictureDialog?.dialog?.isShowing == true ||
+            colorSupportNote() != null) return false
+        return when (active) {
+            is MpvPlayer -> active.colorMatchingReady()
+            is ExoPlayer -> exoPictureOwner === active && exoPictureEffect != null && exoPictureRestartPending == null &&
+                exoMidtones?.active != true && exoMidtones?.direct != true
+            else -> false
+        }
+    }
+
     private fun syncColorMatching() {
         if (!::spec.isInitialized || !::playerView.isInitialized) return
         ensureColorContent()
         val active = player
-        if (colorSettings.autoLevel == 0 || colorProgress?.complete == true) {
+        if (colorSettings.autoLevel == 0 || colorProgress?.complete == true ||
+            active == null || !readyForColorSample(active)) {
             if (colorSampler != null) stopColorSampler()
             return
         }
-        val eligible = active != null && visible && !exiting && !isDestroyed && prepared &&
-            playbackFirstFrameReported && active.isPlaying && (active !is MpvPlayer || active.colorMatchingReady()) &&
-            !refreshing && !conversionLoading && !navigationLoading &&
-            !gestures.isSeekGestureActive && remoteSeek == null && pictureDialog?.dialog?.isShowing != true &&
-            colorDialog?.dialog?.isShowing != true && colorSupportNote() == null
-        if (!eligible) { if (colorSampler != null) stopColorSampler(); return }
         if (colorSampler != null && colorSamplerOwner === active) return
         stopColorSampler()
         val key = colorContentKey
         val settings = colorSettings
         val device = if (colorDeviceBypassedKey == key) DeviceColorCalibration() else settings.effectiveDevice()
+        fun stillEligible() = colorContentKey == key && colorSettings == settings && readyForColorSample(active)
         lateinit var sampler: VideoColorSampler
         sampler = VideoColorSampler(handler, settings.autoLevel, device,
             surface = { playerView.videoSurfaceView as? android.view.SurfaceView },
-            canSample = { player === active && colorContentKey == key && visible && !exiting &&
-                active?.isPlaying == true && (active !is MpvPlayer || active.colorMatchingReady()) &&
-                colorSettings == settings && colorSupportNote() == null &&
-                !gestures.isSeekGestureActive && remoteSeek == null &&
-                pictureDialog?.dialog?.isShowing != true && colorDialog?.dialog?.isShowing != true },
+            canSample = ::stillEligible,
             onProgress = { progress ->
-                if (colorSampler === sampler && player === active && colorContentKey == key && colorSettings == settings &&
-                    visible && !exiting && !isDestroyed) {
-                    colorProgress = progress
-                    if (progress.complete) {
-                        videoColorAdjustment = progress.adjustment
-                        stopColorSampler()
-                        // The already installed graph remains intact; no seek/prepare/engine change.
-                        applyPictureToPlayer()
+                if (colorSampler === sampler) {
+                    // An async copy may outlive a seek, format switch or the last slider move.
+                    if (!stillEligible()) stopColorSampler()
+                    else {
+                        colorProgress = progress
+                        if (progress.complete) {
+                            videoColorAdjustment = progress.adjustment
+                            stopColorSampler()
+                            applyPictureToPlayer()
+                        }
+                        colorDialog?.refreshStatus()
                     }
-                    colorDialog?.refreshStatus()
                 }
             })
         colorSampler = sampler
         colorSamplerOwner = active
-        sampler.start()
+        sampler.start(preview = colorDialog?.dialog?.isShowing == true)
     }
 
     private fun pictureSettingsLabel(): String {
@@ -4219,8 +4266,11 @@ class NativePlayerActivity : AppCompatActivity() {
         }
     }
 
+    private fun livePictureEditorOpen(): Boolean =
+        pictureDialog?.dialog?.isShowing == true || colorDialog?.dialog?.isShowing == true
+
     private fun editingSdrPicture(unsupported: ExoPictureUnsupportedReason?): Boolean =
-        pictureDialog?.dialog?.isShowing == true && unsupported == null &&
+        livePictureEditorOpen() && unsupported == null &&
             exoMidtones?.direct != true && exoMidtones?.active != true
 
     // Playing video already picks up edits on its next frame. For paused video, coalesce
@@ -4230,7 +4280,7 @@ class NativePlayerActivity : AppCompatActivity() {
         if (exoMidtones?.active == true) syncExoMidtoneRoute(active)
         if (exoPictureOwner !== active || exoPictureRestartPending === active) return
         val delay = exoPausedRedrawDelay(prepared && active.playbackState == Player.STATE_READY,
-            active.playWhenReady, exoPictureRedraw != null, pictureDialog?.dialog?.isShowing == true) ?: return
+            active.playWhenReady, exoPictureRedraw != null, livePictureEditorOpen()) ?: return
         val redraw = Runnable {
             exoPictureRedraw = null
             if (player === active && exoPictureOwner === active && !exiting && !isDestroyed &&

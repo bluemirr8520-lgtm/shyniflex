@@ -120,6 +120,69 @@ class MpvDeviceColorTest {
         } finally { chain.close() }
     }
 
+    @Test fun liveDeviceColorCoalescesOnlyRepeatedProfileEdits() {
+        val off = PictureSettings()
+        val initial = off.copy(deviceColor = cool)
+        val next = initial.copy(deviceColor = warm)
+        assertFalse(deferMpvDeviceColor(off, initial, 110, 200))
+        assertTrue(deferMpvDeviceColor(initial, next, 110, 200))
+        assertTrue(deferMpvDeviceColor(next, initial, 199, 200))
+        assertFalse(deferMpvDeviceColor(initial, next, 200, 200))
+        assertFalse(deferMpvDeviceColor(initial, off, 125, 200))
+        assertFalse(deferMpvDeviceColor(initial, next.copy(contrast = 3), 125, 200))
+    }
+
+    @Test fun liveCalibrationReplacesAtomicallyAndReadinessTracksTheInstalledProfile() {
+        val chain = chain()
+        try {
+            chain.setDeviceColor(cool)
+            next()()
+            val before = applied.single().single()
+            chain.setDeviceColor(warm)
+            val install = next()
+            assertFalse(chain.deviceColorReady(cool))
+            assertFalse(chain.deviceColorReady(warm))
+            assertEquals(before, applied.single().single())
+            install()
+            assertEquals(2, applied.size)
+            assertEquals(mpvDeviceColorShaderSource(warm), applied.last().single().readText())
+            assertTrue(chain.deviceColorReady(warm))
+
+            chain.setDeviceColor(cool)
+            val replace = next()
+            chain.rendererFailed()
+            next()() // The failure belongs to the installed warm hook.
+            assertEquals(0, calibrationFailures)
+            assertFalse(chain.deviceColorReady(cool))
+            replace()
+            assertTrue(chain.deviceColorReady(cool))
+            assertEquals(before, applied.last().single())
+        } finally { chain.close() }
+    }
+
+    @Test fun liveDeviceColorCacheIsBoundedAndRebuildsEvictedProfiles() {
+        val dir = folder.newFolder("device-color-v1")
+        val unrelated = File(dir, "f".repeat(64) + ".glsl").apply { writeText("unrelated") }
+        unrelated.setLastModified(1000L)
+        val chain = chain()
+        fun profile(index: Int) = DeviceColorCalibration(temperature = index % 41 - 20, brightness = 1 + index / 41)
+        try {
+            for (index in 0..MPV_DEVICE_COLOR_CACHE_LIMIT) {
+                chain.setDeviceColor(profile(index))
+                next()()
+                assertTrue(chain.deviceColorReady(profile(index)))
+            }
+            val first = applied.first().single()
+            assertFalse(first.exists())
+            chain.setDeviceColor(profile(0))
+            next()()
+            assertEquals(first, applied.last().single())
+            assertEquals(mpvDeviceColorShaderSource(profile(0)), first.readText())
+            assertEquals("unrelated", unrelated.readText())
+            assertEquals(MPV_DEVICE_COLOR_CACHE_LIMIT, dir.listFiles()!!.count { it != unrelated })
+        } finally { chain.close() }
+    }
+
     @Test fun oldAsyncResultsCannotOverrideNewerProfileDisableOrClosure() {
         val chain = chain()
         try {

@@ -6,6 +6,35 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class VideoColorAnalysisTest {
+    @Test fun liveWeakStandardAndOffReuseTheSameUncorrectedSamples() {
+        for (initial in 1..2) {
+            val pixels = ramp(.08, .37)
+            val run = VideoColorNormalizer(initial)
+            repeat(2) { run.offer(pixels, DeviceColorCalibration()) }
+            assertNull(run.levels)
+            assertTrue(run.offer(pixels, DeviceColorCalibration()))
+            val measured = requireNotNull(run.levels)
+            assertEquals(run.adjustment, measured.forLevel(initial))
+            assertEquals(result(pixels, 1), measured.forLevel(1))
+            assertEquals(result(pixels, 2), measured.forLevel(2))
+            assertTrue(measured.standard.brightness > measured.weak.brightness)
+            assertEquals(VideoColorAdjustment(), measured.forLevel(0))
+            assertEquals(VideoColorAdjustment(), measured.forLevel(3))
+            assertFalse(run.offer(ramp(.52, .91), DeviceColorCalibration()))
+            assertSame(measured, run.levels)
+            assertEquals(3, run.attempts)
+        }
+    }
+
+    @Test fun rejectedLiveScenesNeverBecomeAReusableCorrection() {
+        val run = VideoColorNormalizer(2)
+        repeat(12) { run.offer(IntArray(128), DeviceColorCalibration()) }
+        assertTrue(run.complete && run.insufficient)
+        assertNull(run.levels)
+        assertNull(VideoColorNormalizer(0).levels)
+        assertNull(VideoColorNormalizer(1).levels)
+    }
+
     private fun rgb(red: Double, green: Double = red, blue: Double = red): Int =
         (255 shl 24) or ((red.coerceIn(0.0, 1.0) * 255).roundToInt() shl 16) or
             ((green.coerceIn(0.0, 1.0) * 255).roundToInt() shl 8) or (blue.coerceIn(0.0, 1.0) * 255).roundToInt()

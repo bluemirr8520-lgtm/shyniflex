@@ -118,7 +118,8 @@ class MpvPlayer(
     private var configuredPictureSettings = PictureSettings()
     private var appliedEqualizer: PictureSettings? = null
     private var nextSharpnessPreviewMs = 0L
-    private val previewSharpness = Runnable { applyPictureSettings() }
+    private var nextDeviceColorPreviewMs = 0L
+    private val previewPicture = Runnable { applyPictureSettings() }
     private val shaderChain = MpvShaderChain(
         directory = File(app.filesDir, MPV_SHADER_CACHE_DIR),
         lookup = { BundledShaderCatalog.from(app).find(it)?.assetPaths.orEmpty() },
@@ -949,10 +950,18 @@ class MpvPlayer(
         val previous = configuredPictureSettings
         if (previous == normalized || released) return
         configuredPictureSettings = normalized
-        main.removeCallbacks(previewSharpness)
-        if (alive && loaded && deferMpvSharpness(previous, normalized, SystemClock.uptimeMillis(), nextSharpnessPreviewMs)) {
-            main.postAtTime(previewSharpness, nextSharpnessPreviewMs)
-            return
+        main.removeCallbacks(previewPicture)
+        if (alive && loaded) {
+            val now = SystemClock.uptimeMillis()
+            val deadline = when {
+                deferMpvSharpness(previous, normalized, now, nextSharpnessPreviewMs) -> nextSharpnessPreviewMs
+                deferMpvDeviceColor(previous, normalized, now, nextDeviceColorPreviewMs) -> nextDeviceColorPreviewMs
+                else -> null
+            }
+            if (deadline != null) {
+                main.postAtTime(previewPicture, deadline)
+                return
+            }
         }
         applyPictureSettings()
     }
@@ -972,6 +981,8 @@ class MpvPlayer(
         val effective = effectiveMpvPictureSettings(configuredPictureSettings, eligible, MPVLib::getPropertyString)
         if (effective.sharpness != appliedEqualizer?.sharpness && effective.sharpness > 0)
             nextSharpnessPreviewMs = SystemClock.uptimeMillis() + 100L
+        if (effective.deviceColor != appliedEqualizer?.deviceColor && !effective.deviceColor.isNeutral)
+            nextDeviceColorPreviewMs = SystemClock.uptimeMillis() + 100L
         if (appliedEqualizer?.brightness != effective.brightness)
             MPVLib.setPropertyDouble("brightness", effective.brightness.toDouble())
         if (appliedEqualizer?.contrast != effective.contrast)
