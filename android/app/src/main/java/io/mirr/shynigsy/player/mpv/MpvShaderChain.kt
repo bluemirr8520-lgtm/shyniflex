@@ -44,6 +44,9 @@ internal fun mpvHdrVideo(property: (String) -> String?): Boolean =
     property("video-params/gamma") in setOf("pq", "hlg") ||
         property("video-params/colormatrix") == "dolbyvision"
 
+internal fun mpvManualSdrBlocked(loaded: Boolean, protectedContent: Boolean,
+    property: (String) -> String?): Boolean = protectedContent || loaded && mpvHdrVideo(property)
+
 internal fun effectiveMpvPictureSettings(settings: PictureSettings, eligible: Boolean,
     property: (String) -> String?): PictureSettings =
     if (eligible && !mpvHdrVideo(property)) settings else PictureSettings()
@@ -358,9 +361,14 @@ internal class MpvShaderChain(
         midtoneProfile = profile
         val ticket = ++midtoneGeneration
         midtonePending?.cancel(true)
-        midtones = null
-        apply()
-        if (profile == null) return
+        if (profile == null) {
+            midtones = null
+            apply()
+            return
+        }
+        // Entering HDR must evict SDR effects, but moving the slider must leave
+        // the previous PQ pass visible until the new one is ready, even at 0%.
+        if (midtones == null) apply()
         midtonePending = worker.submit {
             val file = try {
                 extracted.getOrPut("pq:${profile.gainPercent}") {

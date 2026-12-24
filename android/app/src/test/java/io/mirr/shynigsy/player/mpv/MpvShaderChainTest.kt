@@ -50,6 +50,46 @@ class MpvShaderChainTest {
         { posted.add(it) }, { applied.add(it) }, { failed.add(it) })
     private fun next() = requireNotNull(posted.poll(5, TimeUnit.SECONDS))
 
+    @Test fun sdrControlsOnlyBlockProtectedOrLoadedHdrSources() {
+        assertFalse(mpvManualSdrBlocked(false, false) { error("Unloaded") })
+        assertTrue(mpvManualSdrBlocked(true, true) { error("Protected") })
+        assertFalse(mpvManualSdrBlocked(true, false) { "bt.709" })
+        for (transfer in listOf("pq", "hlg")) {
+            assertTrue(mpvManualSdrBlocked(true, false) { transfer })
+        }
+        assertTrue(mpvManualSdrBlocked(true, false) { if (it.endsWith("colormatrix")) "dolbyvision" else "unknown" })
+    }
+
+    @Test fun liveHdrShaderSwapsRetainPqUntilTheLastGainIsReady() {
+        val chain = newChain()
+        try {
+            val automatic = HdrMidtones.Profile(24)
+            chain.setHdrMidtones(automatic)
+            next()()
+            val firstFile = applied.single().single()
+            chain.setHdrMidtones(HdrMidtones.Profile(40))
+            val stale = next()
+            chain.setHdrMidtones(HdrMidtones.Profile(0))
+            stale()
+            assertTrue(chain.activeHdrMidtones)
+            assertEquals(firstFile, applied.single().single())
+            next()()
+            assertEquals(2, applied.size)
+            assertTrue(chain.activeHdrMidtones)
+            assertEquals(mpvMidtoneSource(HdrMidtones.Profile(0)), applied.last().single().readText())
+            chain.setHdrMidtones(automatic)
+            next()()
+            assertEquals(firstFile, applied.last().single())
+            assertTrue(applied.all { it.size == 1 })
+            chain.setHdrMidtones(HdrMidtones.Profile(12))
+            val late = next()
+            chain.setHdrMidtones(null)
+            late()
+            assertFalse(chain.activeHdrMidtones)
+            assertTrue(applied.last().isEmpty())
+        } finally { chain.close() }
+    }
+
     @Test fun hdrMidtonesAreExclusiveAndDropLateOrFailedShaders() {
         val chain = newChain()
         val profile = HdrMidtones.Profile(24)

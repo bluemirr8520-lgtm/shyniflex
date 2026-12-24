@@ -57,6 +57,62 @@ class MpvHdrMidtonesTest {
         assertNotEquals(shader, mpvMidtoneSource(HdrMidtones.Profile(20)))
     }
 
+    @Test fun liveHdrPreviewCoalescesRepeatsAndLosesAccessWithTheWindow() {
+        var now = 1000L
+        val scheduled = mutableMapOf<Runnable, Long>()
+        val gains = mutableListOf<Int?>()
+        val preview = MpvHdrPreview({ now }, { job, at -> scheduled[job] = at },
+            { scheduled.remove(it) }, { gains.add(it?.gainPercent) })
+        fun tick() {
+            val job = scheduled.keys.single()
+            now = scheduled.remove(job)!!
+            job.run()
+        }
+        preview.adjust(0) // Saved value before prepare cannot turn on HDR.
+        assertTrue(gains.isEmpty())
+        preview.output(HdrMidtones.Profile(20))
+        assertEquals(listOf(0), gains)
+        assertEquals(20, preview.automatic?.gainPercent)
+        preview.adjust(1)
+        assertEquals(listOf(0, 1), gains)
+        for (v in 2..40) {
+            now++
+            preview.adjust(v)
+            preview.output(HdrMidtones.Profile(20)) // Repeated window callback.
+        }
+        assertEquals(1100L, scheduled.values.single())
+        assertEquals(2, gains.size)
+        tick()
+        assertEquals(listOf(0, 1, 40), gains)
+        preview.adjust(28)
+        preview.adjust(null) // Automatic is a real final edit.
+        tick()
+        assertEquals(20, gains.last())
+        preview.adjust(32)
+        preview.output(null) // SDR, loss bypass, or surface detached.
+        assertTrue(scheduled.isEmpty())
+        assertNull(preview.automatic)
+        assertNull(gains.last())
+        preview.adjust(34)
+        assertNull(gains.last())
+        preview.output(HdrMidtones.Profile(30))
+        assertEquals(34, gains.last())
+        preview.adjust(null)
+        assertEquals(30, gains.last())
+        preview.output(HdrMidtones.Profile(24))
+        assertEquals(24, gains.last())
+    }
+
+    @Test fun liveHdrEditsCannotMaskSustainedFrameLoss() {
+        val guard = MpvHdrDropGuard()
+        for (ms in 0L..7000L step 100L) {
+            guard.installed(ms)
+            if (ms % 1000L == 0L) {
+                assertEquals(ms == 7000L, guard.observe(ms, ms / 500, 24.0, 1f))
+            }
+        }
+    }
+
     @Test fun sustainedHdrLossFallsBackAfterWarmupButInterruptionsDoNotCount() {
         val guard = MpvHdrDropGuard()
         fun sample(timeMs: Long, drops: Long?, rate: Double = 24.0) =

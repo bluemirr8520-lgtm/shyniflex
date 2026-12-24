@@ -31,6 +31,10 @@ internal class PictureSettingsDialog(
     private val current: () -> PictureSettings,
     private val onApply: (PictureSettings) -> Unit,
     private val supportNote: () -> String? = { null },
+    private val output: () -> PictureEditTarget = { PictureEditTarget() },
+    private val hdrAmount: () -> Int? = { null },
+    private val onHdrChange: (Int?) -> Unit = {},
+    private val onClosed: (PictureSettingsDialog) -> Unit = {},
 ) {
     private val colors = CinemaAppearancePreferences(context).read().let {
         cinemaColorScheme(androidx.compose.ui.graphics.Color(it.backgroundArgb), it.style)
@@ -40,6 +44,8 @@ internal class PictureSettingsDialog(
     private var generation = 0
     private var dismissed = false
     private var pageBack: (() -> Unit)? = null
+    private var target = PictureEditTarget()
+    private var nextOutputRead = 0L
     private val shaderCatalog by lazy { BundledShaderCatalog.from(context) }
     private var supportLabel: TextView? = null
     private val focusRows = mutableListOf<View>()
@@ -57,12 +63,19 @@ internal class PictureSettingsDialog(
         }
     }.apply {
         tag = "picture-settings-panel"
-        setBackgroundColor(colors.surface.toArgb())
+        isVerticalScrollBarEnabled = false
         addView(content, FrameLayout.LayoutParams(-1, -2))
     }
     val dialog: AlertDialog = AlertDialog.Builder(context).setView(scroll).create()
 
     init {
+        dialog.window?.apply {
+            clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND)
+            setDimAmount(0f)
+            setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+            setGravity(Gravity.BOTTOM)
+            setWindowAnimations(0)
+        }
         dialog.setOnKeyListener { _, code, event ->
             if (code == KeyEvent.KEYCODE_BACK && pageBack != null) {
                 if (event.action == KeyEvent.ACTION_UP && !event.isCanceled) pageBack?.invoke()
@@ -73,21 +86,26 @@ internal class PictureSettingsDialog(
                 code == KeyEvent.KEYCODE_NUMPAD_ENTER
             confirm && event.downTime <= pageShownAt
         }
-        dialog.setOnDismissListener { dismissed = true; generation++ }
+        dialog.setOnDismissListener {
+            dismissed = true
+            generation++
+            onClosed(this)
+        }
     }
 
     fun show() {
         if (dialog.isShowing || dismissed) return
+        target = output()
         showControls()
         dialog.show()
         pageShownAt = SystemClock.uptimeMillis()
         dialog.window?.apply {
-            setGravity(if (television) Gravity.END or Gravity.CENTER_VERTICAL else Gravity.BOTTOM)
-            setLayout(minOf(dp(360), context.resources.displayMetrics.widthPixels - dp(24)),
+            clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND)
+            setLayout(minOf(dp(if (television) 510 else 472), context.resources.displayMetrics.widthPixels - dp(12)),
                 WindowManager.LayoutParams.WRAP_CONTENT)
-            setBackgroundDrawableResource(android.R.color.transparent)
+            attributes = attributes.apply { y = dp(if (television) 16 else 6) }
         }
-        focus("picture-brightness")
+        focus(focusRows.firstOrNull()?.tag as? String)
     }
 
     fun dismiss() {
@@ -98,6 +116,10 @@ internal class PictureSettingsDialog(
 
     private fun beginPage(title: String? = null, note: String? = null) {
         pageBack = null
+        scroll.background = GradientDrawable().apply {
+            cornerRadius = dp(14).toFloat()
+            setColor(this@PictureSettingsDialog.colors.surface.copy(alpha = 0.94f).toArgb())
+        }
         generation++
         pageShownAt = SystemClock.uptimeMillis()
         content.removeAllViews()
@@ -113,26 +135,82 @@ internal class PictureSettingsDialog(
         }, matchWrap()) }
     }
 
+    /** Watch only while open, including changes of track, engine and HDR fallback. */
+    fun refreshOutput() {
+        if (dismissed || !dialog.isShowing || SystemClock.uptimeMillis() < nextOutputRead) return
+        nextOutputRead = SystemClock.uptimeMillis() + 400
+        val next = output()
+        if (next == target) return
+        target = next
+        showControls()
+    }
+
     private fun showControls(focusTag: String = "picture-brightness") {
         value = current().normalized()
-        beginPage("영상 보정", if (television) "좌우로 조절 · 위아래로 이동" else "조절한 값은 이 기기에 저장됩니다.")
-        adjustment("밝기", "picture-brightness", -50..50, { it.brightness }) { next, amount -> next.copy(brightness = amount) }
-        adjustment("명암", "picture-contrast", CONTRAST_RANGE, { it.contrast }) { next, amount -> next.copy(contrast = amount) }
-        adjustment("채도", "picture-saturation", -100..100, { it.saturation }) { next, amount -> next.copy(saturation = amount) }
-        adjustment("선명도", "picture-sharpness", SHARPNESS_RANGE, { it.sharpness }) { next, amount -> next.copy(sharpness = amount) }
+        val blocked = target.unavailable
+        if (blocked != null) {
+            beginPage("영상 보정", blocked)
+            action("닫기", "picture-close") { dismiss() }
+            finishPage("picture-close")
+            return
+        }
+        beginPage()
+        scroll.background = null
+        val controls = PictureLiveControls(context, television, colors, focusRows, ::button)
+        content.addView(controls, matchWrap())
+        val auto = target.automatic
+        if (auto != null) {
+            fun amount() = HdrMidtones.withOverride(auto, hdrAmount()).gainPercent
+            fun title() = if (hdrAmount() == null) "HDR10 중간 밝기 · 자동" else "HDR10 중간 밝기"
+            controls.addChannel("중간 밝기", "picture-hdr-midtone", HdrMidtones.manualRange,
+                ::amount, { "$it%" }) {
+                onHdrChange(it)
+                content.findViewWithTag<Button>("picture-hdr-midtone")?.text = title()
+            }
+            content.findViewWithTag<Button>("picture-hdr-midtone")?.text = title()
+            controls.addAction("자동 · ${auto.gainPercent}%", "picture-hdr-auto") {
+                onHdrChange(null)
+                showControls()
+            }
+            controls.addAction("닫기", "picture-close") { dismiss() }
+            finishPage("picture-hdr-midtone")
+            return
+        }
+        controls.addChannel("밝기", "picture-brightness", -50..50, { value.brightness }, ::signed) {
+            apply(value.copy(brightness = it))
+        }
+        controls.addChannel("명암", "picture-contrast", CONTRAST_RANGE, { value.contrast }, ::signed) {
+            apply(value.copy(contrast = it))
+        }
+        controls.addChannel("채도", "picture-saturation", -100..100, { value.saturation }, ::signed) {
+            apply(value.copy(saturation = it))
+        }
+        controls.addChannel("선명도", "picture-sharpness", SHARPNESS_RANGE, { value.sharpness }, ::signed) {
+            apply(value.copy(sharpness = it))
+        }
         val selected = value.libraryShaderId?.let { shaderCatalog.find(it) }
-        action(selected?.let { shaderLabel(it, "셰이더 · ${it.label}") } ?: "셰이더 · 끔", "picture-library") { showShaderLibrary() }
-        action("어두운 화면 노이즈 · ${listOf("끔", "약하게", "강하게")[value.darkNoise]}", "picture-dark-noise") { showDarkNoise() }
-        action("기본 설정 적용", "picture-optimized-default") {
+        controls.addAction("셰이더 · ${selected?.label ?: "끔"}", "picture-library", 1.65f) { showShaderLibrary() }
+        controls.addAction("노이즈 · ${listOf("끔", "약", "강")[value.darkNoise]}", "picture-dark-noise", 1.45f) {
+            showDarkNoise()
+        }
+        controls.addAction("기본값", "picture-optimized-default", 1.05f) {
             apply(defaultAndroidPicture)
             showControls("picture-optimized-default")
-        }
+        }.contentDescription = "기본 설정 적용"
+        controls.addAction("닫기", "picture-close", 0.85f) { dismiss() }
         supportLabel = text("", 12f, secondary = true).apply {
-            tag = "picture-support-note"; setPadding(dp(4), 0, dp(4), dp(8))
-            content.addView(this, matchWrap())
+            tag = "picture-support-note"
+            setPadding(dp(8), dp(4), dp(8), dp(4))
+            gravity = Gravity.CENTER
+            background = GradientDrawable().apply {
+                cornerRadius = dp(8).toFloat()
+                setColor(this@PictureSettingsDialog.colors.surface.copy(alpha = 0.91f).toArgb())
+            }
+            // A load warning must not shift the drag target in a bottom-anchored window.
+            content.addView(this, 0, matchWrap())
         }
+        controls.support = supportLabel
         refreshSupportNote()
-        action("닫기", "picture-close") { dismiss() }
         finishPage(focusTag)
     }
 
@@ -181,51 +259,7 @@ internal class PictureSettingsDialog(
         }
 
     fun refreshShaderSelection() {
-        if (dialog.isShowing && !dismissed) showControls("picture-library")
-    }
-
-    private fun adjustment(label: String, tagName: String, range: IntRange,
-        read: (PictureSettings) -> Int, enabled: Boolean = true, change: (PictureSettings, Int) -> PictureSettings) {
-        val valueText = text(signed(read(value)), 14f).apply { gravity = Gravity.CENTER; tag = "$tagName-value" }
-        val row = LinearLayout(context).apply {
-            id = View.generateViewId(); tag = tagName
-            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
-            isFocusable = television && enabled
-            isEnabled = enabled
-            setPadding(dp(4), 0, 0, 0)
-            highlight(this)
-        }
-        fun updateDescription() { row.contentDescription = "$label, ${signed(read(value))}, 좌우로 조절" }
-        fun changeBy(delta: Int) {
-            val next = (read(value) + delta).coerceIn(range)
-            if (next == read(value)) return
-            apply(change(value, next))
-            valueText.text = signed(read(value))
-            updateDescription()
-        }
-        row.addView(text(label, 14f), LinearLayout.LayoutParams(0, -2, 1f))
-        val minus = button("−", "$tagName-minus") { changeBy(-1) }.apply {
-            contentDescription = "$label 낮추기"; isFocusable = !television && enabled; isEnabled = enabled
-        }
-        val plus = button("+", "$tagName-plus") { changeBy(1) }.apply {
-            contentDescription = "$label 높이기"; isFocusable = !television && enabled; isEnabled = enabled
-        }
-        row.addView(minus, LinearLayout.LayoutParams(dp(44), dp(44)))
-        row.addView(valueText, LinearLayout.LayoutParams(dp(40), -2))
-        row.addView(plus, LinearLayout.LayoutParams(dp(44), dp(44)))
-        if (television) {
-            row.descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS
-            row.setOnKeyListener { _, code, event ->
-                if (code != KeyEvent.KEYCODE_DPAD_LEFT && code != KeyEvent.KEYCODE_DPAD_RIGHT) false
-                else {
-                    if (event.action == KeyEvent.ACTION_DOWN) changeBy(if (code == KeyEvent.KEYCODE_DPAD_LEFT) -1 else 1)
-                    true
-                }
-            }
-            if (enabled) focusRows.add(row)
-        } else if (enabled) { focusRows.add(minus); focusRows.add(plus) }
-        updateDescription()
-        content.addView(row, LinearLayout.LayoutParams(-1, dp(48)))
+        if (dialog.isShowing && !dismissed && target == PictureEditTarget()) showControls("picture-library")
     }
 
     private fun apply(settings: PictureSettings) {
@@ -292,6 +326,10 @@ internal class PictureSettingsDialog(
         view.background = StateListDrawable().apply {
             addState(intArrayOf(android.R.attr.state_pressed), selected())
             addState(intArrayOf(android.R.attr.state_focused), selected())
+            addState(intArrayOf(android.R.attr.state_selected), GradientDrawable().apply {
+                cornerRadius = dp(9).toFloat()
+                setColor(this@PictureSettingsDialog.colors.primary.copy(alpha = 0.14f).toArgb())
+            })
             addState(intArrayOf(), ColorDrawable(Color.TRANSPARENT))
         }
         view.backgroundTintList = null; view.stateListAnimator = null; view.elevation = 0f

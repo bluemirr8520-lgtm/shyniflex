@@ -4,6 +4,7 @@ import androidx.media3.common.C
 import androidx.media3.common.ColorInfo
 import androidx.media3.common.Format
 import androidx.media3.common.MimeTypes
+import androidx.media3.common.VideoFrameProcessor
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -67,9 +68,38 @@ class ExoHdrMidtonesTest {
         assertTrue(exoPictureGraphRequiresRestart(hdr, exoPictureGraphIdentity(PictureSettings(), true)))
     }
 
+    @Test fun liveHdrGainKeepsTheAutomaticProfileAndNeverActivatesADirectRoute() {
+        val route = ExoHdrMidtoneRoute(profile)
+        val unsupported = ExoHdrMidtoneRoute(null)
+        for (percent in listOf(0, 1, 24, 40, 8, null)) {
+            route.setHdrMidtonePercent(percent)
+            assertEquals(HdrMidtones.Profile(percent ?: profile.gainPercent).logGain.toFloat(), route.midtoneLogGain, 0f)
+            assertEquals(profile, route.automaticHdrMidtones)
+            assertFalse(route.active)
+            unsupported.setHdrMidtonePercent(percent)
+            assertEquals(0f, unsupported.midtoneLogGain, 0f)
+            assertNull(unsupported.automaticHdrMidtones)
+            assertFalse(unsupported.active)
+        }
+    }
+
+    @Test fun onlyTheRedrawMarkerPassesThroughTheActiveHdrEffectGraph() {
+        val redraw = VideoFrameProcessor.REDRAW
+        val color = listOf(ExoPictureEffect(PictureSettings(brightness = 1)))
+        assertTrue(exoEffectMessageAllowed(ExoOutputRoute.MIDTONES, redraw))
+        assertFalse(exoEffectMessageAllowed(ExoOutputRoute.MIDTONES, color))
+        assertFalse(exoEffectMessageAllowed(ExoOutputRoute.MIDTONES, emptyList<Any>()))
+        assertFalse(exoEffectMessageAllowed(ExoOutputRoute.DIRECT, redraw))
+        assertFalse(exoEffectMessageAllowed(ExoOutputRoute.DIRECT, color))
+        assertTrue(exoEffectMessageAllowed(ExoOutputRoute.SDR, color))
+        assertTrue(exoEffectMessageAllowed(ExoOutputRoute.SDR, redraw))
+    }
+
     @Test fun exoUsesLinearHdrAndPreservesAlphaInOneSample() {
-        val shader = exoMidtoneFragmentShader(profile)
-        assertTrue(shader.contains(HdrMidtones.linearGlsl(profile)))
+        val shader = exoMidtoneFragmentShader()
+        assertTrue(shader.contains(HdrMidtones.linearUniformGlsl()))
+        assertTrue(shader.contains("uniform highp float uMidtoneLogGain;"))
+        assertTrue(Regex("uMidtoneLogGain").findAll(shader).count() >= 2)
         assertTrue(shader.contains("vec4(liftLinearMidtones(source.rgb), source.a)"))
         assertEquals(1, Regex("texture2D").findAll(shader).count())
     }
