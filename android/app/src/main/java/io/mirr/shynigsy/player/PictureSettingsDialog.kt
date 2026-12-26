@@ -24,7 +24,7 @@ import androidx.compose.ui.graphics.toArgb
 import io.mirr.shynigsy.ui.CinemaAppearancePreferences
 import io.mirr.shynigsy.ui.cinemaColorScheme
 
-/** Live SDR controls, with shared TV and touch navigation. */
+/** Live picture controls, with shared TV and touch navigation. */
 internal class PictureSettingsDialog(
     private val context: Context,
     private val television: Boolean,
@@ -34,6 +34,8 @@ internal class PictureSettingsDialog(
     private val output: () -> PictureEditTarget = { PictureEditTarget() },
     private val hdrAmount: () -> Int? = { null },
     private val onHdrChange: (Int?) -> Unit = {},
+    private val hdrCurrent: () -> PictureSettings = { PictureSettings() },
+    private val onHdrApply: (PictureSettings) -> Unit = {},
     private val onClosed: (PictureSettingsDialog) -> Unit = {},
 ) {
     private val colors = CinemaAppearancePreferences(context).read().let {
@@ -146,7 +148,11 @@ internal class PictureSettingsDialog(
     }
 
     private fun showControls(focusTag: String = "picture-brightness") {
-        value = current().normalized()
+        if (target.displayOnly) {
+            showDisplayOnly()
+            return
+        }
+        value = if (target.hdr) hdrCurrent().hdrControls() else current().normalized()
         val blocked = target.unavailable
         if (blocked != null) {
             beginPage("영상 보정", blocked)
@@ -154,39 +160,45 @@ internal class PictureSettingsDialog(
             finishPage("picture-close")
             return
         }
-        beginPage()
-        scroll.background = null
+        beginPage(if (target.hdr) "HDR 영상 보정" else null)
+        if (!target.hdr) scroll.background = null
         val controls = PictureLiveControls(context, television, colors, focusRows, ::button)
         content.addView(controls, matchWrap())
         val auto = target.automatic
         if (auto != null) {
             fun amount() = HdrMidtones.withOverride(auto, hdrAmount()).gainPercent
-            fun title() = if (hdrAmount() == null) "HDR10 중간 밝기 · 자동" else "HDR10 중간 밝기"
-            controls.addChannel("중간 밝기", "picture-hdr-midtone", HdrMidtones.manualRange,
-                ::amount, { "$it%" }) {
+            fun title() = if (hdrAmount() == null) "중간톤 자동" else "중간톤"
+            controls.addChannel(title(), "picture-hdr-midtone", HdrMidtones.manualRange,
+                ::amount, { "$it%" }, trackLabel = "중간 밝기") {
                 onHdrChange(it)
                 content.findViewWithTag<Button>("picture-hdr-midtone")?.text = title()
             }
-            content.findViewWithTag<Button>("picture-hdr-midtone")?.text = title()
-            controls.addAction("자동 · ${auto.gainPercent}%", "picture-hdr-auto") {
+        }
+        val key = if (target.hdr) "picture-hdr" else "picture"
+        controls.addChannel("밝기", "$key-brightness", -50..50, { value.brightness }, ::signed) {
+            apply(value.copy(brightness = it))
+        }
+        controls.addChannel("명암", "$key-contrast", CONTRAST_RANGE, { value.contrast }, ::signed) {
+            apply(value.copy(contrast = it))
+        }
+        controls.addChannel("채도", "$key-saturation", -100..100, { value.saturation }, ::signed) {
+            apply(value.copy(saturation = it))
+        }
+        controls.addChannel("선명도", "$key-sharpness", SHARPNESS_RANGE, { value.sharpness }, ::signed) {
+            apply(value.copy(sharpness = it))
+        }
+        if (target.hdr) {
+            if (auto != null) controls.addAction("중간톤 자동 · ${auto.gainPercent}%", "picture-hdr-auto", 1.6f) {
                 onHdrChange(null)
                 showControls()
             }
+            controls.addAction("기본값", "picture-hdr-reset") {
+                apply(PictureSettings())
+                showControls()
+            }
             controls.addAction("닫기", "picture-close") { dismiss() }
-            finishPage("picture-hdr-midtone")
+            finishPage()
             return
-        }
-        controls.addChannel("밝기", "picture-brightness", -50..50, { value.brightness }, ::signed) {
-            apply(value.copy(brightness = it))
-        }
-        controls.addChannel("명암", "picture-contrast", CONTRAST_RANGE, { value.contrast }, ::signed) {
-            apply(value.copy(contrast = it))
-        }
-        controls.addChannel("채도", "picture-saturation", -100..100, { value.saturation }, ::signed) {
-            apply(value.copy(saturation = it))
-        }
-        controls.addChannel("선명도", "picture-sharpness", SHARPNESS_RANGE, { value.sharpness }, ::signed) {
-            apply(value.copy(sharpness = it))
         }
         val selected = value.libraryShaderId?.let { shaderCatalog.find(it) }
         controls.addAction("셰이더 · ${selected?.label ?: "끔"}", "picture-library", 1.65f) { showShaderLibrary() }
@@ -212,6 +224,48 @@ internal class PictureSettingsDialog(
         controls.support = supportLabel
         refreshSupportNote()
         finishPage(focusTag)
+    }
+
+    // A window-level override works independently of the decoder. Never sample secure frames
+    // or write global display settings. The system default is restored when the player closes.
+    private fun showDisplayOnly() {
+        beginPage("화면 밝기", target.unavailable)
+        val host = (context as? android.app.Activity)?.window
+        val controls = PictureLiveControls(context, television, colors, focusRows, ::button)
+        content.addView(controls, matchWrap())
+        if (host != null) {
+            val system = runCatching {
+                android.provider.Settings.System.getInt(context.contentResolver,
+                    android.provider.Settings.System.SCREEN_BRIGHTNESS) / 255f
+            }.getOrDefault(0.5f)
+            fun brightness() = host.attributes.screenBrightness.takeIf { it >= 0f } ?: system
+            fun update(amount: Float) {
+                host.attributes = host.attributes.apply { screenBrightness = amount }
+                dialog.window?.let { it.attributes = it.attributes.apply { screenBrightness = amount } }
+            }
+            controls.addChannel("재생 화면 밝기", "picture-display", 2..100,
+                { (brightness() * 100f + 0.5f).toInt() }, { "$it%" }) { update(it / 100f) }
+            controls.addAction("시스템 기본값", "picture-display-reset", 1.4f) {
+                update(WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE)
+                showControls()
+            }
+        }
+        controls.addAction("기기 화면 설정", "picture-display-settings", 1.5f) {
+            try {
+                context.startActivity(android.content.Intent(android.provider.Settings.ACTION_DISPLAY_SETTINGS))
+            } catch (_: android.content.ActivityNotFoundException) {
+                displaySettingsHint()
+            } catch (_: SecurityException) {
+                displaySettingsHint()
+            }
+        }
+        controls.addAction("닫기", "picture-close") { dismiss() }
+        finishPage()
+    }
+
+    private fun displaySettingsHint() {
+        android.widget.Toast.makeText(context, "기기나 TV의 화면 설정을 직접 열어 주세요.",
+            android.widget.Toast.LENGTH_SHORT).show()
     }
 
     private fun showDarkNoise() {
@@ -264,6 +318,10 @@ internal class PictureSettingsDialog(
 
     private fun apply(settings: PictureSettings) {
         value = settings.normalized()
+        if (target.hdr) {
+            if (value != hdrCurrent().hdrControls()) onHdrApply(value.hdrControls())
+            return
+        }
         if (value != current().normalized()) onApply(value)
         refreshSupportNote()
     }

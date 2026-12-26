@@ -120,6 +120,11 @@ class MpvPlayer(
     private var surfaceSize = Size.ZERO
     private var configuredVideoLayout: Triple<Boolean, Boolean, Float>? = null
     private var configuredPictureSettings = PictureSettings()
+    private var configuredHdrSettings = PictureSettings()
+    private var pictureSignal = MpvPictureSignal.PENDING
+    private var hdrPictureRejected = false
+    private var currentMidtoneProfile: HdrMidtones.Profile? = null
+    private var nextHdrPreviewMs = 0L
     private var appliedEqualizer: PictureSettings? = null
     private var nextSharpnessPreviewMs = 0L
     private var nextDeviceColorPreviewMs = 0L
@@ -135,6 +140,7 @@ class MpvPlayer(
         noiseUnavailable = { onDarkNoiseUnavailable?.invoke() },
         deviceColorUnavailable = { onDeviceColorUnavailable?.invoke() },
         midtonesUnavailable = ::rejectMidtones,
+        hdrPictureUnavailable = ::rejectHdrPicture,
     )
     private val shaderLogObserver = object : MPVLib.LogObserver {
         override fun logMessage(prefix: String, level: Int, text: String) {
@@ -152,11 +158,20 @@ class MpvPlayer(
     private var surfaceAttached = false
     internal var allowHdrMidtones = true
     internal val activeHdrMidtones get() = shaderChain.activeHdrMidtones
+    internal val activeHdrPicture get() = shaderChain.activeHdrPicture
+
+    internal fun supportsHdrPicture(): Boolean = alive && !released && loaded && pictureSignal.hdr
+    internal fun blocksPictureControls(): Boolean = item?.localConfiguration?.drmConfiguration != null ||
+        supportsHdrPicture() && hdrPictureRejected
+
     private val hdrPreview = MpvHdrPreview(
         clock = SystemClock::uptimeMillis,
         schedule = { task, at -> main.postAtTime(task, at) },
         cancel = { main.removeCallbacks(it) },
-        install = shaderChain::setHdrMidtones,
+        install = {
+            currentMidtoneProfile = it
+            updateHdrEffects()
+        },
     )
     internal val automaticHdrMidtones: HdrMidtones.Profile? get() = hdrPreview.automatic
     internal val manualSdrBlocked: Boolean
@@ -222,7 +237,7 @@ class MpvPlayer(
             // MPV's keep-open EOF flag is authoritative; position alone is not.
             if (reconcileNativeEof()) invalidateState()
             if (status == Player.STATE_ENDED || recoverStalledHdrOutput()) return
-            if (activeHdrMidtones && !midtonesRejected) monitorHdrDrops()
+            if (activeHdrPicture || activeHdrMidtones && !midtonesRejected) monitorHdrDrops()
             updateRebufferWait()
             // Covers routing-policy changes that do not add/remove a device.
             if (audioPassthroughRequested) refreshAudioPassthrough()
@@ -237,6 +252,7 @@ class MpvPlayer(
     var onLibraryShaderUnavailable: ((String) -> Unit)? = null
     var onDarkNoiseUnavailable: (() -> Unit)? = null
     var onDeviceColorUnavailable: (() -> Unit)? = null
+    internal var onHdrPictureUnavailable: (() -> Unit)? = null
     var onNativePosition: ((Long) -> Unit)? = null
     /** Called after the current file's headers/tracks are loaded, before a frame
      * is required. Hosts must post a handoff instead of releasing in this callback. */
@@ -405,6 +421,10 @@ class MpvPlayer(
         stopRequested = true
         MPVLib.command(arrayOf("stop"))
         midtonesRejected = false
+        hdrPictureRejected = false
+        pictureSignal = MpvPictureSignal.PENDING
+        nextHdrPreviewMs = 0L
+        main.removeCallbacks(previewPicture)
         clearMidtones()
         main.removeCallbacks(verifyHdrWindow)
         leaveDirectHdr(surfaceAttached)
@@ -599,6 +619,7 @@ class MpvPlayer(
         onLibraryShaderUnavailable = null
         onDarkNoiseUnavailable = null
         onDeviceColorUnavailable = null
+        onHdrPictureUnavailable = null
         onNativeHeadersReady = null
         loadGeneration++
         main.removeCallbacksAndMessages(null)
@@ -1006,15 +1027,21 @@ class MpvPlayer(
     }
 
     /** Native GPU color controls affect video pixels without CPU filters or source reloads. */
-    internal fun setPictureSettings(settings: PictureSettings) {
+    internal fun setPictureSettings(settings: PictureSettings, hdrSettings: PictureSettings = PictureSettings()) {
         val normalized = settings.normalized()
+        val hdr = hdrSettings.hdrControls()
         val previous = configuredPictureSettings
-        if (previous == normalized || released) return
+        val previousHdr = configuredHdrSettings
+        if (released || previous == normalized && previousHdr == hdr) return
         configuredPictureSettings = normalized
+        configuredHdrSettings = hdr
         main.removeCallbacks(previewPicture)
         if (alive && loaded) {
             val now = SystemClock.uptimeMillis()
             val deadline = when {
+                pictureSignal.hdr -> nextHdrPreviewMs.takeIf {
+                    !hdr.isNeutral && !previousHdr.isNeutral && now < it
+                }
                 deferMpvSharpness(previous, normalized, now, nextSharpnessPreviewMs) -> nextSharpnessPreviewMs
                 deferMpvDeviceColor(previous, normalized, now, nextDeviceColorPreviewMs) -> nextDeviceColorPreviewMs
                 else -> null
@@ -1023,6 +1050,7 @@ class MpvPlayer(
                 main.postAtTime(previewPicture, deadline)
                 return
             }
+            if (pictureSignal.hdr && previousHdr != hdr) nextHdrPreviewMs = now + 100L
         }
         if (alive && loaded) updateHdrOutput()
         applyPictureSettings()
@@ -1039,7 +1067,9 @@ class MpvPlayer(
 
     private fun applyPictureSettings() {
         if (!alive || released) return
-        val eligible = loaded && surfaceAttached && item?.localConfiguration?.drmConfiguration == null
+        refreshPictureSignal()
+        val eligible = loaded && surfaceAttached && item?.localConfiguration?.drmConfiguration == null &&
+            pictureSignal == MpvPictureSignal.SDR
         val effective = effectiveMpvPictureSettings(configuredPictureSettings, eligible, MPVLib::getPropertyString)
         if (effective.sharpness != appliedEqualizer?.sharpness && effective.sharpness > 0)
             nextSharpnessPreviewMs = SystemClock.uptimeMillis() + 100L
@@ -1053,11 +1083,35 @@ class MpvPlayer(
             MPVLib.setPropertyDouble("saturation", effective.saturation.toDouble())
         appliedEqualizer = effective
         applyLibraryShader()
+        updateHdrEffects()
+    }
+
+    private fun refreshPictureSignal() {
+        if (loaded && !stopRequested && item?.localConfiguration?.drmConfiguration == null) {
+            pictureSignal = mpvPictureSignal(pictureSignal, MPVLib::getPropertyString)
+        }
+    }
+
+    private fun updateHdrEffects() {
+        val eligible = loaded && !stopRequested && surfaceAttached && !released && pictureSignal.hdr &&
+            item?.localConfiguration?.drmConfiguration == null && !directHdr.active
+        val controls = mpvHdrAdjustment(pictureSignal, configuredHdrSettings, eligible && !hdrPictureRejected)
+        val lift = currentMidtoneProfile.takeIf { eligible && pictureSignal == MpvPictureSignal.PQ }
+        shaderChain.setHdrMidtones(lift, controls)
+        if (lift == null && controls == null) hdrDropGuard.reset()
+    }
+
+    private fun rejectHdrPicture() {
+        if (released || hdrPictureRejected) return
+        hdrPictureRejected = true
+        updateHdrEffects()
+        if (alive && loaded && surfaceAttached) updateHdrOutput()
+        onHdrPictureUnavailable?.invoke()
     }
 
     private fun applyLibraryShader() {
         val eligible = loaded && surfaceAttached && item?.localConfiguration?.drmConfiguration == null &&
-            !mpvHdrVideo(MPVLib::getPropertyString)
+            pictureSignal == MpvPictureSignal.SDR && !mpvHdrVideo(MPVLib::getPropertyString)
         if (!loaded || !surfaceAttached || eligible || item?.localConfiguration?.drmConfiguration != null) clearMidtones()
         val requested = configuredPictureSettings.libraryShaderId.takeIf { eligible }
         val id = effectivePlezyShader(requested, MPVLib::getPropertyString)
@@ -1105,7 +1159,7 @@ class MpvPlayer(
     }
 
     private fun setShaderPaths(paths: List<File>) {
-        if (activeHdrMidtones) hdrDropGuard.installed(SystemClock.elapsedRealtime())
+        if (activeHdrMidtones || activeHdrPicture) hdrDropGuard.installed(SystemClock.elapsedRealtime())
         // Only GPU errors are needed for shader fallback. Keep streams, demuxers and all other logs disabled.
         val shadersEnabled = paths.isNotEmpty()
         MPVLib.setPropertyString("msg-level", if (shadersEnabled) "all=no,vo/gpu=error" else "all=no")
@@ -1185,6 +1239,7 @@ class MpvPlayer(
     }
 
     private fun updateHdrOutput() {
+        refreshPictureSignal()
         // A decoder can report new metadata during a seek. Do not keep a PQ
         // transform installed until PLAYBACK_RESTART on an incompatible frame.
         if (shaderChain.hdrMidtonesRequested && (!loaded || stopRequested || !surfaceAttached ||
@@ -1202,6 +1257,13 @@ class MpvPlayer(
         val view = output as? SurfaceView ?: return
         val gamma = MPVLib.getPropertyString("video-params/gamma")
         val primaries = MPVLib.getPropertyString("video-params/primaries")
+        // mediacodec_embed bypasses shaders. Leave it only on a real HDR edit.
+        // Further slider movements must not reopen a UHD decoder or window.
+        val manual = pictureSignal.hdr && !configuredHdrSettings.isNeutral && !hdrPictureRejected
+        if (manual && directHdr.active) {
+            leaveDirectHdr(true)
+            updateHdrEffects()
+        }
         // An existing direct display path stays stable. Prefer a PQ GPU surface
         // only when both the stream and display support the single-pass lift.
         if (!directHdr.active && tryMidtones(view)) {
@@ -1212,7 +1274,8 @@ class MpvPlayer(
         val layoutAllowed = configuredVideoLayout == Triple(true, false, 1f)
         if (!layoutAllowed) leaveDirectHdr(true)
         if (gamma.isNullOrBlank() || (gamma == "pq" && primaries.isNullOrBlank())) return
-        val eligible = gamma == "pq" && primaries == "bt.2020" && !directHdr.rejected && directHdrEligible(view)
+        val eligible = !manual && gamma == "pq" && primaries == "bt.2020" &&
+            !directHdr.rejected && directHdrEligible(view)
         val playing = requestedPlay && !nativePaused && !focusSuppressed
         val hardwareGpu = eligible && !directHdr.active && when (MPVLib.getPropertyString("hwdec-current")) {
             "mediacodec-copy", "mediacodec" -> true
@@ -1229,6 +1292,7 @@ class MpvPlayer(
             val waiting = layout == MpvDirectHdr.Layout.WAIT_FOR_FIT
             leaveDirectHdr(true, failed = !waiting, keepHostFit = waiting)
         } else if (layout == MpvDirectHdr.Layout.DIRECT && hardwareGpu && playing) {
+            updateHdrEffects()
             // Only enter on a playing frame. After a paused surface reattach
             // the original GPU path redraws the retained position first.
             main.removeCallbacks(verifyHdrWindow)
@@ -1248,7 +1312,7 @@ class MpvPlayer(
     }
 
     private fun monitorHdrDrops() {
-        if (!hdrOutput.active || !surfaceAttached || !requestedPlay || nativePaused || focusSuppressed ||
+        if ((!hdrOutput.active && !activeHdrPicture) || !surfaceAttached || !requestedPlay || nativePaused || focusSuppressed ||
             !readiness.ready || status != Player.STATE_READY || failure != null) {
             hdrDropGuard.reset()
             return
@@ -1260,11 +1324,13 @@ class MpvPlayer(
             return
         }
         if (hdrDropGuard.observe(now, spatialDroppedFrames(),
-                MPVLib.getPropertyDouble("container-fps"), playback.speed)) rejectMidtones()
+                MPVLib.getPropertyDouble("container-fps"), playback.speed)) {
+            if (activeHdrPicture) rejectHdrPicture() else rejectMidtones()
+        }
     }
 
     private fun clearMidtones() {
-        hdrDropGuard.reset()
+        if (!activeHdrPicture) hdrDropGuard.reset()
         hdrDisplayListener.observe(null)
         hdrPreview.output(null)
     }

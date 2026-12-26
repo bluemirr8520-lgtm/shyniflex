@@ -15,10 +15,12 @@ import android.widget.TextView
 import androidx.compose.material3.ColorScheme
 import androidx.compose.ui.graphics.toArgb
 
-/** A verified HDR output gets a separate control. Other HDR and protected video cannot edit SDR. */
+/** Never present SDR controls on an HDR or secure surface. */
 internal data class PictureEditTarget(
     val automatic: HdrMidtones.Profile? = null,
     val unavailable: String? = null,
+    val hdr: Boolean = automatic != null,
+    val displayOnly: Boolean = false,
 )
 
 /** The track stays in place while dragging. Only its neighbours fade, never the video surface. */
