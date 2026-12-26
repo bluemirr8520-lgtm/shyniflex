@@ -26,6 +26,13 @@ internal fun removeRetiredVideoSettings(settings: SharedPreferences, hdr: Shared
 }
 
 internal class PictureSettingsStore(private val preferences: SharedPreferences) {
+    fun readHdrPicture(): PictureSettings =
+        decodePictureSettings(preferences.all["picture_hdr_manual_v1"] as? String).hdrControls()
+
+    fun writeHdrPicture(settings: PictureSettings) {
+        preferences.edit().putString("picture_hdr_manual_v1", encodePictureSettings(settings.hdrControls())).apply()
+    }
+
     // A missing key follows the current display. Explicit zero means no lift.
     fun readMidtonePercent(): Int? =
         (preferences.all[MIDTONE_KEY] as? Int)?.takeIf { it in HdrMidtones.manualRange }

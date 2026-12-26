@@ -212,6 +212,7 @@ class NativePlayerActivity : AppCompatActivity() {
     private var colorProgress: VideoColorMatchProgress? = null
     private var videoColorAdjustment = VideoColorAdjustment()
     private var pictureDialog: PictureSettingsDialog? = null
+    private var hdrPictureSettings = PictureSettings()
     private var hdrMidtonePercent: Int? = null
     private var pendingSdrSave = false
     private var pendingHdrSave = false
@@ -220,7 +221,10 @@ class NativePlayerActivity : AppCompatActivity() {
         if (pendingColorSave) colorStore.write(colorSettings)
         pendingColorSave = false
         if (pendingSdrSave) pictureStore.writeCurrent(pictureSettings)
-        if (pendingHdrSave) pictureStore.writeMidtonePercent(hdrMidtonePercent)
+        if (pendingHdrSave) {
+            pictureStore.writeHdrPicture(hdrPictureSettings)
+            pictureStore.writeMidtonePercent(hdrMidtonePercent)
+        }
         pendingSdrSave = false
         pendingHdrSave = false
     }
@@ -243,6 +247,7 @@ class NativePlayerActivity : AppCompatActivity() {
     private var exoPictureSurfaceRebinder: CorrectedExoSurfaceRebinder? = null
     private var exoPictureRestartPending: ExoPlayer? = null
     private var exoPictureRestart: Runnable? = null
+    private var hdrSliderRestart: Runnable? = null
     private var exoPictureTextRestore: Pair<String, String>? = null
     private var exoPictureRedraw: Runnable? = null
     private var exoPictureFrameTimeout: Runnable? = null
@@ -539,6 +544,7 @@ class NativePlayerActivity : AppCompatActivity() {
         savedInstanceState?.getStringArrayList("watchedReached")?.let { watchedReached.addAll(it) }
         val settings = getSharedPreferences("gsy_settings", MODE_PRIVATE)
         pictureSettings = pictureStore.readCurrent()
+        hdrPictureSettings = pictureStore.readHdrPicture()
         hdrMidtonePercent = pictureStore.readMidtonePercent()
         colorSettings = colorStore.read()
         if (pictureSettings.libraryShaderId?.let { BundledShaderCatalog.from(this).find(it) == null } == true) {
@@ -1405,8 +1411,9 @@ class NativePlayerActivity : AppCompatActivity() {
         val attemptingExoEffects = useExo && picturePlan != ExoPictureGraphPlan.NONE
         val hdrProfile = if (useExo && android.os.Build.VERSION.SDK_INT >= 33 &&
             !exoPictureEffectsBypassed(exoEffectContentKey, exoPictureBypassContent) &&
-            HdrMidtones.allowsCodec(spec.sourceVideoCodec)) HdrMidtones.forDisplay(window.decorView.display) else null
-        val midtones = if (attemptingExoEffects || hdrProfile != null) ExoHdrMidtoneRoute(hdrProfile) else null
+            exoHdrSourceAllowed(spec.sourceVideoCodec)) HdrMidtones.forDisplay(window.decorView.display) else null
+        val midtones = if (attemptingExoEffects || hdrProfile != null) ExoHdrMidtoneRoute(hdrProfile, spec.sourceVideoCodec) else null
+        midtones?.setPictureSettings(hdrPictureSettings)
         midtones?.setHdrMidtonePercent(hdrMidtonePercent)
         exoMidtones = midtones
         var initializingExo: ExoPlayer? = null
@@ -1526,11 +1533,17 @@ class NativePlayerActivity : AppCompatActivity() {
         if (created is MpvPlayer) {
             created.allowHdrMidtones = HdrMidtones.allowsCodec(spec.sourceVideoCodec)
             created.setHdrMidtonePercent(hdrMidtonePercent)
+            created.onHdrPictureUnavailable = {
+                if (player === created && !exiting && !isDestroyed) {
+                    pictureDialog?.refreshOutput()
+                    toast("HDR 영상 보정을 중단했습니다. 영상 보정에서 화면 밝기를 조절할 수 있습니다.")
+                }
+            }
             created.onLibraryShaderUnavailable = { id ->
                 if (player === created && pictureSettings.libraryShaderId == id) {
                     pictureSettings = pictureSettings.copy(libraryShaderId = null)
                     pictureStore.writeCurrent(pictureSettings)
-                    created.setPictureSettings(renderPictureSettings())
+                    created.setPictureSettings(renderPictureSettings(), hdrPictureSettings)
                     pictureDialog?.refreshShaderSelection()
                     toast("이 기기에서 셰이더를 적용할 수 없어 셰이더 모음을 껐습니다.")
                 }
@@ -1539,7 +1552,7 @@ class NativePlayerActivity : AppCompatActivity() {
                 if (player === created && ::spec.isInitialized) {
                     colorDeviceBypassedKey = subtitlePlaybackContentKey(spec)
                     stopColorSampler()
-                    created.setPictureSettings(renderPictureSettings())
+                    created.setPictureSettings(renderPictureSettings(), hdrPictureSettings)
                     colorDialog?.refreshStatus()
                     toast("이 영상에서는 기기 색감 맞춤을 적용할 수 없어 원래 색상으로 재생합니다.")
                 }
@@ -3964,7 +3977,7 @@ class NativePlayerActivity : AppCompatActivity() {
         is ExoPlayer -> when {
             exoPictureEffectsBypassed(subtitlePlaybackContentKey(spec), exoPictureBypassContent) ->
                 "이 영상은 보정 없이 원래 색상으로 재생 중입니다."
-            exoMidtones?.active == true -> "HDR10 중간 밝기는 영상 보정에서 조절할 수 있습니다. 색감 맞춤은 SDR 영상에 적용됩니다."
+            exoMidtones?.canEditHdr == true -> "HDR은 영상 보정에서 조절할 수 있습니다. 색감 맞춤은 SDR 영상에 적용됩니다."
             exoPictureUnsupportedReason(active.currentTracks) != null -> "HDR·Dolby Vision·보호된 영상은 원래 색상으로 재생합니다."
             active.videoFormat?.colorInfo?.colorSpace == C.COLOR_SPACE_BT2020 -> "광색역 영상은 원래 색상으로 재생합니다."
             active.videoFormat == null || !playbackFirstFrameReported -> "영상 출력 후 색감 정보를 확인합니다."
@@ -3976,7 +3989,7 @@ class NativePlayerActivity : AppCompatActivity() {
 
     private fun colorEditTarget(): PictureEditTarget {
         val target = pictureEditTarget()
-        if (target.automatic != null || target.unavailable != null) return target
+        if (target != PictureEditTarget()) return target
         // Do not tear down a slider during the first Exo effect attachment.
         if (!prepared || !playbackFirstFrameReported || exoPictureRestartPending != null) return target
         return PictureEditTarget(unavailable = colorSupportNote())
@@ -4121,27 +4134,57 @@ class NativePlayerActivity : AppCompatActivity() {
     }
 
     private fun pictureEditTarget(): PictureEditTarget {
-        val hdrUnavailable = "현재 HDR 출력에서는 중간 밝기를 조절할 수 없습니다."
+        fun displayOnly() = PictureEditTarget(displayOnly = true, unavailable =
+            "현재 출력은 재생 창의 밝기만 조절합니다. TV에서는 기기 화면 설정을 이용하세요.")
         return when (val active = player) {
             is MpvPlayer -> when {
-                active.automaticHdrMidtones != null -> PictureEditTarget(active.automaticHdrMidtones)
-                active.manualSdrBlocked -> PictureEditTarget(unavailable = hdrUnavailable)
+                active.blocksPictureControls() -> displayOnly()
+                active.supportsHdrPicture() -> PictureEditTarget(active.automaticHdrMidtones, hdr = true)
+                active.manualSdrBlocked -> displayOnly()
                 else -> PictureEditTarget()
             }
             is ExoPlayer -> {
                 val route = exoMidtones
-                val reason = exoPictureUnsupportedReason(active.currentTracks)
+                val tracks = active.currentTracks
+                val reason = exoPictureUnsupportedReason(tracks)
                 when {
-                    route?.active == true -> PictureEditTarget(route.automaticHdrMidtones)
-                    reason == ExoPictureUnsupportedReason.HDR ->
-                        PictureEditTarget(unavailable = "ExoPlayer에서 HDR 원본을 출력하고 있습니다. 호환되는 HDR10 영상은 MPV에서 중간 밝기를 조절할 수 있습니다.")
-                    reason != null -> PictureEditTarget(unavailable = "Dolby Vision 또는 보호된 영상은 보정할 수 없습니다.")
+                    reason == ExoPictureUnsupportedReason.DRM -> displayOnly()
                     exoPictureEffectsBypassed(subtitlePlaybackContentKey(spec), exoPictureBypassContent) ->
-                        PictureEditTarget(unavailable = "이 영상은 보정 없이 재생 중입니다.")
+                        displayOnly()
+                    route?.canEditHdr == true && exoHdrPictureSupported(tracks) ->
+                        PictureEditTarget(route.automaticHdrMidtones, hdr = true)
+                    reason != null || route?.active == true -> displayOnly()
                     else -> PictureEditTarget()
                 }
             }
             else -> PictureEditTarget(unavailable = "영상이 준비되면 조절할 수 있습니다.")
+        }
+    }
+
+    private fun applyHdrPicture(value: PictureSettings) {
+        if (exiting || isDestroyed || !pictureEditTarget().hdr) return
+        hdrPictureSettings = value.hdrControls()
+        queuePictureSave(hdr = true)
+        when (val active = player) {
+            is MpvPlayer -> active.setPictureSettings(renderPictureSettings(), hdrPictureSettings)
+            is ExoPlayer -> {
+                val route = exoMidtones ?: return
+                route.setPictureSettings(hdrPictureSettings)
+                // An unadjusted HLG or compatible Dolby Vision stream keeps its direct output.
+                // Only crossing that boundary requires a new sink. All other edits are uniforms.
+                cancelHdrSliderRestart()
+                if (route.manualOnly && route.active == hdrPictureSettings.isNeutral) {
+                    // Wait for a pause in the drag. Do not postpone an error recovery or seek.
+                    val restart = Runnable {
+                        hdrSliderRestart = null
+                        if (player === active && exoMidtones === route && !exiting && !isDestroyed &&
+                            route.canEditHdr && route.active == hdrPictureSettings.isNeutral &&
+                            exoHdrPictureSupported(active.currentTracks)) scheduleExoPictureRestart(active)
+                    }
+                    hdrSliderRestart = restart
+                    handler.postDelayed(restart, 200L)
+                } else if (route.active) requestExoPictureRedraw(active)
+            }
         }
     }
 
@@ -4188,6 +4231,7 @@ class NativePlayerActivity : AppCompatActivity() {
                     else -> null
                 }
             }, output = ::pictureEditTarget, hdrAmount = { hdrMidtonePercent },
+            hdrCurrent = { hdrPictureSettings }, onHdrApply = ::applyHdrPicture,
             onHdrChange = { percent ->
                 if (!exiting && !isDestroyed && pictureEditTarget().automatic != null) {
                     hdrMidtonePercent = percent
@@ -4220,9 +4264,9 @@ class NativePlayerActivity : AppCompatActivity() {
 
     private fun applyPictureToPlayer() {
         when (val active = player) {
-            is MpvPlayer -> active.setPictureSettings(renderPictureSettings())
+            is MpvPlayer -> active.setPictureSettings(renderPictureSettings(), hdrPictureSettings)
             is ExoPlayer -> {
-                if (exoMidtones?.active == true) return
+                if (exoMidtones?.canEditHdr == true) return
                 val contentKey = subtitlePlaybackContentKey(spec)
                 if (exoPictureEffectsBypassed(contentKey, exoPictureBypassContent)) return
                 val unsupported = exoPictureUnsupportedReason(active.currentTracks)
@@ -4319,14 +4363,14 @@ class NativePlayerActivity : AppCompatActivity() {
 
     private fun handleUnsupportedExoPicture(active: ExoPlayer): Boolean {
         val reason = exoPictureUnsupportedReason(active.currentTracks) ?: return false
-        if (reason == ExoPictureUnsupportedReason.HDR && exoMidtones?.active == true) return false
+        if (exoMidtones?.canEditHdr == true && exoHdrPictureSupported(active.currentTracks)) return false
         val key = subtitlePlaybackContentKey(spec)
         if (exoPictureBypassContent != key) {
             exoPictureBypassContent = key
             toast(when (reason) {
-                ExoPictureUnsupportedReason.DRM -> "보호된 영상은 보정 없이 재생합니다."
-                ExoPictureUnsupportedReason.DOLBY_VISION -> "Dolby Vision 영상은 보정 없이 재생합니다."
-                ExoPictureUnsupportedReason.HDR -> "이 HDR 영상은 원래 밝기로 재생합니다."
+                ExoPictureUnsupportedReason.DRM -> "보호된 영상은 재생 창 밝기만 조절할 수 있습니다."
+                ExoPictureUnsupportedReason.DOLBY_VISION -> "이 Dolby Vision 출력은 재생 창 밝기만 조절할 수 있습니다."
+                ExoPictureUnsupportedReason.HDR -> "이 HDR 출력은 재생 창 밝기만 조절할 수 있습니다."
             })
         }
         if (exoPictureOwner === active) scheduleExoPictureRestart(active)
@@ -4363,9 +4407,15 @@ class NativePlayerActivity : AppCompatActivity() {
             val installedGraph = ExoPictureGraphIdentity(installedPlan,
                 exoQualityEffect?.mode.takeIf { exoPictureOwner === active },
                 exoQualityEffect?.graphOutputSize.takeIf { exoPictureOwner === active })
-            val desiredGraph = exoPreviewGraph(installedGraph, renderPictureSettings(), exoQualityTargetSize(active),
+            val bypassed = exoPictureEffectsBypassed(subtitlePlaybackContentKey(spec), exoPictureBypassContent)
+            val hdr = exoMidtones
+            val desiredGraph = if (!bypassed && hdr?.canEditHdr == true && exoHdrPictureSupported(active.currentTracks)) {
+                val plan = if (hdr.manualOnly && hdrPictureSettings.isNeutral) ExoPictureGraphPlan.NONE
+                    else ExoPictureGraphPlan.HDR_MIDTONES
+                ExoPictureGraphIdentity(plan, null)
+            } else exoPreviewGraph(installedGraph, renderPictureSettings(), exoQualityTargetSize(active),
                 editingSdr = editingSdrPicture(exoPictureUnsupportedReason(active.currentTracks)),
-                bypassed = exoPictureEffectsBypassed(subtitlePlaybackContentKey(spec), exoPictureBypassContent))
+                bypassed = bypassed)
             // A quick toggle back to the installed mode needs no stream/decoder replacement.
             if (desiredGraph == installedGraph) {
                 if (debounce) requestExoPictureRedraw(active)
@@ -5349,7 +5399,13 @@ class NativePlayerActivity : AppCompatActivity() {
         }
     }
 
+    private fun cancelHdrSliderRestart() {
+        hdrSliderRestart?.let(handler::removeCallbacks)
+        hdrSliderRestart = null
+    }
+
     private fun releasePlayer() {
+        cancelHdrSliderRestart()
         spatialLoad = null
         // Only fully decoded timelines can survive a player replacement.
         if (BuildConfig.IS_PLEX && subtitleJob?.isActive == true) {
@@ -5368,8 +5424,11 @@ class NativePlayerActivity : AppCompatActivity() {
         // BufferQueue when leaving correction. Record this before clearing its owner.
         val recreateDirectExoOutput = player is ExoPlayer && exoPictureOwner === player &&
             enginePreferenceForContent == PlaybackEnginePreference.EXO && !exiting && !isFinishing && !isDestroyed &&
-            ::spec.isInitialized && exoPictureGraphPlan(renderPictureSettings(),
-                exoPictureEffectsBypassed(subtitlePlaybackContentKey(spec), exoPictureBypassContent)) == ExoPictureGraphPlan.NONE
+            ::spec.isInitialized && (
+                // An SDR shader preference is irrelevant when returning HLG/DV to its decoder surface.
+                (exoMidtones?.manualOnly == true && hdrPictureSettings.isNeutral) ||
+                exoPictureGraphPlan(renderPictureSettings(),
+                    exoPictureEffectsBypassed(subtitlePlaybackContentKey(spec), exoPictureBypassContent)) == ExoPictureGraphPlan.NONE)
         studyDialog?.dismiss(); studyDialog = null
         studyRepeat.resetPending()
         if (::studySecondaryOverlay.isInitialized) {

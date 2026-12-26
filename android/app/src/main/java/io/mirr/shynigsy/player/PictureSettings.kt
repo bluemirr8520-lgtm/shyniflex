@@ -8,6 +8,9 @@ internal data class PictureSettings(val brightness: Int = 0, val contrast: Int =
     val balanced: Boolean = false,
     val deviceColor: DeviceColorCalibration = DeviceColorCalibration(), val colorMatching: Boolean = false,
     val sharpness: Int = 0) {
+    // HDR uses independent values and never inherits SDR calibration or a shader selection.
+    fun hdrControls() = PictureSettings(brightness, contrast, saturation, sharpness = sharpness).normalized()
+
     fun normalized() = copy(brightness = brightness.coerceIn(-50, 50),
         contrast = contrast.coerceIn(CONTRAST_RANGE), sharpness = sharpness.coerceIn(SHARPNESS_RANGE),
         saturation = saturation.coerceIn(-100, 100),

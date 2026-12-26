@@ -172,13 +172,18 @@ internal class MpvShaderChain(
     private val deviceColorUnavailable: () -> Unit = {},
     private val worker: ExecutorService = Executors.newSingleThreadExecutor(),
     private val midtonesUnavailable: () -> Unit = {},
+    private val hdrPictureUnavailable: () -> Unit = {},
 ) {
-    private var midtones: File? = null
+    @Volatile private var midtones: File? = null
     private var midtoneProfile: HdrMidtones.Profile? = null
+    private var hdrPicture: MpvHdrAdjustment? = null
+    private var installedHdrPicture: MpvHdrAdjustment? = null
     private var midtonePending: Future<*>? = null
     private var midtoneGeneration = 0L
     val hdrMidtonesRequested: Boolean get() = !closed && midtoneProfile != null
-    val activeHdrMidtones: Boolean get() = !closed && midtones != null
+    val activeHdrMidtones: Boolean get() = hdrMidtonesRequested && midtones != null
+    val activeHdrPicture: Boolean get() = !closed && installedHdrPicture != null && midtones != null
+    private val hdrRequested get() = midtoneProfile != null || hdrPicture != null
     private var installedLibraryGeneration = 0L
     private var library: List<File> = emptyList()
     private var tone: File? = null
@@ -354,41 +359,49 @@ internal class MpvShaderChain(
     fun deviceColorReady(value: DeviceColorCalibration): Boolean {
         val requested = value.normalized()
         return !closed && requested == deviceColorValue &&
-            (requested.isNeutral || (installedDeviceColor == requested && deviceColor != null && midtoneProfile == null))
+            (requested.isNeutral || (installedDeviceColor == requested && deviceColor != null && !hdrRequested))
     }
 
-    /** The PQ hook is exclusive. A surface or source change invalidates any late worker reply. */
-    fun setHdrMidtones(profile: HdrMidtones.Profile?) {
-        if (closed || profile == midtoneProfile) return
+    /** The HDR hook is exclusive. A surface or source change invalidates any late worker reply. */
+    fun setHdrMidtones(profile: HdrMidtones.Profile?, controls: MpvHdrAdjustment? = null) {
+        if (closed || profile == midtoneProfile && controls == hdrPicture) return
+        val stageChanged = (profile == null) != (midtoneProfile == null) ||
+            (controls != null && hdrPicture != null && controls.signal != hdrPicture?.signal)
         midtoneProfile = profile
+        hdrPicture = controls
         val ticket = ++midtoneGeneration
         midtonePending?.cancel(true)
-        if (profile == null) {
+        if (!hdrRequested || stageChanged) {
+            installedHdrPicture = null
             midtones = null
             apply()
-            return
+            if (!hdrRequested) return
         }
         // Entering HDR must evict SDR effects, but moving the slider must leave
         // the previous PQ pass visible until the new one is ready, even at 0%.
         if (midtones == null) apply()
         midtonePending = worker.submit {
             val file = try {
-                extracted.getOrPut("pq:${profile.gainPercent}") {
-                    store(mpvMidtoneSource(profile).toByteArray(Charsets.UTF_8))
+                if (controls != null) cachedHdrPicture(controls, profile)
+                else extracted.getOrPut("pq:${checkNotNull(profile).gainPercent}") {
+                    store(mpvMidtoneSource(checkNotNull(profile)).toByteArray(Charsets.UTF_8))
                 }
             } catch (_: IOException) { null }
             post {
                 if (!closed && ticket == midtoneGeneration) {
                     midtones = file
+                    installedHdrPicture = controls
                     apply()
-                    if (file == null) midtonesUnavailable()
+                    if (file == null) {
+                        if (controls != null) hdrPictureUnavailable() else midtonesUnavailable()
+                    }
                 }
             }
         }
     }
 
     private fun apply() {
-        val paths = if (midtoneProfile != null) listOfNotNull(midtones) else
+        val paths = if (hdrRequested) listOfNotNull(midtones) else
             (if (omitSpatial) emptyList() else listOfNotNull(spatial)) + library +
             (if (omitTone) emptyList() else listOfNotNull(tone)) +
             listOfNotNull(deviceColor)
@@ -418,9 +431,13 @@ internal class MpvShaderChain(
         post {
             val id = requested
             if (!closed && appliedRevision == ticket && midtones != null) {
+                val failedPicture = installedHdrPicture
+                installedHdrPicture = null
                 midtones = null
                 apply()
-                midtonesUnavailable()
+                if (failedPicture == hdrPicture) {
+                    if (failedPicture != null) hdrPictureUnavailable() else midtonesUnavailable()
+                }
             } else if (!closed && appliedRevision == ticket && generation == installedLibraryGeneration) {
                 if (failure == MpvShaderFailure.TEXTURE_ALLOCATION && library.isNotEmpty() && id != null) {
                     library = emptyList()
@@ -468,32 +485,48 @@ internal class MpvShaderChain(
     }
 
     // mpv caches each shader body by its pathname. Never overwrite a fixed slot
-    // with another gain. Keep immutable names and bound only this worker's generated
-    // calibration files, separate from the library and the SDR/HDR picture passes.
+    // with another gain. The four live sliders have many possible combinations.
+    // Bound each generated cache separately and never evict a file still in use.
     private val colorDirectory = File(directory, "device-color-v1")
     private val colorFiles = linkedMapOf<File, DeviceColorCalibration?>()
+    private val hdrDirectory = File(directory, "hdr-picture-v1")
+    private val hdrFiles = linkedMapOf<File, Pair<MpvHdrAdjustment, HdrMidtones.Profile?>?>()
     private val generatedName = Regex("[0-9a-f]{64}\\.glsl")
 
-    private fun cachedDeviceColor(profile: DeviceColorCalibration): File {
-        if (Files.isSymbolicLink(directory.toPath()) || Files.isSymbolicLink(colorDirectory.toPath()))
-            throw IOException("Invalid shader directory")
-        if (colorFiles.isEmpty()) {
-            colorDirectory.listFiles()?.filter { generatedName.matches(it.name) }
-                ?.sortedBy { it.lastModified() }?.forEach { colorFiles[it] = null }
+    private fun cachedDeviceColor(profile: DeviceColorCalibration): File =
+        cachedProfile(colorDirectory, colorFiles, profile, { deviceColor }, "SDR device colour calibration") {
+            mpvDeviceColorShaderSource(profile)
         }
-        val file = colorFiles.entries.firstOrNull { it.value == profile }?.key
+
+    private fun cachedHdrPicture(controls: MpvHdrAdjustment, profile: HdrMidtones.Profile?): File =
+        cachedProfile(hdrDirectory, hdrFiles, controls to profile, { midtones }, "HDR manual picture adjustment") {
+            mpvHdrShaderSource(controls, profile)
+        }
+
+    private fun <T : Any> cachedProfile(cache: File, files: LinkedHashMap<File, T?>, profile: T,
+        installed: () -> File?, description: String, source: () -> String): File {
+        if (Files.isSymbolicLink(directory.toPath()) || Files.isSymbolicLink(cache.toPath()))
+            throw IOException("Invalid shader directory")
+        if (files.isEmpty()) {
+            cache.listFiles()?.filter { generatedName.matches(it.name) }
+                ?.sortedBy { it.lastModified() }?.forEach { files[it] = null }
+        }
+        val file = files.entries.firstOrNull { it.value == profile }?.key
             ?.takeIf { it.isFile && !Files.isSymbolicLink(it.toPath()) }
-            ?: store(mpvDeviceColorShaderSource(profile).toByteArray(Charsets.UTF_8), colorDirectory)
-        colorFiles.remove(file)
-        colorFiles[file] = profile
-        while (colorFiles.size > MPV_DEVICE_COLOR_CACHE_LIMIT) {
-            val oldest = colorFiles.keys.first { it != deviceColor && it != file }
-            colorFiles.remove(oldest)
+            ?: store(source().toByteArray(Charsets.UTF_8), cache)
+        files.remove(file)
+        files[file] = profile
+        while (files.size > MPV_DEVICE_COLOR_CACHE_LIMIT) {
+            val oldest = files.keys.first { it != installed() && it != file }
+            files.remove(oldest)
             // Verify ownership even on a cold cache. Ignore unrelated or changed files.
             if (!Files.isSymbolicLink(oldest.toPath()) && oldest.isFile && oldest.length() in 1L..4096L) {
                 val bytes = runCatching { oldest.readBytes() }.getOrNull() ?: continue
+                val header = "//!BIND HOOKED\n//!DESC $description\n"
+                val shader = bytes.toString(Charsets.UTF_8)
                 if (oldest.nameWithoutExtension == shaderDigest(bytes) &&
-                    bytes.toString(Charsets.UTF_8).startsWith("//!HOOK OUTPUT\n//!BIND HOOKED\n//!DESC SDR device colour calibration\n")) {
+                    (shader.startsWith("//!HOOK OUTPUT\n$header") ||
+                        cache == hdrDirectory && shader.startsWith("//!HOOK MAIN\n$header"))) {
                     oldest.delete()
                 }
             }
@@ -510,7 +543,8 @@ internal class MpvShaderChain(
         val target = File(directory, "$digest.glsl")
         if (Files.isSymbolicLink(target.toPath())) throw IOException("Invalid shader file")
         if (target.isFile && target.length() == bytes.size.toLong() && target.readBytes().contentEquals(bytes)) return target
-        if (directory == colorDirectory && target.exists()) throw IOException("Unexpected calibration cache entry")
+        if ((directory == colorDirectory || directory == hdrDirectory) && target.exists())
+            throw IOException("Unexpected calibration cache entry")
         val temporary = File.createTempFile("shader-", ".tmp", directory)
         try {
             temporary.writeBytes(bytes)

@@ -6,6 +6,34 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class PictureSettingsStoreTest {
+    @Test fun manualHdrIsIndependentAcrossUpgradeAndReset() {
+        val prefs = MemoryPreferences()
+        val store = PictureSettingsStore(prefs)
+        val sdr = PictureSettings(-1, 20, 9, darkNoise = 2, sharpness = 15)
+        store.writeCurrent(sdr)
+        store.writeMidtonePercent(19)
+        assertTrue(store.readHdrPicture().isNeutral)
+        store.writeHdrPicture(PictureSettings(13, -5, -32, redTone = -8, darkNoise = 2,
+            sharpness = 24, colorMatching = true))
+        removeRetiredVideoSettings(prefs, MemoryPreferences())
+        val reopened = PictureSettingsStore(prefs)
+        assertEquals(PictureSettings(13, -5, -32, sharpness = 24), reopened.readHdrPicture())
+        reopened.writeHdrPicture(PictureSettings())
+        assertTrue(store.readHdrPicture().isNeutral)
+        assertEquals(19, store.readMidtonePercent())
+        assertEquals(sdr, store.readCurrent())
+    }
+
+    @Test fun badHdrPreferencesFailNeutralAndControlsStayBounded() {
+        val prefs = MemoryPreferences()
+        val store = PictureSettingsStore(prefs)
+        prefs.edit().putString("picture_hdr_manual_v1", "invalid").apply()
+        assertTrue(store.readHdrPicture().isNeutral)
+        store.writeHdrPicture(PictureSettings(99, -99, 500, sharpness = 51))
+        assertEquals(PictureSettings(50, -50, 100, sharpness = 50), store.readHdrPicture())
+        assertTrue(PictureSettings(redTone = 10, darkNoise = 2, colorMatching = true).hdrControls().isNeutral)
+    }
+
     @Test fun hdrMidtonePreferenceIsIndependentOfSdrAndSurvivesZero() {
         val prefs = MemoryPreferences()
         val store = PictureSettingsStore(prefs)

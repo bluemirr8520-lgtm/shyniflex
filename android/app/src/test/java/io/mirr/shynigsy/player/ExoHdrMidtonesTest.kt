@@ -14,6 +14,12 @@ class ExoHdrMidtonesTest {
         .setColorTransfer(C.COLOR_TRANSFER_ST2084).build()
     private val pq = Format.Builder().setSampleMimeType(MimeTypes.VIDEO_H265).setColorInfo(color).build()
     private val sdr = pq.buildUpon().setColorInfo(ColorInfo.SDR_BT709_LIMITED).build()
+    private val hlg = pq.buildUpon().setColorInfo(color.buildUpon().setColorTransfer(C.COLOR_TRANSFER_HLG).build()).build()
+    private val dv8 = pq.buildUpon().setSampleMimeType(MimeTypes.VIDEO_DOLBY_VISION).setCodecs("dvhe.08.06").build()
+
+    private fun exoOutputRoute(formats: Array<out Format>, tunneling: Boolean, sdk: Int,
+        output: HdrMidtones.Profile?, glReady: () -> Boolean) =
+        exoHdrOutput(formats, tunneling, sdk, output, adjusted = false) { glReady() }.route
 
     @Test fun outputChangeRequiresStableEvidenceAndIgnoresTransientDisconnects() {
         val route = ExoHdrMidtoneRoute(profile)
@@ -45,15 +51,19 @@ class ExoHdrMidtonesTest {
         val unsupported = listOf(
             encrypted,
             pq.buildUpon().setSampleMimeType(MimeTypes.VIDEO_DOLBY_VISION).build(),
-            pq.buildUpon().setCodecs("dvhe.08.06").build(),
+            pq.buildUpon().setCodecs("dvhe.05.06").build(),
+            dv8.buildUpon().setCodecs("dvh1.07.06").build(),
+            dv8.buildUpon().setColorInfo(ColorInfo.SDR_BT709_LIMITED).build(),
+            dv8.buildUpon().setCryptoType(C.CRYPTO_TYPE_FRAMEWORK).build(),
+            hlg.buildUpon().setCryptoType(C.CRYPTO_TYPE_FRAMEWORK).build(),
             pq.buildUpon().setCodecs("hdr10+").build(),
-            pq.buildUpon().setColorInfo(color.buildUpon().setColorTransfer(C.COLOR_TRANSFER_HLG).build()).build(),
             pq.buildUpon().setColorInfo(color.buildUpon().setColorSpace(C.COLOR_SPACE_BT709).build()).build(),
             pq.buildUpon().setColorInfo(color.buildUpon().setColorRange(C.COLOR_RANGE_FULL).build()).build(),
             pq.buildUpon().setColorInfo(color.buildUpon().setLumaBitdepth(8).build()).build(),
         )
         for (format in unsupported) {
-            assertFalse(exoMidtoneFormat(format))
+            assertFalse(exoHdrPictureSupported(format))
+            assertFalse(exoHdrOutput(arrayOf(format), false, 36, profile, true) { error("probe") }.canEditHdr)
             assertEquals(ExoOutputRoute.DIRECT, exoOutputRoute(arrayOf(format), false, 36, profile) { error("probe") })
             assertEquals(ExoOutputRoute.DIRECT, exoOutputRoute(arrayOf(pq, format), false, 36, profile) { error("probe") })
         }
@@ -95,12 +105,63 @@ class ExoHdrMidtonesTest {
         assertTrue(exoEffectMessageAllowed(ExoOutputRoute.SDR, redraw))
     }
 
-    @Test fun exoUsesLinearHdrAndPreservesAlphaInOneSample() {
+    @Test fun manualFormatsRemainDirectUnlessAdjustedAndVerified() {
+        for (format in listOf(hlg, dv8, dv8.buildUpon().setCodecs("dvh1.08.04").setColorInfo(hlg.colorInfo).build())) {
+            assertTrue(exoHdrPictureSupported(format))
+            val transferHlg = format.colorInfo?.colorTransfer == C.COLOR_TRANSFER_HLG
+            val neutral = exoHdrOutput(arrayOf(format), false, 36, profile, false) { it == transferHlg }
+            assertEquals(ExoHdrOutput(ExoOutputRoute.DIRECT, true, transferHlg, true), neutral)
+            val live = exoHdrOutput(arrayOf(format), false, 36, profile, true) { it == transferHlg }
+            assertEquals(neutral.copy(route = ExoOutputRoute.MIDTONES), live)
+            val unsupported = exoHdrOutput(arrayOf(format), false, 36, profile, true) { false }
+            assertEquals(neutral.copy(canEditHdr = false), unsupported)
+            for (mixed in listOf(arrayOf(pq, format), arrayOf(sdr, format))) {
+                val direct = exoHdrOutput(mixed, false, 36, profile, true) { error("mixed") }
+                assertEquals(ExoOutputRoute.DIRECT, direct.route)
+                assertFalse(direct.canEditHdr)
+            }
+        }
+        for (codec in listOf(null, "HEVC", "DOVI", "HLG", "Dolby Vision", "dvhe.08.06"))
+            assertTrue(exoHdrSourceAllowed(codec))
+        for (codec in listOf("AV1 HDR10+", "HDR10 plus", "SMPTE-2094", "HDR Vivid", "dvhe.05.06", "DOVI P7"))
+            assertFalse(exoHdrSourceAllowed(codec))
+        assertFalse(exoHdrOutput(arrayOf(pq), false, 36, profile, true, "Dolby Vision Profile 5") {
+            error("incompatible source")
+        }.canEditHdr)
+        val base = exoHdrOutput(arrayOf(pq), false, 36, profile, false, "DOVI") { true }
+        assertEquals(ExoHdrOutput(ExoOutputRoute.DIRECT, manualOnly = true, canEditHdr = true), base)
+    }
+
+    @Test fun fourManualControlsAreBoundedAndIndependentOfSdrAdjustmentsAndLiveMidtones() {
+        val route = ExoHdrMidtoneRoute(profile)
+        val idle = route.picture
+        assertEquals(ExoHdrControls(1f, 0f, 1f, 0f), idle)
+        assertFalse(idle.adjusted)
+        route.setPictureSettings(PictureSettings(redTone = 5, darkNoise = 2, libraryShaderId = "test", colorMatching = true))
+        assertEquals(idle, route.picture)
+        route.setPictureSettings(PictureSettings(brightness = -90, contrast = -80, saturation = -200, sharpness = -5))
+        assertEquals(ExoHdrControls(.5f, -.5f, 0f, 0f), route.picture)
+        route.setPictureSettings(PictureSettings(brightness = 80, contrast = 80, saturation = 200, sharpness = 90))
+        assertEquals(ExoHdrControls(2f, .5f, 2f, 1f), route.picture)
+        assertTrue(route.picture.adjusted)
+        assertEquals(profile.logGain.toFloat(), route.midtoneLogGain, 0f)
+        route.setHdrMidtonePercent(0)
+        assertTrue(route.picture.adjusted)
+        route.setPictureSettings(PictureSettings())
+        assertEquals(idle, route.picture)
+        assertFalse(route.canEditHdr)
+    }
+
+    @Test fun exoUsesLinearHdrAndPreservesAlphaWithOptionalSharpeningInOnePass() {
         val shader = exoMidtoneFragmentShader()
         assertTrue(shader.contains(HdrMidtones.linearUniformGlsl()))
         assertTrue(shader.contains("uniform highp float uMidtoneLogGain;"))
         assertTrue(Regex("uMidtoneLogGain").findAll(shader).count() >= 2)
-        assertTrue(shader.contains("vec4(liftLinearMidtones(source.rgb), source.a)"))
-        assertEquals(1, Regex("texture2D").findAll(shader).count())
+        assertTrue(shader.contains("vec4(adjusted, source.a)"))
+        assertTrue(shader.contains("vec3(0.2627, 0.6780, 0.0593)"))
+        assertTrue(shader.contains("if (uSharpness > 0.0)"))
+        assertTrue(shader.contains("const float PEAK = 10.0;"))
+        assertTrue(exoMidtoneFragmentShader(hlg = true).contains("const float PEAK = 1.0;"))
+        assertEquals(1, Regex("texture2D").findAll(shader.substringAfter("void main()")).count())
     }
 }

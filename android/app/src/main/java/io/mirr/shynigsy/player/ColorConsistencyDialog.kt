@@ -156,13 +156,13 @@ internal class ColorConsistencyDialog(
             setPadding(dp(8), dp(4), dp(8), dp(4))
         }, LinearLayout.LayoutParams(0, -2, 1f))
         if (target != PictureEditTarget()) {
-            val hdr = target.automatic != null
-            content.addView(text(if (hdr) "HDR10은 영상 보정에서 중간 밝기를 조절할 수 있습니다."
+            val hdr = target.hdr
+            content.addView(text(if (hdr) "HDR 밝기와 색상은 영상 보정에서 조절할 수 있습니다."
                 else target.unavailable.orEmpty(), 13f, secondary = true).apply {
                 setPadding(dp(8), dp(4), dp(8), dp(4))
             }, matchWrap())
             val actions = strip()
-            if (hdr) action(actions, "중간 밝기 조절", "color-hdr-open", weight = 2f) { onOpenHdr() }
+            if (hdr || target.displayOnly) action(actions, if (hdr) "HDR 영상 보정" else "화면 밝기", "color-hdr-open", weight = 2f) { onOpenHdr() }
             action(actions, "닫기", "color-close") { dismiss() }
             finishPage(if (hdr) "color-hdr-open" else "color-close")
             return

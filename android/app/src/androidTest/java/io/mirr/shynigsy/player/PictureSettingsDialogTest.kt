@@ -78,6 +78,37 @@ class PictureSettingsDialogTest {
         scenario.onActivity { assertEquals(PictureSettings(), store.readCurrent()) }
     }
 
+    @Test fun hdrSlidersApplyAndResetWithoutSdrOrMidtoneWrites() {
+        var hdr = PictureSettings()
+        scenario.onActivity {
+            helper = PictureSettingsDialog(it, false, { current }, { fail("SDR") },
+                output = { PictureEditTarget(hdr = true) }, hdrCurrent = { hdr },
+                onHdrApply = { value -> hdr = value }, onHdrChange = { fail("midtone") })
+            helper.show()
+        }
+        for (name in listOf("brightness", "contrast", "saturation", "sharpness")) {
+            click("picture-hdr-$name")
+            click("picture-hdr-$name-plus")
+        }
+        assertEquals(PictureSettings(1, 1, 1, sharpness = 1), hdr)
+        click("picture-hdr-reset")
+        assertTrue(hdr.isNeutral)
+    }
+
+    @Test fun restrictedOutputOnlyAdjustsTheWindow() {
+        scenario.onActivity {
+            it.window.attributes = it.window.attributes.apply { screenBrightness = 0.5f }
+            helper = PictureSettingsDialog(it, true, { current }, { fail("SDR") },
+                output = { PictureEditTarget(displayOnly = true) }, onHdrApply = { fail("HDR") })
+            helper.show()
+            assertNull(helper.dialog.window!!.decorView.findViewWithTag<View>("picture-hdr-sharpness"))
+        }
+        click("picture-display-plus")
+        scenario.onActivity { assertEquals(0.51f, it.window.attributes.screenBrightness, 0.01f) }
+        click("picture-display-reset")
+        scenario.onActivity { assertEquals(-1f, it.window.attributes.screenBrightness, 0.001f) }
+    }
+
     @Test fun retiredShaderReopensOffWithManualOptionsIntact() {
         val expected = PictureSettings(6, 3, -2, darkNoise = 1)
         store.writeCurrent(expected)
