@@ -173,8 +173,9 @@ class ExoHdrMidtonesTest {
             assertTrue(shader.contains(HDR_DENOISE_GLSL))
             assertTrue(shader.contains("if (uSharpness > 0.0 || uDenoise > 0.0)"))
             assertEquals(5, Regex("texture2D").findAll(shader).count())
-            assertTrue(shader.contains("denoiseHdr(rgb, north, south, west, east, uDenoise, threshold)"))
-            assertTrue(shader.contains("smoothstep(threshold, 2.0 * threshold, abs(delta))"))
+            assertTrue(shader.contains("denoiseHdr(rgb, north, south, west, east, uDenoise, threshold, edgeMask)"))
+            assertTrue(shader.contains("edgeMask = max(edgeMask, edge)"))
+            assertTrue(shader.contains("sharpGain += uSharpness * edgeMask *"))
             assertTrue(shader.contains(if (hlg) "NOISE_SLOPE = 0.14;" else "NOISE_SLOPE = 0.22;"))
         }
     }

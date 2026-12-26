@@ -63,10 +63,10 @@ internal fun mpvHdrShaderSource(controls: MpvHdrAdjustment, profile: HdrMidtones
         |    vec3 east = HOOKED_texOff(vec2(1.0, 0.0)).rgb;
     """.trimMargin()
     val clean = if (!denoise) "" else
-        "    rgb = denoiseHdr(rgb, north, south, west, east, $strength, $threshold);"
+        "    float edgeMask;\n    rgb = denoiseHdr(rgb, north, south, west, east, $strength, $threshold, edgeMask);"
     // Don't sharpen residual differences within the noise filter's range.
     val edgeGate = if (!denoise) "" else
-        "    detail *= smoothstep($threshold, 1.5 * $threshold, abs(edge));"
+        "    detail *= edgeMask;"
     val detail = if (controls.sharpness == 0) "" else """
         |    float edge = y - dot(weights, (north + south + west + east) * 0.25);
         |    float detail = min(max(abs(edge) - 0.002, 0.0), 0.018) * (1.0 - smoothstep(0.07, 0.20, abs(edge)));
