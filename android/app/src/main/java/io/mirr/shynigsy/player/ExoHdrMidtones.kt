@@ -281,6 +281,7 @@ private class ExoHdrMidtoneProgram(private val logGain: () -> Float, private val
             program.setFloatUniform("uContrast", values.contrast)
             program.setFloatUniform("uSaturation", values.saturation)
             program.setFloatUniform("uSharpness", values.sharpness)
+            program.setFloatUniform("uDenoise", values.denoise)
             program.bindAttributesAndUniforms()
             GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
             GlUtil.checkGlError()

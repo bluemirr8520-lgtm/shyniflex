@@ -91,8 +91,27 @@ class PictureSettingsDialogTest {
             click("picture-hdr-$name-plus")
         }
         assertEquals(PictureSettings(1, 1, 1, sharpness = 1), hdr)
+        for (level in listOf(1, 0, 2)) {
+            click("picture-hdr-noise")
+            click("picture-hdr-noise-$level")
+            assertEquals(PictureSettings(1, 1, 1, sharpness = 1, darkNoise = level), hdr)
+        }
         click("picture-hdr-reset")
         assertTrue(hdr.isNeutral)
+    }
+
+    @Test fun hdrNoiseOnTvRestoresButtonFocusWithoutChangingMidtones() {
+        var hdr = PictureSettings()
+        scenario.onActivity {
+            helper = PictureSettingsDialog(it, true, { current }, { fail("SDR") },
+                output = { PictureEditTarget(HdrMidtones.Profile(24)) }, hdrCurrent = { hdr },
+                onHdrApply = { value -> hdr = value }, onHdrChange = { fail("midtone") })
+            helper.show()
+        }
+        click("picture-hdr-noise")
+        click("picture-hdr-noise-1")
+        assertEquals(1, hdr.darkNoise)
+        scenario.onActivity { assertTrue(view("picture-hdr-noise").hasFocus()) }
     }
 
     @Test fun restrictedOutputOnlyAdjustsTheWindow() {
@@ -102,6 +121,7 @@ class PictureSettingsDialogTest {
                 output = { PictureEditTarget(displayOnly = true) }, onHdrApply = { fail("HDR") })
             helper.show()
             assertNull(helper.dialog.window!!.decorView.findViewWithTag<View>("picture-hdr-sharpness"))
+            assertNull(helper.dialog.window!!.decorView.findViewWithTag<View>("picture-hdr-noise"))
         }
         click("picture-display-plus")
         scenario.onActivity { assertEquals(0.51f, it.window.attributes.screenBrightness, 0.01f) }

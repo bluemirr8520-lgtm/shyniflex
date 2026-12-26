@@ -188,7 +188,9 @@ internal class PictureSettingsDialog(
             apply(value.copy(sharpness = it))
         }
         if (target.hdr) {
-            if (auto != null) controls.addAction("중간톤 자동 · ${auto.gainPercent}%", "picture-hdr-auto", 1.6f) {
+            controls.addAction("노이즈 · ${listOf("끔", "약", "강")[value.darkNoise]}",
+                "picture-hdr-noise", 1.45f) { showNoiseOptions() }
+            if (auto != null) controls.addAction("중간톤 자동", "picture-hdr-auto", 1.35f) {
                 onHdrChange(null)
                 showControls()
             }
@@ -197,13 +199,13 @@ internal class PictureSettingsDialog(
                 showControls()
             }
             controls.addAction("닫기", "picture-close") { dismiss() }
-            finishPage()
+            finishPage(focusTag)
             return
         }
         val selected = value.libraryShaderId?.let { shaderCatalog.find(it) }
         controls.addAction("셰이더 · ${selected?.label ?: "끔"}", "picture-library", 1.65f) { showShaderLibrary() }
         controls.addAction("노이즈 · ${listOf("끔", "약", "강")[value.darkNoise]}", "picture-dark-noise", 1.45f) {
-            showDarkNoise()
+            showNoiseOptions()
         }
         controls.addAction("기본값", "picture-optimized-default", 1.05f) {
             apply(defaultAndroidPicture)
@@ -268,16 +270,21 @@ internal class PictureSettingsDialog(
             android.widget.Toast.LENGTH_SHORT).show()
     }
 
-    private fun showDarkNoise() {
-        beginPage("어두운 화면 노이즈", "어두운 부분의 노이즈를 줄입니다. 세부 묘사가 흐려지거나 재생이 느려지면 끄세요. 보호된 영상에는 적용할 수 없습니다.")
-        pageBack = { showControls("picture-dark-noise") }
+    private fun showNoiseOptions() {
+        val key = if (target.hdr) "picture-hdr-noise" else "picture-dark-noise"
+        if (target.hdr) {
+            beginPage("HDR 노이즈 감소", "잔노이즈와 색 잡음을 줄입니다. 세부 묘사가 흐려지면 단계를 낮춰 주세요.")
+        } else {
+            beginPage("어두운 화면 노이즈", "어두운 부분의 노이즈를 줄입니다. 세부 묘사가 흐려지거나 재생이 느려지면 끄세요. 보호된 영상에는 적용할 수 없습니다.")
+        }
+        pageBack = { showControls(key) }
         listOf("끔", "약하게", "강하게").forEachIndexed { level, label ->
-            action((if (value.darkNoise == level) "✓ " else "") + label, "picture-dark-noise-$level") {
+            action((if (value.darkNoise == level) "✓ " else "") + label, "$key-$level") {
                 apply(value.copy(darkNoise = level))
-                showControls("picture-dark-noise")
+                showControls(key)
             }
         }
-        finishPage("picture-dark-noise-${value.darkNoise}")
+        finishPage("$key-${value.darkNoise}")
     }
 
     private fun showShaderLibrary() {
