@@ -17,7 +17,7 @@ class PictureSettingsStoreTest {
             sharpness = 24, colorMatching = true))
         removeRetiredVideoSettings(prefs, MemoryPreferences())
         val reopened = PictureSettingsStore(prefs)
-        assertEquals(PictureSettings(13, -5, -32, sharpness = 24), reopened.readHdrPicture())
+        assertEquals(PictureSettings(13, -5, -32, darkNoise = 2, sharpness = 24), reopened.readHdrPicture())
         reopened.writeHdrPicture(PictureSettings())
         assertTrue(store.readHdrPicture().isNeutral)
         assertEquals(19, store.readMidtonePercent())
@@ -31,7 +31,31 @@ class PictureSettingsStoreTest {
         assertTrue(store.readHdrPicture().isNeutral)
         store.writeHdrPicture(PictureSettings(99, -99, 500, sharpness = 51))
         assertEquals(PictureSettings(50, -50, 100, sharpness = 50), store.readHdrPicture())
-        assertTrue(PictureSettings(redTone = 10, darkNoise = 2, colorMatching = true).hdrControls().isNeutral)
+        assertTrue(PictureSettings(redTone = 10, colorMatching = true).hdrControls().isNeutral)
+    }
+
+    @Test fun hdrNoiseStartsOffAndRoundTripsIndependentlyOfSdr() {
+        val prefs = MemoryPreferences()
+        val store = PictureSettingsStore(prefs)
+        store.writeCurrent(PictureSettings(darkNoise = 2))
+        assertTrue(store.readHdrPicture().isNeutral)
+        for (level in listOf(1, 2, 0)) {
+            store.writeHdrPicture(PictureSettings(darkNoise = level))
+            val reopened = PictureSettingsStore(prefs)
+            assertEquals(PictureSettings(darkNoise = level), reopened.readHdrPicture())
+            assertEquals(level == 0, reopened.readHdrPicture().isNeutral)
+            assertEquals(2, reopened.readCurrent().darkNoise)
+        }
+    }
+
+    @Test fun hdrNoiseDefaultsToOffForOldProfileAndClampsInvalidLevels() {
+        val prefs = MemoryPreferences()
+        val old = JSONObject(encodePictureSettings(PictureSettings(brightness = 12)))
+        old.remove("darkNoise")
+        prefs.edit().putString("picture_hdr_manual_v1", old.toString()).apply()
+        assertEquals(PictureSettings(brightness = 12), PictureSettingsStore(prefs).readHdrPicture())
+        assertEquals(2, PictureSettings(darkNoise = 99).hdrControls().darkNoise)
+        assertTrue(PictureSettings(darkNoise = -1).hdrControls().isNeutral)
     }
 
     @Test fun hdrMidtonePreferenceIsIndependentOfSdrAndSurvivesZero() {

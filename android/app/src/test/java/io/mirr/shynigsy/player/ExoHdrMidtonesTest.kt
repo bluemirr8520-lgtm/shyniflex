@@ -137,7 +137,7 @@ class ExoHdrMidtonesTest {
         val idle = route.picture
         assertEquals(ExoHdrControls(1f, 0f, 1f, 0f), idle)
         assertFalse(idle.adjusted)
-        route.setPictureSettings(PictureSettings(redTone = 5, darkNoise = 2, libraryShaderId = "test", colorMatching = true))
+        route.setPictureSettings(PictureSettings(redTone = 5, libraryShaderId = "test", colorMatching = true))
         assertEquals(idle, route.picture)
         route.setPictureSettings(PictureSettings(brightness = -90, contrast = -80, saturation = -200, sharpness = -5))
         assertEquals(ExoHdrControls(.5f, -.5f, 0f, 0f), route.picture)
@@ -150,6 +150,33 @@ class ExoHdrMidtonesTest {
         route.setPictureSettings(PictureSettings())
         assertEquals(idle, route.picture)
         assertFalse(route.canEditHdr)
+    }
+
+    @Test fun denoiseAloneEnablesManualHdrAndSwitchesBackToDirectWhenOff() {
+        val route = ExoHdrMidtoneRoute(profile)
+        val idle = route.picture
+        for ((level, expected) in listOf(0 to 0f, 1 to 0.45f, 2 to 0.8f, 5 to 0.8f, -1 to 0f, 0 to 0f)) {
+            route.setPictureSettings(PictureSettings(darkNoise = level))
+            assertEquals(idle.copy(denoise = expected), route.picture)
+            assertEquals(expected > 0f, route.picture.adjusted)
+            assertEquals(profile.logGain.toFloat(), route.midtoneLogGain, 0f)
+            for (format in listOf(hlg, dv8)) {
+                val target = exoHdrOutput(arrayOf(format), false, 36, profile, route.picture.adjusted) { true }
+                assertEquals(if (expected > 0f) ExoOutputRoute.MIDTONES else ExoOutputRoute.DIRECT, target.route)
+            }
+        }
+    }
+
+    @Test fun denoiseAndSharpenShareFourNeighborsAndLeaveSmoothRegionsUnsharpened() {
+        for (hlg in listOf(false, true)) {
+            val shader = exoMidtoneFragmentShader(hlg)
+            assertTrue(shader.contains(HDR_DENOISE_GLSL))
+            assertTrue(shader.contains("if (uSharpness > 0.0 || uDenoise > 0.0)"))
+            assertEquals(5, Regex("texture2D").findAll(shader).count())
+            assertTrue(shader.contains("denoiseHdr(rgb, north, south, west, east, uDenoise, threshold)"))
+            assertTrue(shader.contains("smoothstep(threshold, 2.0 * threshold, abs(delta))"))
+            assertTrue(shader.contains(if (hlg) "NOISE_SLOPE = 0.14;" else "NOISE_SLOPE = 0.22;"))
+        }
     }
 
     @Test fun exoUsesLinearHdrAndPreservesAlphaWithOptionalSharpeningInOnePass() {

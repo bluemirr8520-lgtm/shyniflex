@@ -43,7 +43,7 @@ class MpvHdrPictureTest {
     }
 
     @Test fun neutralProtectedAndSdrNeverStartTheManualPass() {
-        val extras = PictureSettings(redTone = -4, darkNoise = 2, balanced = true, colorMatching = true,
+        val extras = PictureSettings(redTone = -4, balanced = true, colorMatching = true,
             libraryShaderId = "plezy/quality_upscale")
         for (signal in listOf(pq, hlg, dv)) {
             assertNull(mpvHdrAdjustment(signal, extras, true))
@@ -55,7 +55,39 @@ class MpvHdrPictureTest {
         assertNull(mpvHdrAdjustment(MpvPictureSignal.PENDING, settings, true))
     }
 
-    @Test fun adjustmentUsesBt2020AndProtectsHighlightsWithoutExtraTapsUnlessSharpening() {
+    @Test fun hdrNoiseAloneActivatesOnlyForEligibleHdrAndResetRemovesThePass() {
+        val noise = PictureSettings(darkNoise = 1)
+        for (signal in listOf(pq, hlg, dv)) {
+            assertEquals(MpvHdrAdjustment(signal, 0, 0, 0, 0, 1), mpvHdrAdjustment(signal, noise, true))
+            assertEquals(2, mpvHdrAdjustment(signal, noise.copy(darkNoise = 3), true)?.darkNoise)
+            assertNull(mpvHdrAdjustment(signal, noise, false))
+            assertNull(mpvHdrAdjustment(signal, noise.copy(darkNoise = 0), true))
+        }
+        assertNull(mpvHdrAdjustment(MpvPictureSignal.SDR, noise, true))
+        assertNull(mpvHdrAdjustment(MpvPictureSignal.PENDING, noise, true))
+    }
+
+    @Test fun noiseAndSharpeningShareNeighboursAndAvoidRestoringFilteredNoise() {
+        val lifted = HdrMidtones.Profile(24)
+        for (signal in listOf(pq, hlg, dv)) {
+            for ((level, strength, threshold) in listOf(Triple(1, "0.45", "0.035"), Triple(2, "0.8", "0.05"))) {
+                val noisy = controls.copy(signal = signal, darkNoise = level)
+                for (sharp in listOf(0, 32)) {
+                    val source = mpvHdrShaderSource(noisy.copy(sharpness = sharp), lifted)
+                    assertEquals(1, Regex("//!HOOK ").findAll(source).count())
+                    assertEquals(4, Regex("HOOKED_texOff").findAll(source).count())
+                    assertEquals(signal == pq, source.contains("liftPqMidtones(result)"))
+                    val call = "rgb = denoiseHdr(rgb, north, south, west, east, $strength, $threshold);"
+                    assertTrue(source.contains(call))
+                    assertTrue(source.indexOf(call) < source.indexOf("float y = dot(rgb, weights)"))
+                    assertEquals(sharp > 0, source.contains("float edge = y - dot(weights"))
+                    assertEquals(sharp > 0, source.contains("detail *= smoothstep($threshold,"))
+                }
+            }
+        }
+    }
+
+    @Test fun adjustmentUsesBt2020AndProtectsHighlightsWithoutExtraTapsForColourAlone() {
         val color = mpvHdrShaderSource(controls.copy(sharpness = 0))
         assertTrue(color.startsWith("//!HOOK MAIN"))
         assertTrue(color.contains("0.2627, 0.6780, 0.0593"))
@@ -64,7 +96,10 @@ class MpvHdrPictureTest {
         assertTrue(color.contains("1.0 - adjusted"))
         assertTrue(color.contains("result, color.a"))
         assertFalse(color.contains("HOOKED_texOff"))
+        assertFalse(color.contains("denoiseHdr"))
         val sharp = mpvHdrShaderSource(controls)
+        assertFalse(sharp.contains("denoiseHdr"))
+        assertFalse(sharp.contains("detail *="))
         assertEquals(4, Regex("HOOKED_texOff").findAll(sharp).count())
         assertEquals(1, Regex("//!HOOK ").findAll(sharp).count())
         assertNotEquals(sharp, mpvHdrShaderSource(controls.copy(signal = hlg)))
@@ -91,6 +126,20 @@ class MpvHdrPictureTest {
     private fun chain() = MpvShaderChain(folder.root, { emptyList() }, { error("Unexpected asset") },
         { MpvShaderGpu() }, { queue.add(it) }, { files -> applied = files.map { it.readText() } },
         { error("Unexpected SDR fallback") }, hdrPictureUnavailable = { rejected++ })
+
+    @Test fun noiseLevelsUseDistinctKeysAndRestoreTheRightCachedShader() {
+        val chain = chain()
+        try {
+            for (level in listOf(0, 1, 2, 1, 0)) {
+                val edited = controls.copy(darkNoise = level)
+                chain.setHdrMidtones(null, edited)
+                next()()
+                assertEquals(mpvHdrShaderSource(edited), applied.single())
+            }
+            assertEquals(3, folder.root.walkTopDown().count { it.extension == "glsl" })
+            assertEquals(0, rejected)
+        } finally { chain.close() }
+    }
 
     @Test fun staleEditsAreCancelledOnResetSignalChangeAndDetach() {
         val chain = chain()
