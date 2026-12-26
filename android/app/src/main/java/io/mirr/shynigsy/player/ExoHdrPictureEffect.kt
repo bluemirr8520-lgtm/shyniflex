@@ -51,17 +51,17 @@ vec3 adjustHdrPicture(vec3 source) {
         vec3 west = texture2D(uTexSampler, vTexSamplingCoord - dx).rgb;
         vec3 east = texture2D(uTexSampler, vTexSamplingCoord + dx).rgb;
         float threshold = 0.0006 + NOISE_SLOPE * y;
+        float edgeMask = 1.0;
         if (uDenoise > 0.0) {
-            rgb = max(denoiseHdr(rgb, north, south, west, east, uDenoise, threshold), vec3(0.0));
+            rgb = max(denoiseHdr(rgb, north, south, west, east, uDenoise, threshold, edgeMask), vec3(0.0));
             y = dot(rgb, LUMA);
         }
         if (uSharpness > 0.0) {
             float mean = 0.25 * dot(north + south + west + east, LUMA);
             float delta = y - mean;
             // Do not sharpen residual noise inside the denoiser's low-contrast band.
-            float edge = uDenoise > 0.0 ? smoothstep(threshold, 2.0 * threshold, abs(delta)) : 1.0;
             float detail = delta / (0.004 + y + max(mean, 0.0));
-            sharpGain += uSharpness * edge * clamp(detail, -0.15, 0.15)
+            sharpGain += uSharpness * edgeMask * clamp(detail, -0.15, 0.15)
                 * (1.0 - smoothstep(0.2, 0.7, abs(detail)));
         }
     }

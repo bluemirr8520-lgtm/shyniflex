@@ -77,11 +77,11 @@ class MpvHdrPictureTest {
                     assertEquals(1, Regex("//!HOOK ").findAll(source).count())
                     assertEquals(4, Regex("HOOKED_texOff").findAll(source).count())
                     assertEquals(signal == pq, source.contains("liftPqMidtones(result)"))
-                    val call = "rgb = denoiseHdr(rgb, north, south, west, east, $strength, $threshold);"
+                    val call = "rgb = denoiseHdr(rgb, north, south, west, east, $strength, $threshold, edgeMask);"
                     assertTrue(source.contains(call))
                     assertTrue(source.indexOf(call) < source.indexOf("float y = dot(rgb, weights)"))
                     assertEquals(sharp > 0, source.contains("float edge = y - dot(weights"))
-                    assertEquals(sharp > 0, source.contains("detail *= smoothstep($threshold,"))
+                    assertEquals(sharp > 0, source.contains("detail *= edgeMask;"))
                 }
             }
         }
