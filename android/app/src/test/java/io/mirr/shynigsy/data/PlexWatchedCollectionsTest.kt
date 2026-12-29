@@ -80,8 +80,9 @@ class PlexWatchedCollectionsTest {
         }
         fun writes() = requests.filter { it.method != "GET" }
         suspend fun update(id: Int = 20, played: Int? = null, names: WatchedCollectionSettings = settings,
-            current: () -> Boolean = { true }, guard: (suspend (suspend () -> Unit) -> Unit)? = null) =
-            client.updateCompletedCollection(id, 7, names, played, current, guard)
+            current: () -> Boolean = { true }, guard: (suspend (suspend () -> Unit) -> Unit)? = null,
+            unavailable: (String) -> Unit = {}) =
+            client.updateCompletedCollection(id, 7, names, played, current, guard, unavailable)
         override fun close() { server.shutdown() }
     }
 
@@ -146,6 +147,7 @@ class PlexWatchedCollectionsTest {
             }
             assertTrue(expectFailure { fixture.update() } is IOException)
             assertEquals(1, fixture.writes().size)
+            if (failure != "old-tags") assertEquals(1, fixture.requests.dropWhile { it.method != "PUT" }.drop(1).size)
         }
     }
 
@@ -177,7 +179,10 @@ class PlexWatchedCollectionsTest {
 
     @Test fun onlyPersistedWatchedItemsCanChangeCollectionsAndLagRetriesReadsOnly() = runBlocking {
         Fixture(item(viewed = 0)).use { fixture ->
-            assertNull(fixture.update()); assertTrue(fixture.writes().isEmpty())
+            val notices = mutableListOf<String>()
+            assertNull(fixture.update(unavailable = { notices.add(it) }))
+            assertTrue(notices.single().contains("시청 완료"))
+            assertTrue(fixture.writes().isEmpty())
         }
         Fixture(item(viewed = 0)).use { fixture ->
             fixture.onRequest = { request ->
@@ -187,6 +192,135 @@ class PlexWatchedCollectionsTest {
             }
             assertEquals("KILL", fixture.update()); assertEquals(1, fixture.writes().size)
             assertTrue(fixture.requests.none { it.requestUrl!!.encodedPath.contains("scrobble") })
+        }
+    }
+
+    @Test fun exitingDuringCreditsUsesTheSavedWatchAndThePlayedVersionWithoutRescrobbling() = runBlocking {
+        Fixture(item(viewed = 0)).use { fixture ->
+            val server = PlexPlayerServer(fixture.server.url("/").toString(), "fixture-token", "fixture-device")
+            val movie = MediaItem(20, 7, "Fixture", "movie", viewItemId = 20)
+            val spec = PlaybackSpec(movie.title, fixture.server.url("/media").toString(),
+                itemId = movie.id, libraryId = movie.libraryId, viewItemId = movie.id,
+                partId = 90, durationMs = 100_000, sessionId = "credits", sourceItem = movie)
+            fixture.onRequest = { request ->
+                if (request.requestUrl!!.encodedPath == "/:/scrobble") fixture.metadata[20]!!.put("viewCount", 1)
+                null
+            }
+            server.markPlaybackWatched(spec)
+            assertNull(completedCollectionItem(spec, "playing"))
+            server.saveProgress(spec, 96_000, spec.durationMs, "stopped", 96_000, completionEligible = true)
+            server.markPlaybackWatched(spec)
+            val completed = requireNotNull(completedCollectionItem(spec, "stopped", userLeftItem = true))
+            val names = WatchedCollectionSettings(defaultName = "관람 완료")
+            assertEquals("관람 완료", fixture.update(completed.id, spec.partId, names))
+            assertEquals(1, fixture.requests.count { it.requestUrl!!.encodedPath == "/:/scrobble" })
+            assertEquals("관람 완료", fixture.writes().single().requestUrl!!.queryParameter("collection[0].tag.tag"))
+            assertEquals("/library/metadata/20", fixture.requests.last().requestUrl!!.encodedPath)
+        }
+    }
+
+    @Test fun delayedWatchedCounterAndTagReadbackRetryOnlyTheExactMetadataGet() = runBlocking {
+        Fixture(item(viewed = 0)).use { fixture ->
+            var before = 0
+            var after = 0
+            fixture.applyWrite = false
+            fixture.onRequest = { request ->
+                if (request.requestUrl!!.encodedPath == "/library/metadata/20") {
+                    if (fixture.writes().isEmpty()) {
+                        if (++before == 4) fixture.metadata[20] = item()
+                    } else if (++after == 3) fixture.metadata[20] = item(tags = listOf("KILL"))
+                }
+                null
+            }
+            assertEquals("KILL", fixture.update(played = 90))
+            assertEquals(4, before)
+            assertEquals(3, after)
+            assertEquals("PUT", fixture.writes().single().method)
+            assertTrue(fixture.requests.none { it.requestUrl!!.encodedPath.startsWith("/:/") })
+        }
+    }
+
+    @Test fun localMetadataPathsIdentifySparseMovieAndWholeSeriesWithoutFollowingThem() = runBlocking {
+        Fixture().use { fixture ->
+            fixture.metadata[20] = item().apply {
+                remove("ratingKey")
+                put("key", "/library/metadata/20")
+            }
+            assertEquals("KILL", fixture.update(played = 90))
+            assertEquals("20", fixture.writes().single().requestUrl!!.queryParameter("id"))
+        }
+        Fixture(episode(), "show").use { fixture ->
+            val sparse = episode().apply {
+                remove("ratingKey")
+                remove("parentRatingKey")
+                remove("grandparentRatingKey")
+                put("key", "/library/metadata/20")
+                put("parentKey", "/library/metadata/11/children")
+                put("grandparentKey", "/library/metadata/10")
+            }
+            fixture.metadata[20] = sparse
+            fixture.metadata[10] = show().apply {
+                remove("ratingKey")
+                put("key", "/library/metadata/10/children")
+            }
+            fixture.episodes = listOf(sparse, episode(21))
+            assertEquals("KILL", fixture.update(played = 120))
+            assertEquals("10", fixture.writes().single().requestUrl!!.queryParameter("id"))
+            assertTrue(fixture.requests.none { it.requestUrl!!.encodedPath.endsWith("/children") })
+        }
+    }
+
+    @Test fun conflictingOrUntrustedIdentityNeverAuthorizesCollectionEdits() = runBlocking {
+        val invalid = listOf(
+            episode().put("key", "/library/metadata/21"),
+            episode().put("parentKey", "/library/metadata/12/children"),
+            episode().put("grandparentKey", "/library/metadata/100"),
+            episode().put("ratingKey", 0).put("key", "/library/metadata/20"),
+            episode().put("ratingKey", "invalid").put("key", "/library/metadata/20"),
+            episode().apply { remove("ratingKey"); put("key", "https://outside.test/library/metadata/20") },
+            episode().apply { remove("ratingKey"); put("key", "/library/metadata/20/children") },
+            episode().apply { remove("grandparentRatingKey"); put("grandparentKey", "/library/metadata/10?token=bad") },
+        )
+        for (row in invalid) Fixture(episode(), "show").use { fixture ->
+            fixture.metadata[20] = row
+            fixture.metadata[10] = show()
+            assertTrue(expectFailure { fixture.update(played = 120) } is IOException)
+            assertTrue(fixture.writes().isEmpty())
+        }
+    }
+
+    @Test fun changedParentDuringWatchedReadbackOrSeriesEnumerationStopsTheEdit() = runBlocking {
+        Fixture(episode(viewed = 0), "show").use { fixture ->
+            fixture.metadata[10] = show()
+            fixture.onRequest = { request ->
+                if (fixture.requests.size == 2 && request.requestUrl!!.encodedPath == "/library/metadata/20")
+                    fixture.metadata[20] = episode(parent = 12)
+                null
+            }
+            assertTrue(expectFailure { fixture.update(played = 120) } is IOException)
+            assertEquals(2, fixture.requests.size)
+            assertTrue(fixture.writes().isEmpty())
+        }
+        Fixture(episode(), "show").use { fixture ->
+            fixture.metadata[10] = show()
+            fixture.episodes = listOf(episode(parent = 12), episode(21))
+            assertTrue(expectFailure { fixture.update(played = 120) } is IOException)
+            assertTrue(fixture.writes().isEmpty())
+        }
+    }
+
+    @Test fun finalEpisodeAllowsDelayedParentCountersThenVerifiesEveryEpisodeBeforeOneWrite() = runBlocking {
+        Fixture(episode(), "show").use { fixture ->
+            fixture.metadata[10] = show(viewed = 1)
+            var reads = 0
+            fixture.onRequest = { request ->
+                if (request.requestUrl!!.encodedPath == "/library/metadata/10" && ++reads == 4)
+                    fixture.metadata[10] = show()
+                null
+            }
+            assertEquals("KILL", fixture.update(played = 120))
+            assertEquals("10", fixture.writes().single().requestUrl!!.queryParameter("id"))
+            assertEquals(3, fixture.requests.count { it.requestUrl!!.encodedPath.endsWith("/allLeaves") })
         }
     }
 
@@ -220,7 +354,8 @@ class PlexWatchedCollectionsTest {
     @Test fun partialSeriesNeverWritesAnyShowEpisodeOrSeasonTag() = runBlocking {
         Fixture(episode(), "show").use { fixture ->
             fixture.metadata[10] = show(viewed = 1)
-            assertNull(fixture.update()); assertTrue(fixture.writes().isEmpty())
+            assertNull(fixture.update(unavailable = { fail("A partial show is expected") }))
+            assertTrue(fixture.writes().isEmpty())
             assertTrue(fixture.requests.none { it.requestUrl!!.encodedPath.endsWith("/allLeaves") })
         }
     }
@@ -284,7 +419,9 @@ class PlexWatchedCollectionsTest {
                 }
                 if (deny) MockResponse().setResponseCode(status) else null
             }
-            assertNull(fixture.update())
+            val notices = mutableListOf<String>()
+            assertNull(fixture.update(unavailable = { notices.add(it) }))
+            assertTrue(notices.single().contains("편집 권한"))
             assertEquals(if (stage == "read") 0 else 1, fixture.writes().size)
             assertTrue(fixture.requests.none { it.requestUrl!!.encodedPath.contains("scrobble") })
         }

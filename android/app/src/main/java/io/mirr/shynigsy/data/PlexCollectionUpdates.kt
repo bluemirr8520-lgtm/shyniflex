@@ -8,12 +8,10 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeout
 
 /** Optional metadata work never delays position saving, navigation, or the next episode. */
 internal object PlexCollectionUpdates {
@@ -46,30 +44,28 @@ internal object PlexCollectionUpdates {
                 val saved = sessions.loadLast() ?: return false
                 return saved.server == server && saved.token == token && ownership.read(server, token) != false
             }
-            suspend fun reportFailure() {
+            suspend fun reportFailure(message: String = "보았음은 저장됐지만 컬렉션을 변경하지 못했습니다. 나중에 보았음을 다시 선택해 주세요.") {
                 if (!isCurrent()) return
                 withContext(Dispatchers.Main) {
                     if (generation.get() == epoch && collectionChoiceIsCurrent(account, item, choiceRevision))
-                        Toast.makeText(app, "보았음은 저장됐지만 컬렉션을 변경하지 못했습니다. 나중에 보았음을 다시 선택해 주세요.", Toast.LENGTH_LONG).show()
+                        Toast.makeText(app, message, Toast.LENGTH_LONG).show()
                 }
             }
             try {
-                withTimeout(30_000) {
-                    limit.withPermit {
-                        if (!isCurrent()) return@withPermit
-                        // Metadata PUT changes tags only. Keep it off the global playback-write
-                        // lock; the backend rechecks account and whole-series choices immediately
-                        // before sending it. An already-sent PUT cannot revoke a later watch choice.
-                        val changedTag = PlexClient(server, token, deviceId).updateCompletedCollection(item.id, item.libraryId, settings,
-                            playedPartId = playedPartId, isCurrent = ::isCurrent)
-                        if (changedTag != null && isCurrent() && playbackSession != null) synchronized(pending) {
-                            completed.add(key)
-                            while (completed.size > 128) completed.remove(completed.first())
-                        }
+                var unavailable: String? = null
+                // Each update has its own timeout. Waiting for a previous series must not consume it.
+                limit.withPermit {
+                    if (!isCurrent()) return@withPermit
+                    val changedTag = PlexClient(server, token, deviceId).updateCompletedCollection(
+                        item.id, item.libraryId, settings, playedPartId = playedPartId,
+                        isCurrent = ::isCurrent, onUnavailable = { unavailable = it }
+                    )
+                    if (changedTag != null && isCurrent() && playbackSession != null) synchronized(pending) {
+                        completed.add(key)
+                        while (completed.size > 128) completed.remove(completed.first())
                     }
                 }
-            } catch (_: TimeoutCancellationException) {
-                reportFailure()
+                unavailable?.let { reportFailure(it) }
             } catch (cancel: CancellationException) {
                 throw cancel
             } catch (_: Exception) {

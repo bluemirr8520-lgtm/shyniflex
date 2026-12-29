@@ -15,6 +15,8 @@ private const val COLLECTION_RESPONSE_LIMIT = 2L * 1024 * 1024
 private const val COLLECTION_EPISODE_LIMIT = 10_000
 private const val COLLECTION_PAGE_LIMIT = 200
 private const val COLLECTION_MAX_PAGES = 128
+// PMS can acknowledge a scrobble or tag edit before its metadata reads catch up.
+private val collectionReadDelays = longArrayOf(150L, 300L, 600L, 1_000L)
 private data class CollectionAttempt(val tag: String?)
 
 /** Optional follow-up to a successful watched save. Never marks any additional item watched. */
@@ -25,6 +27,7 @@ suspend fun PlexClient.updateCompletedCollection(
     playedPartId: Int? = null,
     isCurrent: () -> Boolean = { true },
     guardedWrite: (suspend (suspend () -> Unit) -> Unit)? = null,
+    onUnavailable: (String) -> Unit = {},
 ): String? {
     require(itemId > 0 && expectedLibraryId > 0 && (playedPartId == null || playedPartId > 0))
     val normalized = settings.normalizedOrNull()
@@ -33,13 +36,15 @@ suspend fun PlexClient.updateCompletedCollection(
         val attempt = withTimeoutOrNull(60_000) {
             collectionUpdateMutex.withLock {
                 CollectionAttempt(PlexCompletedCollectionUpdater(this@updateCompletedCollection, normalized,
-                    isCurrent, guardedWrite).update(itemId, expectedLibraryId, playedPartId))
+                    isCurrent, guardedWrite, onUnavailable).update(itemId, expectedLibraryId, playedPartId))
             }
         } ?: collectionFailure("서버의 컬렉션 확인 시간이 초과되었습니다.")
         attempt.tag
     } catch (denied: PlexRequestException) {
         // A shared/limited account may save watched state without permission to edit metadata.
-        if (denied.status == 401 || denied.status == 403) null else throw denied
+        if (denied.status != 401 && denied.status != 403) throw denied
+        if (isCurrent()) onUnavailable("컬렉션을 변경하려면 Plex 서버의 메타데이터 편집 권한이 필요합니다.")
+        null
     }
 }
 
@@ -66,6 +71,7 @@ private class PlexCompletedCollectionUpdater(
     private val settings: WatchedCollectionSettings,
     private val isCurrent: () -> Boolean,
     private val guardedWrite: (suspend (suspend () -> Unit) -> Unit)?,
+    private val onUnavailable: (String) -> Unit,
 ) {
     private suspend fun authorize() {
         currentCoroutineContext().ensureActive()
@@ -80,7 +86,9 @@ private class PlexCompletedCollectionUpdater(
     }
 
     private suspend fun metadata(id: Int, libraryId: Int): CollectionItem {
-        val container = read("/library/metadata/$id", mapOf("includeMedia" to "1"))
+        val container = read("/library/metadata/$id", mapOf(
+            "includeMedia" to "1", "includeExternalMedia" to "1", "includeStreams" to "1"
+        ))
         val rows = container.collectionRows("Metadata")
         if (rows.size != 1 || container.collectionNumber("size")?.let { it != 1 } == true)
             collectionFailure("영상 정보를 하나로 확인하지 못했습니다.")
@@ -93,15 +101,20 @@ private class PlexCompletedCollectionUpdater(
     suspend fun update(itemId: Int, libraryId: Int, playedPartId: Int?): String? {
         var completed = metadata(itemId, libraryId)
         if (completed.type !in setOf("movie", "video", "clip", "show", "season", "episode")) return null
-        // PMS can acknowledge a watched write before exposing its persisted counters.
-        for (attempt in 1..2) {
+        for (waitMs in collectionReadDelays) {
             if (completed.watched) break
-            delay(150L * attempt)
+            delay(waitMs)
             val refreshed = metadata(itemId, libraryId)
-            if (refreshed.type != completed.type) collectionFailure("영상 유형이 변경되었습니다.")
+            if (refreshed.type != completed.type ||
+                (completed.parentId != null && refreshed.parentId != completed.parentId) ||
+                (completed.showId != null && refreshed.showId != completed.showId))
+                collectionFailure("영상 유형이나 소속 시리즈가 변경되었습니다.")
             completed = refreshed
         }
-        if (!completed.watched) return null
+        if (!completed.watched) {
+            onUnavailable("Plex 서버에서 시청 완료를 확인하지 못해 컬렉션을 변경하지 못했습니다.")
+            return null
+        }
         if (playedPartId != null) {
             if (completed.type !in setOf("movie", "video", "clip", "episode"))
                 collectionFailure("재생한 파일의 영상 유형을 확인하지 못했습니다.")
@@ -154,23 +167,24 @@ private class PlexCompletedCollectionUpdater(
             else -> completed.showId
         } ?: collectionFailure("영상의 부모 시리즈를 확인하지 못했습니다.")
         var unresolvedComplete = false
-        repeat(3) { attempt ->
-            if (attempt > 0) delay(150L * attempt)
+        for (attempt in 0..collectionReadDelays.size) {
+            if (attempt > 0) delay(collectionReadDelays[attempt - 1])
             val show = metadata(showId, section.id)
             if (show.type != "show") collectionFailure("부모 항목이 시리즈가 아닙니다.")
             unresolvedComplete = false
-            if (!show.watched) return@repeat
+            if (!show.watched) continue
             if (show.leafCount > COLLECTION_EPISODE_LIMIT) collectionFailure("시리즈의 에피소드 수가 확인 제한을 초과했습니다.")
             val episodes = episodes(show)
             val includesCompleted = when (completed.type) {
-                "episode" -> episodes.any { it.id == completed.id }
+                "episode" -> episodes.any { it.id == completed.id &&
+                    (completed.parentId == null || it.parentId == completed.parentId) }
                 "season" -> episodes.any { it.parentId == completed.id }
                 else -> true
             }
             if (!includesCompleted) collectionFailure("완료한 영상이 부모 시리즈의 에피소드 목록에 없습니다.")
             if (episodes.any { !it.watched }) {
                 unresolvedComplete = true
-                return@repeat
+                continue
             }
             val paths = episodes.flatMap(::files)
             val tag = manualWatchedCollectionTag(section.title, "episode", paths, settings)
@@ -229,10 +243,15 @@ private class PlexCompletedCollectionUpdater(
             if (guardedWrite == null) write() else guardedWrite.invoke(write)
             authorize()
         }
-        val verified = metadata(item.id, section.id)
-        if (verified.type != item.type || verified.tags.toSet() != setOf(tag))
-            collectionFailure("Plex에서 지정한 컬렉션 하나만 적용됐는지 확인하지 못했습니다.")
-        return tag.takeIf { changed }
+        // Acknowledged edits are never replayed. Only re-read the exact target after a PUT.
+        for (attempt in 0..collectionReadDelays.size) {
+            if (attempt > 0) delay(collectionReadDelays[attempt - 1])
+            val verified = metadata(item.id, section.id)
+            if (verified.type != item.type) collectionFailure("영상 유형이 변경되었습니다.")
+            if (verified.tags.toSet() == setOf(tag)) return tag.takeIf { changed }
+            if (!changed) break
+        }
+        collectionFailure("Plex에서 지정한 컬렉션 하나만 적용됐는지 확인하지 못했습니다.")
     }
 }
 
@@ -264,8 +283,17 @@ private fun JSONObject.collectionRows(key: String, allowAbsent: Boolean = false)
         ?: collectionFailure("서버 목록에 잘못된 항목이 포함됐습니다.") }
 }
 
+/** Sparse responses can supply only local metadata paths. Never follow the returned path. */
+private fun JSONObject.collectionMetadataId(field: String, path: String): Int? {
+    val explicit = collectionNumber(field)
+    val local = localMetadataPathId(path)
+    if (explicit == 0 || (local != null && explicit != null && local != explicit))
+        collectionFailure("영상 식별자와 메타데이터 경로가 일치하지 않습니다.")
+    return explicit ?: local
+}
+
 private fun JSONObject.collectionItem(containerLibrary: Int?): CollectionItem {
-    val id = collectionNumber("ratingKey")?.takeIf { it > 0 }
+    val id = collectionMetadataId("ratingKey", "key")
         ?: collectionFailure("영상 식별자를 확인하지 못했습니다.")
     val rowLibrary = collectionNumber("librarySectionID")
     if (rowLibrary != null && containerLibrary != null && rowLibrary != containerLibrary)
@@ -282,5 +310,6 @@ private fun JSONObject.collectionItem(containerLibrary: Int?): CollectionItem {
     val tags = collectionRows("Collection", allowAbsent = true).map { it.collectionText("tag") }.distinct()
     return CollectionItem(id, library, collectionText("type"), collectionNumber("viewCount") ?: 0,
         collectionNumber("leafCount") ?: 0, collectionNumber("viewedLeafCount") ?: 0,
-        collectionNumber("parentRatingKey")?.takeIf { it > 0 }, collectionNumber("grandparentRatingKey")?.takeIf { it > 0 }, parts, tags)
+        collectionMetadataId("parentRatingKey", "parentKey"),
+        collectionMetadataId("grandparentRatingKey", "grandparentKey"), parts, tags)
 }

@@ -433,7 +433,7 @@ class NativePlayerActivity : AppCompatActivity() {
         val thresholdAttempt: Boolean = false, val completionEligible: Boolean = false,
         val authenticationEpoch: Long = 0, val accountScope: String? = null,
         val privateGrantRevision: Long? = null, val choiceRevision: Long = 0,
-        val localCompletionSequence: Long? = null)
+        val localCompletionSequence: Long? = null, val userLeftItem: Boolean = false)
 
     private data class ConversionRestore(val spec: PlaybackSpec, val position: Long, val playing: Boolean,
         val subtitle: SubtitleTrack?, val audio: PlaybackTrackPreference?, val text: PlaybackTrackPreference?,
@@ -650,7 +650,9 @@ class NativePlayerActivity : AppCompatActivity() {
                                         // Resolve every receipt, including repeated EOF snapshots.
                                         PlaybackCompletionSignals.acknowledgeLocal(update.localCompletionSequence)
                                         if (BuildConfig.IS_PLEX) {
-                                            io.mirr.shynigsy.data.completedCollectionItem(update.spec, update.state)?.let { item ->
+                                            io.mirr.shynigsy.data.completedCollectionItem(
+                                                update.spec, update.state, update.userLeftItem
+                                            )?.let { item ->
                                                 io.mirr.shynigsy.data.PlexCollectionUpdates.enqueue(applicationContext,
                                                     server, session.token, deviceId, item, update.choiceRevision,
                                                     playedPartId = update.spec.partId, playbackSession = update.spec.sessionId)
@@ -3656,7 +3658,7 @@ class NativePlayerActivity : AppCompatActivity() {
                 selectedTrackPreference(C.TRACK_TYPE_TEXT) else null,
             if (spec.isServerConversion) spec.selectedAudioStreamIndex else active.selectedAudioStreamIndex() ?: spec.selectedAudioStreamIndex,
             lastDuration, subtitlesEnabled, subtitleManuallySelected, localSubtitleActiveId)
-        enqueueProgress(if (completed) "completed" else "stopped")
+        enqueueProgress(if (completed) "completed" else "stopped", positionOverrideMs = null, userLeftItem = true)
         navigationLoading = true; refreshing = true
         conversionResumeWhenVisible = wasPlaying; resumeWhenVisible = wasPlaying
         active.pause(); playerView.hideController(); hideLockControl(); updatePlaybackButtons()
@@ -5085,13 +5087,13 @@ class NativePlayerActivity : AppCompatActivity() {
 
     private fun enqueueProgress(state: String) = enqueueProgress(state, null)
 
-    private fun enqueueProgress(state: String, positionOverrideMs: Long?) {
+    private fun enqueueProgress(state: String, positionOverrideMs: Long?, userLeftItem: Boolean = false) {
         if (endingAfterCompletion || (continuousPlaybackGate.isActive() && completed) ||
             !prepared || !::spec.isInitialized || (completed && state != "completed")) return
         // A renewal target may differ from a seek-preview frame still held by the old decoder.
         if (positionOverrideMs == null) capturePosition() else lastPosition = positionOverrideMs.coerceAtLeast(0)
         settleWatchTime(visible && !exiting && player?.isPlaying == true)
-        submitProgress(ProgressUpdate(spec, lastPosition, lastDuration, state, watchedMs))
+        submitProgress(ProgressUpdate(spec, lastPosition, lastDuration, state, watchedMs, userLeftItem = userLeftItem))
     }
 
     private fun watchedKey(value: PlaybackSpec) = if (BuildConfig.IS_PLEX) plexPlaybackCompletionKey(value)
@@ -5530,7 +5532,8 @@ class NativePlayerActivity : AppCompatActivity() {
         capturePosition(); settleWatchTime(false)
         val acknowledgement = CompletableDeferred<Boolean>()
         val sent = prepared && ::spec.isInitialized && submitProgress(ProgressUpdate(
-            spec, lastPosition, lastDuration, if (completed) "completed" else "stopped", watchedMs, acknowledgement))
+            spec, lastPosition, lastDuration, if (completed) "completed" else "stopped", watchedMs, acknowledgement,
+            userLeftItem = true))
         if (!sent) acknowledgement.complete(false)
         player?.pause()
         finishAfterProgress(acknowledgement)

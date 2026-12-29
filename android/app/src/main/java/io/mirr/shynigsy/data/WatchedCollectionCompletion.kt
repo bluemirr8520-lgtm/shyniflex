@@ -2,10 +2,11 @@ package io.mirr.shynigsy.data
 
 import io.mirr.shynigsy.player.PlaybackCompletionSignals
 
-/** The 95% badge threshold must never be mistaken for the end-of-file collection action. */
-internal fun completedCollectionItem(spec: PlaybackSpec, state: String): MediaItem? =
+/** Only after a successful watch save. Lifecycle stops and routine threshold ticks are not exits. */
+internal fun completedCollectionItem(spec: PlaybackSpec, state: String, userLeftItem: Boolean = false): MediaItem? =
     spec.sourceItem?.takeIf {
-        state == "completed" && canCompletePlexItem(spec) && it.playable && it.id > 0 && it.libraryId > 0 && spec.partId > 0 &&
+        (state == "completed" || (state == "stopped" && userLeftItem)) &&
+            canCompletePlexItem(spec) && it.playable && it.id > 0 && it.libraryId > 0 && spec.partId > 0 &&
             it.viewItemId?.let { view -> view > 0 } == true &&
             it.id == spec.itemId && it.libraryId == spec.libraryId && it.viewItemId == spec.viewItemId
     }

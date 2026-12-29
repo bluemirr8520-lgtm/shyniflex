@@ -1,6 +1,7 @@
 package io.mirr.shynigsy.data
 
 import io.mirr.shynigsy.player.PlaybackWatchChoiceEpoch
+import io.mirr.shynigsy.player.PlaybackCompletionGate
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -26,6 +27,24 @@ class WatchedCollectionCompletionTest {
         assertSame(source, completedCollectionItem(spec.copy(sourceItem = source), "completed"))
         assertSame(episode, completedCollectionItem(spec.copy(itemId = episode.id,
             viewItemId = episode.viewItemId, sourceItem = episode), "completed"))
+    }
+
+    @Test fun leavingDuringCreditsRequiresActualPlaybackAndAnExplicitExit() {
+        val gate = PlaybackCompletionGate(90_000)
+        gate.seek(96_000)
+        gate.observe(96_000, spec.durationMs, playing = false)
+        assertFalse(gate.eligible)
+        gate.seek(94_500)
+        gate.observe(95_500, spec.durationMs, playing = true)
+        assertTrue(gate.eligible)
+
+        // The writer calls this only after Plex acknowledges the watched save.
+        assertSame(movie, completedCollectionItem(spec, "stopped", userLeftItem = true))
+        assertNull(completedCollectionItem(spec, "stopped", userLeftItem = false))
+        assertNull(completedCollectionItem(spec, "playing", userLeftItem = true))
+        assertNull(completedCollectionItem(spec, "paused", userLeftItem = true))
+        assertNull(completedCollectionItem(spec.copy(itemId = 18), "stopped", userLeftItem = true))
+        assertNull(completedCollectionItem(spec.copy(plexPartCount = 2), "stopped", userLeftItem = true))
     }
 
     @Test fun eofRejectsChangedItemLibraryOrViewIdentity() {

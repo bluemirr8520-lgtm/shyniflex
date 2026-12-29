@@ -55,6 +55,10 @@ private val localMetadataKey = Regex("""/library/metadata/([1-9][0-9]{0,9})(/chi
  * rating key. Extract an ID only, never follow a server-provided URL. */
 private fun JSONObject.metadataId(field: String = "ratingKey", path: String = "key"): Int? {
     if (!isNull(field)) return optString(field).toIntOrNull()?.takeIf { it > 0 }
+    return localMetadataPathId(path)
+}
+
+internal fun JSONObject.localMetadataPathId(path: String): Int? {
     val key = opt(path) as? String ?: return null
     val match = localMetadataKey.matchEntire(key) ?: return null
     if (path == "key" && optString("type") == "episode" && match.groups[2] != null) return null

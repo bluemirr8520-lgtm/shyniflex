@@ -64,7 +64,7 @@ internal fun CollectionSettingsDialog(
             Column(Modifier.verticalScroll(rememberScrollState()).imePadding().padding(18.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text("시청 완료 컬렉션", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
-                Text("영화를 끝까지 재생하거나 ‘보았음’을 선택하면 적용합니다. 시리즈는 모든 회차가 완료됐을 때만 적용하며 회차·시즌에는 붙이지 않습니다.",
+                Text("영화가 끝나거나 시청 완료 후 나갈 때 적용합니다. ‘보았음’을 직접 선택해도 적용됩니다. 시리즈는 모든 회차를 본 뒤 시리즈에만 적용합니다.",
                     style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 OutlinedTextField(value = normal, onValueChange = { normal = it },
                     label = { Text("일반 컬렉션명 (기본 KILL)") }, singleLine = true,
