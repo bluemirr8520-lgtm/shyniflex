@@ -1,5 +1,6 @@
 package io.mirr.shynigsy.data
 
+import io.mirr.shynigsy.player.PlaybackCompletionGate
 import java.io.IOException
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
@@ -216,6 +217,32 @@ class PlexWatchedCollectionsTest {
             assertEquals(1, fixture.requests.count { it.requestUrl!!.encodedPath == "/:/scrobble" })
             assertEquals("관람 완료", fixture.writes().single().requestUrl!!.queryParameter("collection[0].tag.tag"))
             assertEquals("/library/metadata/20", fixture.requests.last().requestUrl!!.encodedPath)
+        }
+    }
+
+    @Test fun skipToEndThenEofScrobblesAndAppliesThePlayedFilesCollectionOnce() = runBlocking {
+        Fixture(item(viewed = 0)).use { fixture ->
+            val player = PlexPlayerServer(fixture.server.url("/").toString(), "fixture-token", "fixture-device")
+            val movie = MediaItem(20, 7, "Fixture", "movie", viewItemId = 20)
+            val spec = PlaybackSpec(movie.title, fixture.server.url("/media").toString(),
+                itemId = movie.id, libraryId = movie.libraryId, viewItemId = movie.id,
+                partId = 90, durationMs = 100_000, sessionId = "skip", sourceItem = movie)
+            fixture.onRequest = { request ->
+                if (request.requestUrl!!.encodedPath == "/:/scrobble") fixture.metadata[20]!!.put("viewCount", 1)
+                null
+            }
+            val gate = PlaybackCompletionGate(80_000)
+            gate.seek(99_999, plexSkipDurationMs = spec.durationMs)
+            assertFalse(gate.eligible)
+            gate.finish(confirmedPlexEof = true)
+            assertTrue(gate.eligible && canCompletePlexItem(spec))
+            player.saveProgress(spec, spec.durationMs, spec.durationMs, "completed", 0, gate.eligible)
+            player.markPlaybackWatched(spec)
+            val completed = requireNotNull(completedCollectionItem(spec, "completed"))
+            assertEquals("KILL", fixture.update(completed.id, spec.partId))
+            assertEquals(listOf("/:/timeline", "/:/scrobble", "/library/metadata/20", "/library/sections",
+                "/library/sections/7/all", "/library/metadata/20"), fixture.requests.map { it.requestUrl!!.encodedPath })
+            assertEquals("PUT", fixture.writes().single().method)
         }
     }
 

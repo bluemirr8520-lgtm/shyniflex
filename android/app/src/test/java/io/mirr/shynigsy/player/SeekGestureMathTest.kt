@@ -58,4 +58,32 @@ class SeekGestureMathTest {
         assertEquals(LatestSeekQueue.Request(1_000, true), queue.complete())
         assertNull(queue.poll(300))
     }
+
+    @Test fun terminalPreviewWaitsForReleaseAndAResumedRemotePreviewCanStillReverse() {
+        val queue = LatestSeekQueue()
+        queue.offer(99_999)
+        queue.poll(0)
+        assertEquals(LatestSeekQueue.EndAction.WAIT_FOR_RELEASE, queue.endedSeekAction(100_000))
+        queue.offer(99_999, final = true)
+        assertEquals(LatestSeekQueue.EndAction.SETTLE, queue.endedSeekAction(100_000))
+        queue.resumePreview()
+        assertEquals(LatestSeekQueue.EndAction.WAIT_FOR_RELEASE, queue.endedSeekAction(100_000))
+        queue.offer(89_999, final = true)
+        assertEquals(LatestSeekQueue.EndAction.SEEK_LATEST, queue.endedSeekAction(100_000))
+        queue.complete()
+        assertEquals(LatestSeekQueue.Request(89_999, true), queue.poll(1))
+        assertEquals(LatestSeekQueue.EndAction.NONE, queue.endedSeekAction(100_000))
+    }
+
+    @Test fun onlyAnInFlightTerminalSeekCanSettleWithoutAFrame() {
+        val queue = LatestSeekQueue()
+        queue.offer(100_000, final = true)
+        assertEquals(LatestSeekQueue.EndAction.NONE, queue.endedSeekAction(100_000))
+        queue.poll(0)
+        assertEquals(LatestSeekQueue.EndAction.NONE, queue.endedSeekAction(0))
+        assertEquals(LatestSeekQueue.EndAction.NONE, queue.endedSeekAction(100_002))
+        assertEquals(LatestSeekQueue.EndAction.SETTLE, queue.endedSeekAction(100_000))
+        queue.reset()
+        assertEquals(LatestSeekQueue.EndAction.NONE, queue.endedSeekAction(100_000))
+    }
 }

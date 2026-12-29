@@ -24,6 +24,7 @@ internal object SeekGestureMath {
 /** One native seek in flight, one latest target waiting; no unbounded drag queue. */
 internal class LatestSeekQueue(private val intervalMs: Long = 250) {
     data class Request(val positionMs: Long, val final: Boolean)
+    enum class EndAction { NONE, WAIT_FOR_RELEASE, SEEK_LATEST, SETTLE }
 
     var inFlight: Request? = null
         private set
@@ -55,6 +56,17 @@ internal class LatestSeekQueue(private val intervalMs: Long = 250) {
     }
 
     fun complete(): Request? = inFlight.also { inFlight = null }
+
+    /** Only a decoder-confirmed end for the current terminal target can replace frame confirmation. */
+    fun endedSeekAction(durationMs: Long): EndAction {
+        val request = inFlight ?: return EndAction.NONE
+        if (durationMs <= 0 || request.positionMs < durationMs - 1) return EndAction.NONE
+        return when {
+            pending != null -> EndAction.SEEK_LATEST
+            request.final -> EndAction.SETTLE
+            else -> EndAction.WAIT_FOR_RELEASE
+        }
+    }
 
     fun resumePreview() {
         inFlight = inFlight?.copy(final = false)

@@ -40,6 +40,48 @@ class PlaybackCompletionGateTest {
         assertFalse(gate.eligible)
     }
 
+    @Test fun confirmedPlexEofAfterASkipDoesNotNeedAnotherClockTick() {
+        for (target in listOf(95_000L, 99_999L, 100_000L)) {
+            val gate = PlaybackCompletionGate(0)
+            gate.seek(target, plexSkipDurationMs = 100_000)
+            assertFalse(gate.eligible)
+            gate.observe(100_000, 100_000, playing = false)
+            gate.finish(confirmedPlexEof = true)
+            assertTrue("Committed target $target followed by EOF", gate.eligible)
+        }
+    }
+
+    @Test fun aPreviewRestoreOrSupersededSkipCannotSupplyPlexCompletion() {
+        for (replacement in listOf(50_000L, 99_999L)) {
+            val gate = PlaybackCompletionGate(0)
+            gate.seek(99_999, plexSkipDurationMs = 100_000)
+            gate.seek(replacement)
+            gate.finish(confirmedPlexEof = true)
+            assertFalse(gate.eligible)
+        }
+        val intro = PlaybackCompletionGate(0)
+        intro.seek(10_000, plexSkipDurationMs = 100_000)
+        intro.finish(confirmedPlexEof = true)
+        assertFalse(intro.eligible)
+    }
+
+    @Test fun exitingAfterASkipIntoCreditsRequiresPlaybackOrTheVerifiedNextEpisodeAction() {
+        val gate = PlaybackCompletionGate(10_000)
+        gate.seek(96_000, plexSkipDurationMs = 100_000)
+        gate.leavePlexItem(96_000, 100_000)
+        assertFalse(gate.eligible)
+        gate.observe(97_000, 100_000, playing = true)
+        assertFalse(gate.eligible)
+        gate.leavePlexItem(97_000, 100_000)
+        assertTrue(gate.eligible)
+
+        val credits = PlaybackCompletionGate(90_000)
+        credits.leavePlexItem(90_000, 100_000)
+        assertFalse(credits.eligible)
+        credits.leavePlexItem(90_000, 100_000, creditsNext = true)
+        assertTrue(credits.eligible)
+    }
+
     @Test fun restoredNearEndPositionDoesNotPretendToCrossThreshold() {
         val gate = PlaybackCompletionGate(97_000)
         gate.observe(97_000, 100_000, playing = true)

@@ -22,6 +22,7 @@ import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.media3.common.C
 import androidx.media3.common.Player
+import io.mirr.shynigsy.BuildConfig
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
@@ -360,6 +361,19 @@ class Media3GestureView(context: Context) : FrameLayout(context) {
     private fun advanceSeekQueue() {
         val active = player ?: return
         if (!seeking) return
+        if (BuildConfig.IS_PLEX && active.playerError == null && active.playbackState == Player.STATE_ENDED) {
+            // There may be no frame at the last millisecond. A preview is still reversible
+            // until the finger or remote key is released.
+            when (queue.endedSeekAction(durationMs)) {
+                LatestSeekQueue.EndAction.WAIT_FOR_RELEASE -> return
+                LatestSeekQueue.EndAction.SEEK_LATEST -> queue.complete()
+                LatestSeekQueue.EndAction.SETTLE -> {
+                    settleSeek(targetPositionMs, reachedEnd = true)
+                    return
+                }
+                LatestSeekQueue.EndAction.NONE -> Unit
+            }
+        }
         val now = SystemClock.elapsedRealtime()
         val inFlight = queue.inFlight
         if (inFlight != null) {
@@ -399,7 +413,7 @@ class Media3GestureView(context: Context) : FrameLayout(context) {
         if (queue.inFlight != null || queue.pending != null) schedulePump(60)
     }
 
-    private fun settleSeek(positionMs: Long) {
+    private fun settleSeek(positionMs: Long, reachedEnd: Boolean = false) {
         val active = player
         queue.reset()
         seeking = false
@@ -407,7 +421,8 @@ class Media3GestureView(context: Context) : FrameLayout(context) {
         remoteSeeking = false
         axis = Axis.NONE
         removeCallbacks(pump)
-        active?.playWhenReady = originalPlayWhenReady
+        // Restoring playWhenReady on an ended MPV player restarts the file at zero.
+        if (!reachedEnd) active?.playWhenReady = originalPlayWhenReady
         onSeekSettled?.invoke(positionMs)
         onGestureActive?.invoke(false)
         postDelayed(hideHud, 600)

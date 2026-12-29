@@ -802,9 +802,15 @@ class NativePlayerActivity : AppCompatActivity() {
                     committedExoTextSeekIntent = gestures.playWhenReadyBeforeSeek
             }
             onSeekSettled = { target ->
+                // A cancelled drag also settles, but has no matching committed target.
+                if (BuildConfig.IS_PLEX) {
+                    completionGate().seek(target, if (pendingSeek == target) lastDuration else 0)
+                }
                 pendingSeek = null; lastPosition = target; updateSubtitleText(); refreshSegmentActions()
-                enqueueProgress(if (player?.isPlaying == true) "playing" else "paused")
-                (player as? ExoPlayer)?.let { scheduleEmbeddedTextMpvAfterSeek(it, target) }
+                if (!BuildConfig.IS_PLEX || player?.playbackState != Player.STATE_ENDED) {
+                    enqueueProgress(if (player?.isPlaying == true) "playing" else "paused")
+                    (player as? ExoPlayer)?.let { scheduleEmbeddedTextMpvAfterSeek(it, target) }
+                }
                 committedExoTextSeekIntent = null
             }
             onGestureActive = { active ->
@@ -1146,7 +1152,7 @@ class NativePlayerActivity : AppCompatActivity() {
         hideSegmentActions()
         playerView.hideController(); hideLockControl()
         lastPosition = marker.endMs; pendingSeek = marker.endMs
-        completionGate().seek(marker.endMs)
+        completionGate().seek(marker.endMs, if (BuildConfig.IS_PLEX && marker.type == "credits") lastDuration else 0)
         subtitleOverlay.subtitleText = ""
         active.seekTo(marker.endMs)
         updateSubtitleText()
@@ -1674,6 +1680,7 @@ class NativePlayerActivity : AppCompatActivity() {
                     }
                     acceptPreparedPlayer(created)
                 } else if (state == Player.STATE_ENDED && !exiting && !refreshing) {
+                    if (BuildConfig.IS_PLEX && gestures.isSeekGestureActive) return
                     if (created is ExoPlayer && currentTextRequiresMpv(1) &&
                         (pendingExoTextSeekTarget != null || gestures.isSeekGestureActive)) return
                     if (mpvProbePending) { finishMpvProbe?.invoke(); return }
@@ -1802,7 +1809,12 @@ class NativePlayerActivity : AppCompatActivity() {
                     spatialLoad?.interrupt()
                     exoNetworkRecoveryPolicy.interrupted()
                     cancelPendingExoNetworkRecovery(showFailure = true)
-                    completionGate().seek(newPosition.positionMs)
+                    // Gesture previews are reversible. Only the settled target above is authoritative.
+                    // Media3's own time bar and fast-forward controls commit a seek directly.
+                    val plexSkip = BuildConfig.IS_PLEX && prepared && visible && !refreshing &&
+                        !gestures.isSeekGestureActive && created.playerError == null &&
+                        newPosition.positionMs > oldPosition.positionMs
+                    completionGate().seek(newPosition.positionMs, if (plexSkip) lastDuration else 0)
                     studyRepeat.range?.let { range ->
                         if (newPosition.positionMs < range.startMs - 250 || newPosition.positionMs >= range.endMs)
                             studyRepeat.clear()
@@ -1817,7 +1829,8 @@ class NativePlayerActivity : AppCompatActivity() {
                     recoveringSubripAfterSeek = created is ExoPlayer && matroskaSubripSeek?.hasSelectedSubrip == true
                 if (reason == Player.DISCONTINUITY_REASON_SEEK) updateSubtitleText()
                 if (reason == Player.DISCONTINUITY_REASON_SEEK && created is ExoPlayer &&
-                    !gestures.isSeekGestureActive) scheduleEmbeddedTextMpvAfterSeek(created, newPosition.positionMs)
+                    !gestures.isSeekGestureActive && (!BuildConfig.IS_PLEX || created.playbackState != Player.STATE_ENDED))
+                    scheduleEmbeddedTextMpvAfterSeek(created, newPosition.positionMs)
                 refreshSegmentActions()
             }
         })
@@ -3658,6 +3671,10 @@ class NativePlayerActivity : AppCompatActivity() {
                 selectedTrackPreference(C.TRACK_TYPE_TEXT) else null,
             if (spec.isServerConversion) spec.selectedAudioStreamIndex else active.selectedAudioStreamIndex() ?: spec.selectedAudioStreamIndex,
             lastDuration, subtitlesEnabled, subtitleManuallySelected, localSubtitleActiveId)
+        if (BuildConfig.IS_PLEX && creditsEpisode && canCompletePlexItem(spec)) {
+            // Both the current credits interval and the next episode were verified above.
+            completionGate().leavePlexItem(lastPosition, lastDuration, creditsNext = true)
+        }
         enqueueProgress(if (completed) "completed" else "stopped", positionOverrideMs = null, userLeftItem = true)
         navigationLoading = true; refreshing = true
         conversionResumeWhenVisible = wasPlaying; resumeWhenVisible = wasPlaying
@@ -5109,6 +5126,9 @@ class NativePlayerActivity : AppCompatActivity() {
             return false
         }
         val key = watchedKey(update.spec)
+        if (BuildConfig.IS_PLEX && update.userLeftItem && canCompletePlexItem(update.spec)) {
+            completionGates[key]?.leavePlexItem(update.position, update.duration)
+        }
         val reached = (completionGates[key]?.eligible == true || key in watchedReached) &&
             (!BuildConfig.IS_PLEX || canCompletePlexItem(update.spec))
         if (reached) watchedReached.add(key)
@@ -5167,12 +5187,18 @@ class NativePlayerActivity : AppCompatActivity() {
 
     private fun finishCompletedPlayback() {
         if (exiting || endingAfterCompletion || isDestroyed) return
+        if (BuildConfig.IS_PLEX && (gestures.isSeekGestureActive || player?.playerError != null)) return
         if (!visible && suspendPlaybackCandidate != null) return
         if (player?.let { maybeRepeatStudy(it) } == true) {
             handler.removeCallbacks(ticker); handler.postDelayed(ticker, 50)
             return
         }
         if (continuousPlaybackGate.isActive()) return
+        // This entry point is reached only after the current engine confirms EOF. A seek
+        // to the final frame can end before a single new playback-clock sample arrives.
+        if (BuildConfig.IS_PLEX && prepared && canCompletePlexItem(spec)) {
+            completionGate().finish(confirmedPlexEof = true)
+        }
         val shouldContinue = getSharedPreferences("gsy_settings", MODE_PRIVATE).getBoolean("continuous_playback", false) &&
             (!BuildConfig.IS_PLEX || canCompletePlexItem(spec)) &&
             spec.sourceItem?.type == "episode" && visible && activityStarted && player != null && !closeLockedSpoilerPlayback()
@@ -5697,7 +5723,8 @@ class NativePlayerActivity : AppCompatActivity() {
             reconnectPlaybackAfterSuspension()
             return
         }
-        if (!refreshing && playbackEngineSettled(mpvProbePending, player is ExoPlayer && !exoValidated) &&
+        if (!refreshing && (!BuildConfig.IS_PLEX || !gestures.isSeekGestureActive) &&
+            playbackEngineSettled(mpvProbePending, player is ExoPlayer && !exoValidated) &&
             player?.let { !isExoEmbeddedSeekPending(it) && !maybeRepeatStudy(it, resumeWhenVisible) && it.reconcilePlaybackCompletion() } == true) {
             finishCompletedPlayback()
             return
