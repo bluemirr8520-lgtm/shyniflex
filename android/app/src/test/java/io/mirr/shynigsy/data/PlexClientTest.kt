@@ -1,11 +1,17 @@
 package io.mirr.shynigsy.data
 
 import io.mirr.shynigsy.player.verifiedCreditsNextEpisode
+import io.mirr.shynigsy.player.EpisodeStep
+import io.mirr.shynigsy.player.episodeFailure
+import io.mirr.shynigsy.player.prepareNextEpisode
+import io.mirr.shynigsy.player.resolveContinuousEpisode
 import io.mirr.shynigsy.player.continuousPlaybackTarget
 import kotlinx.coroutines.runBlocking
 import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.RecordedRequest
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.After
@@ -312,6 +318,213 @@ class PlexClientTest {
         val rejected = client.neighbors(previous, false)
         assertNull(continuousPlaybackTarget(true, previous, rejected))
         assertFalse(rejected.finalEpisode)
+    }
+
+    // Serve the same metadata to both the episode list and the playback decision.
+    private fun episodeRoutes(vararg entries: Pair<String, List<JSONObject>>) {
+        val routes = entries.toMap()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val path = request.requestUrl!!.encodedPath.removePrefix("/plex/library/metadata/")
+                val rows = routes[path] ?: return MockResponse().setResponseCode(404)
+                val data = JSONObject().put("Metadata", JSONArray(rows)).put("size", rows.size)
+                return MockResponse().setBody(JSONObject().put("MediaContainer", data).toString())
+            }
+        }
+    }
+
+    @Test fun threeSingleFileEpisodesPrepareConsecutivelyAndStopAtTheFinale() = runBlocking {
+        val first = episode(84, 2, 1)
+        val second = episode(85, 2, 2)
+        val third = episode(86, 2, 3)
+        episodeRoutes(
+            "84" to listOf(first), "85" to listOf(second), "86" to listOf(third),
+            "500/children" to listOf(first, second, third),
+        )
+        val api = PlexPlayerServer(server.url("/plex").toString(), token, "fixture-device")
+        suspend fun advance(previous: PlaybackSpec) = prepareNextEpisode(previous, null, { true },
+            lookup = { api.continuousPlaybackNeighbors(previous) },
+            retry = { throw it }) { target ->
+            api.prepareContinuousEpisode(target, previous, 1920, 1080) { PlaybackNetwork.WIFI }
+        }
+        var previous = api.playback(requireNotNull(client.mediaItem(first, 9)))
+        for (offset in 1..2) {
+            previous = requireNotNull(advance(previous))
+            assertEquals(84 + offset, previous.itemId)
+            assertEquals(1084 + offset, previous.partId)
+            assertEquals(1 + offset, previous.sourceItem?.episodeNumber)
+            assertEquals(0L, previous.resumeMs)
+        }
+        assertNull(advance(previous))
+    }
+
+    @Test fun nextEpisodeMetadataRefusalRemainsAPreparationError() = runBlocking {
+        val first = episode(84, 2, 1)
+        val next = episode(85, 2, 2)
+        val api = PlexPlayerServer(server.url("/plex").toString(), token, "fixture-device")
+        container("Metadata", first)
+        val current = api.playback(requireNotNull(client.mediaItem(first, 9)))
+        container("Metadata", first, next)
+        server.enqueue(MockResponse().setResponseCode(403).setBody("sensitive test body"))
+        var reason: String? = null
+        val prepared = prepareNextEpisode(current, null, { true },
+            lookup = { api.continuousPlaybackNeighbors(current) },
+            retry = { reason = episodeFailure(EpisodeStep.PREPARE, it).code; false }) {
+            api.prepareContinuousEpisode(it, current, 1920, 1080) { PlaybackNetwork.WIFI }
+        }
+        assertNull(prepared)
+        assertEquals("HTTP_403", reason)
+        assertEquals(3, server.requestCount)
+    }
+
+    @Test fun diagnosticsNeverExposeResponseContent() {
+        val code = episodeFailure(EpisodeStep.PREPARE,
+            ApiException("재생 준비 · 재생 티켓 발급: https://fixture.invalid/?token=PRIVATE", 403))
+        assertEquals("HTTP_403", code.code)
+        assertFalse(code.display.contains("PRIVATE"))
+        val error = java.io.IOException("token=PRIVATE", java.net.SocketTimeoutException())
+        assertEquals("TIMEOUT", episodeFailure(
+            EpisodeStep.LOOKUP, error).code)
+        val noFrame = episodeFailure(EpisodeStep.START, null)
+        assertEquals("NO_FRAME", noFrame.code)
+    }
+
+    private suspend fun nextFromSparseListing(missing: String?, useLeaves: Boolean, detail: JSONObject) {
+        val current = episode(84, 2, 1)
+        val listed = episode(85, 2, 2).apply { if (missing != null) remove(missing) }
+        val rows = listOf(current, listed)
+        episodeRoutes(
+            "84" to listOf(current), "85" to listOf(detail),
+            "500/children" to if (useLeaves) emptyList() else rows,
+            "500/allLeaves" to rows,
+        )
+        val previous = client.playback(requireNotNull(client.mediaItem(current, 9)))
+        val next = requireNotNull(resolveContinuousEpisode(previous, null, { true }) {
+            client.neighbors(previous, includePrevious = false)
+        })
+        assertEquals(85, next.id)
+        assertEquals(9, next.libraryId)
+        assertEquals(500, next.showId)
+        assertEquals("/library/metadata/502/children", next.folderKey)
+        assertEquals(2, next.seasonNumber)
+        assertEquals(2, next.episodeNumber)
+        assertEquals(1085, next.navigationPartId)
+        if (missing == null) {
+            assertEquals(2, server.requestCount)
+        } else {
+            val paths = List(server.requestCount) { server.takeRequest().requestUrl!!.encodedPath }
+            assertTrue("Missing number requires authoritative detail", "/plex/library/metadata/85" in paths)
+        }
+    }
+
+    @Test fun continuousPlaybackAcceptsCompleteDirectEpisodeRows() = runBlocking {
+        nextFromSparseListing(null, false, episode(85, 2, 2))
+    }
+
+    @Test fun continuousPlaybackRecoversMissingSeasonFromDirectEpisodeDetail() = runBlocking {
+        nextFromSparseListing("parentIndex", false, episode(85, 2, 2))
+    }
+
+    @Test fun continuousPlaybackRecoversMissingNumberFromAllLeavesEpisodeDetail() = runBlocking {
+        nextFromSparseListing("index", true, episode(85, 2, 2))
+    }
+
+    @Test fun continuousPlaybackRecoversMissingShowOnlyFromTheSameEpisodeDetail() = runBlocking {
+        nextFromSparseListing("grandparentRatingKey", false, episode(85, 2, 2))
+    }
+
+    @Test fun continuousPlaybackResolvesMissingSeasonNumberInSeasonChildrenBeforeSkippingAhead() = runBlocking {
+        val current = episode(84, 2, 1)
+        val season = JSONObject("""{"ratingKey":502,"type":"season","title":"S2"}""")
+        val compact = episode(85, 2, 2).apply {
+            remove("parentIndex"); remove("grandparentRatingKey"); remove("Media")
+        }
+        episodeRoutes(
+            "84" to listOf(current), "85" to listOf(episode(85, 2, 2)),
+            "500/children" to listOf(season),
+            "502/children" to listOf(current, compact, episode(86, 2, 3)),
+        )
+        val previous = client.playback(requireNotNull(client.mediaItem(current, 9)))
+        val next = requireNotNull(resolveContinuousEpisode(previous, null, { true }) {
+            client.neighbors(previous, includePrevious = false)
+        })
+        assertEquals(85, next.id)
+        assertEquals(1085, next.navigationPartId)
+        assertEquals(4, server.requestCount)
+        val playback = client.preparePlayback(next, null, true, { PlaybackNetwork.WIFI }, previous)
+        assertEquals(1085, playback.partId)
+        assertEquals(0L, playback.resumeMs)
+    }
+
+    @Test fun continuousPlaybackRejectsConflictingSparseEpisodeDetails() = runBlocking {
+        val current = episode(84, 2, 1)
+        val listed = episode(85, 2, 2).apply { remove("index") }
+        for ((field, value) in listOf("ratingKey" to 86, "parentRatingKey" to 503,
+            "grandparentRatingKey" to 501, "librarySectionID" to 10, "parentIndex" to 3)) {
+            episodeRoutes(
+                "84" to listOf(current), "85" to listOf(episode(85, 2, 2).put(field, value)),
+                "500/children" to listOf(current, listed),
+            )
+            val previous = client.playback(requireNotNull(client.mediaItem(current, 9)))
+            val result = try {
+                client.neighbors(previous, includePrevious = false)
+            } catch (_: IOException) {
+                // A missing or contradictory identity may also fail the lookup explicitly.
+                continue
+            }
+            assertNull("Conflicting $field", continuousPlaybackTarget(true, previous, result))
+            assertFalse("An unresolved episode is not a finale", result.finalEpisode)
+        }
+    }
+
+    @Test fun unresolvedSingleEpisodeCannotSkipToTheFollowingNumberOrMaskServerFailure() = runBlocking {
+        val current = episode(84, 2, 1)
+        val compact = episode(85, 2, 2).apply { remove("index") }
+        container("Metadata", current)
+        val previous = client.playback(requireNotNull(client.mediaItem(current, 9)))
+        container("Metadata", current, compact, episode(86, 2, 3))
+        container("Metadata", compact)
+        assertTrue(runCatching { client.neighbors(previous, false) }.exceptionOrNull() is IOException)
+        container("Metadata", current, compact, episode(86, 2, 3))
+        server.enqueue(MockResponse().setResponseCode(403))
+        val failure = runCatching { client.neighbors(previous, false) }.exceptionOrNull()
+        assertEquals(403, (failure as? PlexRequestException)?.status)
+    }
+
+    @Test fun continuousPlaybackAdvancesFrom91To93When92IsAbsentFromSeason() = runBlocking {
+        val current = episode(84, 2, 91)
+        val next = episode(85, 2, 93)
+        val season = JSONObject("""{"ratingKey":502,"type":"season","title":"S2","index":2}""")
+        episodeRoutes(
+            "84" to listOf(current), "85" to listOf(next),
+            "500/children" to listOf(season),
+            "502/children" to listOf(episode(86, 2, 94), current, next),
+        )
+        val previous = client.playback(requireNotNull(client.mediaItem(current, 9)))
+        val target = requireNotNull(resolveContinuousEpisode(previous, null, { true }) {
+            client.neighbors(previous, includePrevious = false)
+        })
+        assertEquals(93, target.episodeNumber)
+        assertEquals(3, server.requestCount)
+        val prepared = client.preparePlayback(target, null, true, { PlaybackNetwork.WIFI }, previous)
+        assertEquals(1085, prepared.partId)
+        assertEquals(93, prepared.sourceItem?.episodeNumber)
+        assertEquals(0L, prepared.resumeMs)
+    }
+
+    @Test fun seasonChildrenWithEveryEpisodeIndexMissingStillResolveBeyondEightRows() = runBlocking {
+        val season = JSONObject("""{"ratingKey":502,"type":"season","title":"S2","index":2}""")
+        val episodes = (1..10).map { episode(80 + it, 2, it) }
+        val compact = episodes.map { JSONObject(it.toString()).apply { remove("index") } }
+        container("Metadata", episodes[8])
+        val previous = client.playback(requireNotNull(client.mediaItem(episodes[8], 9)))
+        container("Metadata", season)
+        container("Metadata", *compact.toTypedArray())
+        episodes.forEach { container("Metadata", it) }
+        val next = continuousPlaybackTarget(true, previous, client.neighbors(previous, includePrevious = false))
+        assertEquals(10, next?.episodeNumber)
+        assertEquals(1090, next?.navigationPartId)
+        assertEquals(13, server.requestCount)
     }
 
     @Test fun searchEncodesTheTermAndKeepsLocalVideoResultsInServerOrder() = runBlocking {

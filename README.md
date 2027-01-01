@@ -1,12 +1,18 @@
 # shyniflex
 
+## PLEXMINI 1.0.68 회차 전환 · 모바일과 TV
+
+연속재생 중 시리즈나 시즌·회차 번호가 목록에서 빠지면 서버의 상세 정보로 확인합니다. 다음 회차의 정보가 불완전해도 그 회를 건너뛰지 않도록 했습니다. 목록에 없는 번호는 건너뛰고 실제 등록된 다음 회차로 이동합니다.
+
+재생 중 직접 회차를 옮기거나 자동으로 넘어갈 때 문제가 생기면 실패한 단계와 오류 코드를 표시합니다. 영상 주소와 서버 응답 내용은 표시하지 않습니다.
+
+**PLEXMINI 1.0.68**(빌드 69) [설치 파일과 대응 소스](https://github.com/bluemirr8520-lgtm/shyniflex/releases/tag/plexmini-renewed-v1.0.68)
+
 ## PLEXMINI 1.0.67 건너뛰기 후 시청 완료
 
 건너뛰기로 영상 끝에 도달해 재생이 완료되면 Plex에 **보았음**을 저장하고 설정한 컬렉션을 적용합니다. 크레딧에서 **다음 화**를 눌러도 이전 회차를 시청 완료로 처리합니다.
 
 탐색을 미리 보거나 취소한 경우, 영상 중간으로 이동한 경우에는 완료 처리하지 않습니다. 시리즈 컬렉션은 모든 회차의 시청 완료가 확인된 뒤에만 적용합니다.
-
-**PLEXMINI 1.0.67**(빌드 68) [설치 파일과 대응 소스](https://github.com/bluemirr8520-lgtm/shyniflex/releases/tag/plexmini-renewed-v1.0.67)
 
 ## PLEXMINI 1.0.66 시청 완료 컬렉션
 
@@ -148,7 +154,7 @@ Shyni 서버용 미디어 플레이어입니다. Android 앱은 MPV를 사용하
 
 시리즈는 서버에서 모든 회차의 완료 상태를 확인한 뒤 시리즈 자체에만 적용합니다. 시즌·회차에는 컬렉션을 붙이지 않으며, 다른 회차를 임의로 보았음 처리하지 않습니다. 예외는 실제 파일 경로의 `GDRIVE/VIDEO/AV/자막B` 아래 모든 깊이의 `NO_META` 폴더와 바로 아래 `기타` 폴더 및 그 하위입니다. 수동 완료는 모든 파일 버전의 분류가 같아야 적용됩니다. 알려진 공유 서버나 수정 권한이 없는 계정은 컬렉션 변경을 건너뛰며 시청 상태 저장은 유지합니다.
 
-컬렉션 변경은 재생 위치 저장과 별도로 처리하므로 다음 영상 재생을 기다리게 하지 않습니다. [PLEXMINI 1.0.67 설치 파일](https://github.com/bluemirr8520-lgtm/shyniflex/releases/download/plexmini-renewed-v1.0.67/PLEXMINI-1.0.67.apk)
+컬렉션 변경은 재생 위치 저장과 별도로 처리하므로 다음 영상 재생을 기다리게 하지 않습니다. [PLEXMINI 1.0.68 설치 파일](https://github.com/bluemirr8520-lgtm/shyniflex/releases/download/plexmini-renewed-v1.0.68/PLEXMINI-1.0.68.apk)
 
 **PLEXMINI Renewed 1.0.35**은 Android 휴대폰·태블릿·TV 공용 업데이트입니다. Plezy 기본 설정을 참고해 밝기·대비·채도를 0으로, 노이즈 감소·셰이더를 기본 꺼짐으로 설정합니다. 별도 색감 균일화 설정은 유지합니다. 붉은색 조절과 원본 복원 버튼을 제거했습니다. [PLEXMINI 1.0.35 설치 파일](https://github.com/bluemirr8520-lgtm/shyniflex/releases/download/plexmini-renewed-v1.0.35/PLEXMINI-1.0.35.apk)
 

@@ -914,13 +914,30 @@ class PlexClient(server: String, token: String, deviceId: String) {
         fun sameEpisode(row: MediaItem): Boolean = row.id == item.id &&
             (item.seasonNumber == null || row.seasonNumber == item.seasonNumber) &&
             (item.episodeNumber == null || row.episodeNumber == item.episodeNumber)
+        // Dropping an unnumbered row before sorting could skip the next episode.
+        // Bound additional reads, preserving season listings that already need
+        // an individual detail request for every missing episode index.
+        var extraDetailReads = 0
+        suspend fun numbered(row: MediaItem, seasonChild: Boolean = false): MediaItem {
+            if (row.showId == show && row.seasonNumber != null && row.episodeNumber != null) return row
+            if ((!seasonChild || row.episodeNumber != null) && ++extraDetailReads > 8)
+                throw IOException("회차 상세 정보 조회 한도를 초과했습니다.")
+            val actual = detail(row, preferredHeight)
+            if (actual.type != "episode" || actual.id != row.id || actual.libraryId != item.libraryId ||
+                actual.showId != show || actual.seasonNumber == null || actual.episodeNumber == null ||
+                (row.folderKey != null && actual.folderKey != row.folderKey) ||
+                (row.seasonNumber != null && actual.seasonNumber != row.seasonNumber) ||
+                (row.episodeNumber != null && actual.episodeNumber != row.episodeNumber))
+                throw IOException("회차 정보를 확인하지 못했습니다.")
+            return actual
+        }
         // Some libraries hide seasons or omit the season key and number. Only
         // use an episode list anchored by this exact episode within the same show.
         if (candidates.isEmpty()) {
             val rows = if (showRows.any { it.type == "episode" }) showRows
                 else allChildren(show, item.libraryId, preferredHeight, allLeaves = true) { complete = false }
             val episodes = rows.filter { it.type == "episode" && it.libraryId == item.libraryId &&
-                it.showId == show && it.seasonNumber != null && it.episodeNumber != null }
+                (it.showId == null || it.showId == show) }.map { numbered(it) }
                 .sortedWith(compareBy<MediaItem> { it.seasonNumber }.thenBy { it.episodeNumber })
             if (episodes.none(::sameEpisode)) return PlaybackNeighbors(currentEpisode = item)
             return episodeNeighbors(item, episodes, preferredHeight, includePrevious,
@@ -939,8 +956,7 @@ class PlexClient(server: String, token: String, deviceId: String) {
                     (season.seasonNumber == null || it.seasonNumber == season.seasonNumber) &&
                     it.folderKey == "/library/metadata/${parent.id}/children"
             val episodes = children.filter(::belongs)
-                .map { if (it.episodeNumber == null) detail(it, preferredHeight) else it }
-                .filter { belongs(it) && it.episodeNumber != null }.sortedBy { it.episodeNumber }
+                .map { numbered(it, seasonChild = true) }.sortedBy { it.episodeNumber }
             if (children.size != episodes.size) complete = false
             return episodes
         }
