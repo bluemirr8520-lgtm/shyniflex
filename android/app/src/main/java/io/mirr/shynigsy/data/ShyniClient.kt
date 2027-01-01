@@ -3146,28 +3146,70 @@ class ShyniClient(
                 (error as? ApiException)?.status ?: 0).apply { initCause(error) }
         }
         val sessionId = UUID.randomUUID().toString()
-        val requestedPart = partId ?: item.navigationPartId
-        val recoveryPart = (requestedPart ?: item.playbackPartId)?.takeIf { it > 0 }
+        val originalPart = partId ?: item.navigationPartId
+        val recoveryPart = (originalPart ?: item.playbackPartId)?.takeIf { it > 0 }
         val canRecoverExactFile = item.type == "episode" && item.id > 0 && item.libraryId > 0 &&
             item.viewItemId?.let { it > 0 } == true && recoveryPart != null
+        val pinnedNeighbor = canRecoverExactFile && partId == null && item.showId?.let { it > 0 } == true &&
+            item.episodeNumber != null && item.seasonNumber != null && item.navigationPartId == recoveryPart &&
+            item.playbackPartId == recoveryPart
+
+        // A catalogue part and the sole playable part can have different IDs. Only a
+        // missing navigation pin can use a fresh, independently confirmed mapping.
+        suspend fun refreshNeighborPart(): Int? {
+            requireCurrentAuthorization()
+            val versions = request("/playback/versions", decisionBody(item), spoiler = item.isSpoiler,
+                responseLimit = 2L * 1024 * 1024, singleAttempt = true, expectedToken = accountToken,
+                spoilerToken = privateGrant?.token, failFastAuthorization = true).objectValue()
+            requireCurrentAuthorization()
+            val options = versions.optJSONArray("options")
+            val source = versions.optJSONObject("source_info")
+            if ((!versions.isNull("options") && options == null) ||
+                (!versions.isNull("source_info") && source == null)) return null
+            val only = when (options?.length() ?: 0) {
+                0 -> source
+                1 -> options?.optJSONObject(0)
+                else -> null
+            } ?: return null
+            val part = only.exactPositiveInt("part_id") ?: return null
+            if (part == originalPart || only.exactPositiveInt("metadata_item_id") != item.id) return null
+            return part.takeIf { listOfNotNull(versions, only, source).all { row ->
+                row.matchesEpisodeSelection(item, part)
+            } }
+        }
         val preparedDecision: Triple<JSONObject, JSONObject, Int>? = stage("재생 방식 확인") {
-            val requestBody = decisionBody(item, requestedPart).put("client_session_id", sessionId)
+            val requestBody = decisionBody(item, originalPart).put("client_session_id", sessionId)
             // Native decoders handle playback. Do not send an incomplete browser profile:
             // the server's video/container semantics for an audio-only profile are unknown.
+            var replacement: Int? = null
             val response = try {
                 request("/playback/decision", requestBody, spoiler = item.isSpoiler).objectValue()
             } catch (error: ApiException) {
-                if (!canRecoverExactFile || !error.isEpisodeIdentityFailure()) throw error
-                null
+                when {
+                    canRecoverExactFile && error.isEpisodeIdentityFailure() -> null
+                    pinnedNeighbor && error.status == 404 -> {
+                        replacement = refreshNeighborPart() ?: throw error
+                        request("/playback/decision", decisionBody(item).put("client_session_id", sessionId),
+                            spoiler = item.isSpoiler, expectedToken = accountToken, spoilerToken = privateGrant?.token,
+                            singleAttempt = true, failFastAuthorization = true).objectValue()
+                    }
+                    else -> throw error
+                }
             } ?: return@stage null
             val source = response.optJSONObject("selected")
                 ?: throw ApiException(response.stringOrNull("reason_text") ?: "재생할 수 있는 파일이 없습니다.")
+            if (replacement != null && (response.exactPositiveInt("library_view_id") != item.libraryId ||
+                response.exactPositiveInt("view_item_id") != item.viewItemId ||
+                source.exactPositiveInt("part_id") != replacement ||
+                !response.matchesEpisodeSelection(item, replacement) || !source.matchesEpisodeSelection(item, replacement)))
+                throw ApiException("선택한 회차와 파일을 다시 확인해 주세요.", 403)
             val sourcePart = source.intOrNull("part_id") ?: throw ApiException("재생 파일 정보를 받지 못했습니다.")
-            if (partId == null && item.navigationPartId != null && sourcePart != item.navigationPartId) {
+            if (partId == null && item.navigationPartId != null && sourcePart != (replacement ?: item.navigationPartId)) {
                 throw ApiException("선택한 재생 파일이 변경되었습니다. 목록을 다시 불러오세요.")
             }
             Triple(response, source, sourcePart)
         }
+        val requestedPart = if (pinnedNeighbor) preparedDecision?.third ?: originalPart else originalPart
         val recovered: Triple<String, Int, Int>? = if (preparedDecision == null) stage("파일 재생 권한 복구") {
             // The tokenless ticket endpoint independently checks exact part membership,
             // the current View/private grant, stream policy and concurrent-stream limits.
@@ -3349,7 +3391,7 @@ class ShyniClient(
                 resolutionLabel = selected?.sourceHeight()?.let { mediaResolutionLabel(it.toString()) } ?: item.resolutionLabel,
                 resumeMs = effectiveResume, watched = progress?.watchedState() ?: item.watched, markers = emptyList(),
                 navigationPartId = requestedPart, playbackPartId = when {
-                    recovered != null -> selectedPart
+                    recovered != null || requestedPart != originalPart -> selectedPart
                     viewId == item.libraryId && viewItemId == item.viewItemId -> item.playbackPartId
                     else -> null
                 }),
@@ -4252,6 +4294,16 @@ class ShyniClient(
             put("device_id", deviceId); put("decision", spec.decision)
             put("delivery_mode", if (spec.isCloudDirect) "cloud_direct" else "server_proxy"); watchedMs?.let { put("watched_ms", it.coerceAtLeast(0)) }
         }
+
+    private fun JSONObject.matchesEpisodeSelection(item: MediaItem, part: Int): Boolean =
+        (isNull("part_id") || exactPositiveInt("part_id") == part) &&
+            (isNull("metadata_item_id") || exactPositiveInt("metadata_item_id") == item.id) &&
+            (isNull("library_view_id") || exactPositiveInt("library_view_id") == item.libraryId) &&
+            (isNull("view_item_id") || exactPositiveInt("view_item_id") == item.viewItemId) &&
+            (isNull("show_id") || exactPositiveInt("show_id") == item.showId) &&
+            (isNull("spoiler_enabled") || booleanOrNull("spoiler_enabled") == item.isSpoiler) &&
+            (isNull("season_number") || opt("season_number").toString().toIntOrNull() == item.seasonNumber) &&
+            (isNull("episode_number") || opt("episode_number").toString().toIntOrNull() == item.episodeNumber)
 
     private fun decisionBody(item: MediaItem, partId: Int? = null): JSONObject = JSONObject().apply {
         if (!item.playable) throw ApiException("영화 또는 회차를 선택하세요.")

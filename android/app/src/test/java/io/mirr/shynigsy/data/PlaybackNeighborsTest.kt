@@ -1,5 +1,9 @@
 package io.mirr.shynigsy.data
 
+import io.mirr.shynigsy.player.EpisodeStep
+import io.mirr.shynigsy.player.episodeFailure
+import io.mirr.shynigsy.player.prepareContinuousEpisode
+import io.mirr.shynigsy.player.prepareNextEpisode
 import io.mirr.shynigsy.player.continuousPlaybackTarget
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.Dispatchers
@@ -43,6 +47,75 @@ class PlaybackNeighborsTest {
         {"id":89,"metadata_item_id":23,"part_index":1,"file_path":"/fixture/series/episode-a.mp4"},
         {"id":90,"metadata_item_id":23,"part_index":2,"file_path":"/fixture/series/episode-b.mp4"},
         {"id":91,"metadata_item_id":23,"part_index":3,"file_path":"/fixture/series/episode-c.mp4"}]}"""
+
+    @Test fun threeSingleFileEpisodesPrepareConsecutivelyAndStopAtTheFinale() = runBlocking {
+        responses["/libraries/9/shows/5/episodes"] = """[
+            {"id":23,"view_item_id":601,"season_number":1,"episode_number":1},
+            {"id":24,"view_item_id":602,"season_number":1,"episode_number":2},
+            {"id":25,"view_item_id":603,"season_number":1,"episode_number":3}]"""
+        for (offset in 0..2) {
+            val id = 23 + offset
+            val part = 90 + offset
+            val view = 601 + offset
+            val info = """{"item":{"id":$id,"view_item_id":$view,"library_view_id":9,"show_id":5},
+                "parts":[{"id":$part,"metadata_item_id":$id,"height":1080}]}"""
+            responses["/libraries/9/media_info/$part"] = info
+            responses["/libraries/9/media_info/item/$id"] = info
+            responses["/stream-ticket/$part"] = """{"ticket":"test-$part"}"""
+        }
+        responses["/playback/progress"] = """{"items":[]}"""
+        suspend fun advance(previous: PlaybackSpec) = prepareNextEpisode(previous, null, { true },
+            lookup = { client.continuousPlaybackNeighbors(previous, decodedHeight = 1080) },
+            retry = { throw it }) { target ->
+            client.prepareContinuousEpisode(target, previous, { PlaybackNetwork.WIFI }) {}
+        }
+        var previous = spec(episode())
+        for (offset in 1..2) {
+            responses["/playback/decision"] = """{"decision":"direct_play","library_view_id":9,
+                "view_item_id":${601 + offset},"selected":{"part_id":${90 + offset},"duration_ms":120000}}"""
+            previous = requireNotNull(advance(previous))
+            assertEquals(23 + offset, previous.itemId)
+            assertEquals(90 + offset, previous.partId)
+            assertEquals(601 + offset, previous.viewItemId)
+            assertEquals(1 + offset, previous.sourceItem?.episodeNumber)
+            assertEquals(0L, previous.resumeMs)
+        }
+        assertNull(advance(previous))
+        val paths = List(server.requestCount) { server.takeRequest().requestUrl!!.encodedPath }
+        assertEquals(2, paths.count { it == "/playback/decision" })
+    }
+
+    @Test fun nextEpisodeTicketRefusalRemainsAPreparationError() = runBlocking {
+        val current = spec(episode())
+        val next = episode(number = 2).copy(id = 24, navigationPartId = 91, playbackPartId = 91)
+        responses["/playback/decision"] = """{"decision":"direct_play","library_view_id":9,
+            "view_item_id":601,"selected":{"part_id":91,"duration_ms":120000}}"""
+        responses["/stream-ticket/91"] = """{"detail":"sensitive test body"}"""
+        statuses["/stream-ticket/91"] = 403
+        responses["/playback/progress"] = """{"items":[]}"""
+        var reason: String? = null
+        val prepared = prepareNextEpisode(current, PlaybackNeighbors(nextEpisode = next), { true },
+            lookup = { error("Unexpected lookup") },
+            retry = { reason = episodeFailure(EpisodeStep.PREPARE, it).code; false }) {
+            client.prepareContinuousEpisode(it, current, { PlaybackNetwork.WIFI }) {}
+        }
+        assertNull(prepared)
+        assertEquals("TICKET_HTTP_403", reason)
+        assertEquals(1, List(server.requestCount) { server.takeRequest().requestUrl!!.encodedPath }
+            .count { it == "/stream-ticket/91" })
+    }
+
+    @Test fun diagnosticsNeverExposeResponseContent() {
+        val code = episodeFailure(EpisodeStep.PREPARE,
+            ApiException("재생 준비 · 재생 티켓 발급: https://fixture.invalid/?token=PRIVATE", 403))
+        assertEquals("TICKET_HTTP_403", code.code)
+        assertFalse(code.display.contains("PRIVATE"))
+        val error = java.io.IOException("token=PRIVATE", java.net.SocketTimeoutException())
+        assertEquals("TIMEOUT", episodeFailure(
+            EpisodeStep.LOOKUP, error).code)
+        val noFrame = episodeFailure(EpisodeStep.START, null)
+        assertEquals("NO_FRAME", noFrame.code)
+    }
 
     @Test fun autoplayAcceptsBoundMetadataIdAliasOnEpisodeHeaders() = runBlocking {
         responses["/libraries/9/media_info/90"] = """{"item":{"metadata_item_id":23,"view_item_id":601},

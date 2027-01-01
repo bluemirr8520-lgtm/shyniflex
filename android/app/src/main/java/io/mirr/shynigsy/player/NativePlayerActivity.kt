@@ -4294,14 +4294,18 @@ class NativePlayerActivity : AppCompatActivity() {
         loading.show()
         neighborsJob = scope.launch {
             var replaced = false
+            var step = EpisodeStep.PREPARE
             try {
                 var next = client.playback(target, deferSubtitles = true, deferHlsTransport = true)
                     .copy(resumeMs = 0, navigationQuery = previous.spec.navigationQuery)
+                step = EpisodeStep.QUALITY
                 next = applyPlaybackNetworkQuality(next, currentPlaybackNetwork(this@NativePlayerActivity), previous.spec) { source, height, position ->
                     client.convertInitialPlayback(source, height, position).also(::rememberHlsTransport)
                 }
+                step = EpisodeStep.TRANSPORT
                 next = client.preparePlaybackTransport(next).also(::rememberHlsTransport)
                 if (exiting || isDestroyed || closeLockedSpoilerPlayback()) return@launch
+                step = EpisodeStep.START
                 replaced = true
                 conversionRestore = previous
                 conversionLoading = true
@@ -4310,10 +4314,14 @@ class NativePlayerActivity : AppCompatActivity() {
                 handler.postDelayed(conversionTimeout, 45_000)
                 if (spec.sourceItem?.isSpoiler == true) window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
             } catch (_: kotlinx.coroutines.CancellationException) {
-            } catch (_: Exception) {
+            } catch (error: Exception) {
                 if (!exiting && !isDestroyed) {
-                    if (replaced) restoreConversion("영상을 불러오지 못했습니다.")
-                    else toast("영상을 불러오지 못했습니다. 현재 영상을 유지합니다.")
+                    val failure = episodeFailure(step, error)
+                    if (previous.spec.sourceItem?.isSpoiler == false && !target.isSpoiler)
+                        Log.w("ShyniflexPlayback", "stage=manual_next step=${failure.step} code=${failure.code}")
+                    val message = "영상을 불러오지 못했습니다. (${failure.display})"
+                    if (replaced) restoreConversion(message)
+                    else toast(message)
                 }
             } finally {
                 loading.dismiss()
@@ -6001,8 +6009,11 @@ class NativePlayerActivity : AppCompatActivity() {
             it.libraryId == spec.libraryId && it.viewItemId == spec.viewItemId }?.toJson())
     }
 
-    private suspend fun retryNextEpisode(error: Exception?): Boolean {
+    private suspend fun retryNextEpisode(error: Exception?, step: EpisodeStep = EpisodeStep.START): Boolean {
         if (exiting || isFinishing || isDestroyed || !visible || !activityStarted) return false
+        val failure = episodeFailure(step, error)
+        if (spec.sourceItem?.isSpoiler == false)
+            Log.w("ShyniflexPlayback", "stage=continuous_next step=${failure.step} code=${failure.code}")
         val message = when (error) {
             null -> "다음 회차의 재생을 시작하지 못했습니다."
             is EpisodeLookupIncomplete -> "다음 회차와 재생할 파일을 확인하지 못했습니다."
@@ -6012,7 +6023,7 @@ class NativePlayerActivity : AppCompatActivity() {
         val decision = CompletableDeferred<Boolean>()
         val dialog = AlertDialog.Builder(this)
             .setTitle("연속재생")
-            .setMessage(message)
+            .setMessage("$message\n${failure.display}")
             .setPositiveButton("다시 시도") { _, _ -> decision.complete(true) }
             .setNegativeButton("회차 목록으로") { _, _ -> decision.complete(false) }
             .setOnCancelListener { decision.complete(false) }
@@ -6077,10 +6088,15 @@ class NativePlayerActivity : AppCompatActivity() {
                     samePlaybackPresenceSource(previous.spec, spec) && !closeLockedSpoilerPlayback() &&
                     getSharedPreferences("gsy_settings", MODE_PRIVATE).getBoolean("continuous_playback", false)
                 if (failedStart && (!current() || !retryNextEpisode(null))) return@launch
+                var step = EpisodeStep.LOOKUP
                 val next = prepareNextEpisode(previous.spec, currentNeighbors, ::current,
-                    lookup = { client.continuousPlaybackNeighbors(previous.spec,
-                        decodedHeight = sourceSize?.let { minOf(it.first, it.second) }) },
-                    retry = ::retryNextEpisode) { target ->
+                    lookup = {
+                        step = EpisodeStep.LOOKUP
+                        client.continuousPlaybackNeighbors(previous.spec,
+                            decodedHeight = sourceSize?.let { minOf(it.first, it.second) })
+                    },
+                    retry = { retryNextEpisode(it, step) }) { target ->
+                    step = EpisodeStep.PREPARE
                     client.prepareContinuousEpisode(target, previous.spec,
                         { currentPlaybackNetwork(this@NativePlayerActivity) }, ::rememberHlsTransport)
                 } ?: return@launch
