@@ -28,18 +28,25 @@ import java.util.IdentityHashMap
 /**
  * A server EVENT playlist starts at a fixed position in a longer source file.
  * Exo decodes the local playlist clock; controls, subtitles and saved progress see
- * the source clock. A seek is a new authorized server session, never a Range seek
- * into segments that the encoder has not produced yet.
+ * the source clock. Only buffered forward seeks in a fixed-origin HLS window
+ * can reuse this session. Other seeks require a new authorized server session.
  */
 @Suppress("DEPRECATION", "OVERRIDE_DEPRECATION")
 internal class ExoServerHlsPlayer(
     private val delegate: ExoPlayer,
     sourceDurationMs: Long,
     streamStartPositionMs: Long,
+    allowBufferedHlsSeek: Boolean,
     private val maySeek: () -> Boolean,
     private val onSeekSourcePosition: (Long) -> Unit,
 ) : ExoPlayer by delegate {
+    constructor(delegate: ExoPlayer, sourceDurationMs: Long, streamStartPositionMs: Long,
+                maySeek: () -> Boolean, onSeekSourcePosition: (Long) -> Unit) :
+        this(delegate, sourceDurationMs, streamStartPositionMs, false, maySeek, onSeekSourcePosition)
+
     private val clock = ServerHlsTimeline(sourceDurationMs, streamStartPositionMs)
+    private val allowBufferedHlsSeek = allowBufferedHlsSeek &&
+        streamStartPositionMs >= 0 && sourceDurationMs > streamStartPositionMs
     private val listeners = IdentityHashMap<Player.Listener, Player.Listener>()
     private var replacementPosition: Long? = null
     private var seekReachedSourceEnd = false
@@ -104,8 +111,39 @@ internal class ExoServerHlsPlayer(
             delegate.stop()
             return
         }
+        if (tryBufferedHlsSeek(target)) return
         suspendHlsForReplacement(target)
         onSeekSourcePosition(target)
+    }
+
+    private fun tryBufferedHlsSeek(target: Long): Boolean {
+        if (!allowBufferedHlsSeek || replacementPosition != null || seekReachedSourceEnd || earlyEndError != null) return false
+        // Exo exposes no reliable lower bound for retained back-buffer samples.
+        // Neither the growing playlist nor its duration proves a segment is resident.
+        val local = target - clock.streamStartPositionMs
+        if (local < 0 || clock.sourceDurationMs - target <= BUFFER_GUARD_MS) return false
+        return try {
+            if (delegate.playbackState != Player.STATE_READY || delegate.playerError != null || delegate.isPlayingAd ||
+                !delegate.isCurrentMediaItemSeekable || !delegate.isCommandAvailable(Player.COMMAND_SEEK_IN_CURRENT_MEDIA_ITEM)) return false
+            val timeline = delegate.currentTimeline
+            if (timeline.windowCount != 1 || timeline.periodCount != 1 ||
+                delegate.currentMediaItemIndex != 0 || delegate.currentPeriodIndex != 0) return false
+            val window = timeline.getWindow(0, Timeline.Window())
+            if (!window.isSeekable || window.isPlaceholder || window.positionInFirstPeriodUs != 0L ||
+                window.durationMs <= 0 || window.durationMs != delegate.duration) return false
+            val position = delegate.currentPosition
+            val buffered = delegate.bufferedPosition
+            if (position < 0 || local <= position || buffered > window.durationMs ||
+                buffered < local || buffered - local < BUFFER_GUARD_MS) return false
+            // A stale bufferedPosition alone must not cause an unbuffered seek.
+            val ahead = delegate.totalBufferedDuration
+            if (ahead < BUFFER_GUARD_MS || local - position > ahead - BUFFER_GUARD_MS) return false
+            delegate.seekTo(local)
+            true
+        } catch (_: RuntimeException) {
+            // A playlist can invalidate its seek window. Fall back to the exact source timestamp.
+            false
+        }
     }
 
     override fun seekTo(mediaItemIndex: Int, positionMs: Long) {
@@ -305,6 +343,10 @@ internal class ExoServerHlsPlayer(
     private fun microseconds(ms: Long): Long = ms.coerceAtMost(Long.MAX_VALUE / 1_000) * 1_000
     private fun saturatingAdd(left: Long, right: Long): Long =
         if (right > 0 && left > Long.MAX_VALUE - right) Long.MAX_VALUE else left + right
+
+    private companion object {
+        const val BUFFER_GUARD_MS = 2_000L
+    }
 }
 
 /** Target >= the whole source makes an EVENT playlist start at its beginning, even without EXT-X-START. */

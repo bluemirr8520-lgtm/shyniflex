@@ -1906,6 +1906,7 @@ class NativePlayerActivity : AppCompatActivity() {
                         if (!spec.isServerConversion) raw else {
                             var owner: ExoServerHlsPlayer? = null
                             ExoServerHlsPlayer(raw, lastDuration, if (spec.isHlsConversion) spec.streamStartPositionMs else lastPosition,
+                                allowBufferedHlsSeek = spec.isHlsConversion,
                                 maySeek = {
                                     owner != null && player === owner && mayAcceptHlsSeek(
                                         currentPlayer = true, closing = exiting || isDestroyed,
