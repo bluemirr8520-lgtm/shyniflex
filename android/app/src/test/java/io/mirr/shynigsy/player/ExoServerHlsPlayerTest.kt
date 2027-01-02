@@ -153,6 +153,59 @@ class ExoServerHlsPlayerTest {
         assertEquals(0, native.stops)
     }
 
+    private fun bufferedNative() = Native().apply {
+        position = 5_000
+        buffered = 17_000
+        timeline = shortTimeline()
+    }
+
+    @Test fun bufferedMkvMovesOnTheLocalClockAndMissesReopenAtTheSourcePositionOnce() {
+        val native = bufferedNative()
+        val requests = mutableListOf<Long>()
+        val player = ExoServerHlsPlayer(native.player, 100_000, 30_000, { true }, requests::add)
+        var miss: (() -> Unit)? = null
+        player.enableBufferedSeeking({ local, fallback ->
+            assertEquals(15_000L, local)
+            miss = fallback
+            true
+        }, {})
+        player.seekForward()
+        assertEquals(1, native.seeks)
+        assertEquals(15_000L, native.position)
+        assertEquals(45_000L, player.currentPosition)
+        assertEquals(0, native.stops)
+        assertTrue(requests.isEmpty())
+        miss!!()
+        miss!!()
+        assertEquals(listOf(45_000L), requests)
+        assertEquals(1, native.stops)
+    }
+
+    @Test fun mkvUnbufferedTargetsAndShortMovesKeepTheServerSeekPath() {
+        for (target in listOf(34_000L, 37_000L, 45_001L, 60_000L)) {
+            val native = bufferedNative()
+            val requests = mutableListOf<Long>()
+            val player = ExoServerHlsPlayer(native.player, 100_000, 30_000, { true }, requests::add)
+            player.enableBufferedSeeking({ _, _ -> error("unsafe move") }, {})
+            player.seekTo(target)
+            assertEquals(0, native.seeks)
+            assertEquals(listOf(target), requests)
+        }
+    }
+
+    @Test fun obsoleteBufferedMissCannotOverrideALaterServerTarget() {
+        val native = bufferedNative()
+        val requests = mutableListOf<Long>()
+        val player = ExoServerHlsPlayer(native.player, 100_000, 30_000, { true }, requests::add)
+        var miss: (() -> Unit)? = null
+        player.enableBufferedSeeking({ _, cb -> miss = cb; true }, {})
+        player.seekForward()
+        player.seekTo(82_000)
+        miss!!()
+        assertEquals(listOf(82_000L), requests)
+        assertEquals(1, native.stops)
+    }
+
     private fun info(position: Long) = Player.PositionInfo(null, 0, MediaItem.EMPTY, null, 0,
         position, position, C.INDEX_UNSET, C.INDEX_UNSET)
 
@@ -173,6 +226,7 @@ class ExoServerHlsPlayerTest {
         var buffered = 0L
         var duration = 20_000L
         var mediaStart = -1L
+        var timeline = Timeline.EMPTY
         var state = Player.STATE_READY
         var stops = 0
         var seeks = 0
@@ -182,6 +236,8 @@ class ExoServerHlsPlayerTest {
             when (method.name) {
                 "getCurrentPosition", "getContentPosition" -> position
                 "getBufferedPosition", "getContentBufferedPosition" -> buffered
+                "getCurrentTimeline" -> timeline
+                "getTotalBufferedDuration" -> buffered - position
                 "getDuration", "getContentDuration" -> duration
                 "getPlaybackState" -> state
                 "getPlayWhenReady" -> true
@@ -189,7 +245,7 @@ class ExoServerHlsPlayerTest {
                 "getCurrentMediaItemIndex" -> 0
                 "setMediaItem" -> { mediaStart = args!![1] as Long; null }
                 "stop" -> { stops++; state = Player.STATE_IDLE; null }
-                "seekTo" -> { seeks++; null }
+                "seekTo" -> { seeks++; position = args!!.last() as Long; null }
                 "release" -> { releases++; null }
                 "addListener" -> { listeners += args!![0] as Player.Listener; null }
                 "removeListener" -> { listeners.remove(args!![0] as Player.Listener); null }

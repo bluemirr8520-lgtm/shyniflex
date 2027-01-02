@@ -204,6 +204,10 @@ class MpvPlayer(
     @Volatile private var loadGeneration = 0
     private var expectedNativePath: String? = null
     private val eofState = MpvEofState()
+    private var cachedSeek: MpvCachedConversionSeek? = null
+    private val cachedSeekTimeout = Runnable {
+        if (alive && !released && reopenAfterCacheMiss()) invalidateState()
+    }
     private var stateUpdatePosted = false
     private val stateUpdate = Runnable {
         stateUpdatePosted = false
@@ -397,6 +401,7 @@ class MpvPlayer(
     }
 
     override fun handleSetMediaItems(mediaItems: List<MediaItem>, startIndex: Int, startPositionMs: Long): ListenableFuture<*> {
+        clearCachedSeek()
         appliedEqualizer = null
         loadGeneration++
         main.removeCallbacks(eofCheck); eofState.reset()
@@ -430,6 +435,7 @@ class MpvPlayer(
     }
 
     override fun handlePrepare(): ListenableFuture<*> {
+        clearCachedSeek()
         rewriteConversionSource()
         val media = item?.localConfiguration ?: return done()
         loadGeneration++
@@ -483,6 +489,7 @@ class MpvPlayer(
     }
 
     override fun handleSeek(mediaItemIndex: Int, positionMs: Long, seekCommand: Int): ListenableFuture<*> {
+        clearCachedSeek()
         hdrDropGuard.reset()
         hdrTransition.cancel()
         val requested = positionMs.takeUnless { it == C.TIME_UNSET }?.coerceAtLeast(0) ?: 0
@@ -497,8 +504,30 @@ class MpvPlayer(
                 MPVLib.setPropertyBoolean("pause", true); abandonFocus()
                 return done()
             }
-            // The progressive response has no Range support. A source seek is a
-            // replacement request, including when the preceding request is opening.
+            // For an unseekable input mpv sets SEEK_CACHED, prohibiting a file seek
+            // even if packets are evicted between the range snapshot and command.
+            val cached = if (conversionTimeline != null && loaded && !stopRequested &&
+                failure == null && readiness.ready && status == Player.STATE_READY &&
+                !eofState.awaitingSeekRestart &&
+                item?.localConfiguration?.uri?.path?.endsWith("/video/:/transcode/universal/start.mkv") == true &&
+                expectedNativePath != null && expectedNativePath == MPVLib.getPropertyString("path") &&
+                MPVLib.getPropertyBoolean("seeking") == false &&
+                MPVLib.getPropertyBoolean("eof-reached") == false &&
+                MPVLib.getPropertyBoolean("paused-for-cache") == false &&
+                MPVLib.getPropertyBoolean("seekable") == false) {
+                MpvCachedConversionSeek.plan(conversionTimeline, target, MPVLib.getPropertyDouble("time-pos"),
+                    MPVLib.getPropertyString("demuxer-cache-state"))
+            } else null
+            if (cached != null) {
+                loadGeneration++; eofState.seekStarted()
+                readiness.seekStarted(); updatePlaybackReadiness()
+                cachedSeek = cached
+                main.postDelayed(cachedSeekTimeout, 2_500)
+                MPVLib.command(arrayOf("seek", seconds(cached.localMs), "absolute+exact"))
+                return done()
+            }
+            // The progressive response has no Range support. Reopen at the
+            // source timestamp for unbuffered seeks or an unfinished load.
             if (status != Player.STATE_IDLE) return handlePrepare()
             rewriteConversionSource()
             return done()
@@ -510,6 +539,23 @@ class MpvPlayer(
             MPVLib.command(arrayOf("seek", seconds(target), "absolute+exact"))
         }
         return done()
+    }
+
+    private fun clearCachedSeek() {
+        if (cachedSeek == null) return
+        main.removeCallbacks(cachedSeekTimeout)
+        cachedSeek = null
+    }
+
+    /** A rejected native command has no return value. Retry once on the normal server path. */
+    private fun reopenAfterCacheMiss(): Boolean {
+        val pending = cachedSeek ?: return false
+        clearCachedSeek()
+        if (!loaded || stopRequested || failure != null || status == Player.STATE_ENDED ||
+            !isExpectedNativeSource()) return false
+        pendingStartMs = pending.sourceMs
+        handlePrepare()
+        return true
     }
 
     override fun handleSetPlaybackParameters(playbackParameters: PlaybackParameters): ListenableFuture<*> {
@@ -553,6 +599,7 @@ class MpvPlayer(
     }
 
     override fun handleStop(): ListenableFuture<*> {
+        clearCachedSeek()
         loadGeneration++
         clearMidtones()
         main.removeCallbacks(eofCheck); eofState.reset()
@@ -565,6 +612,7 @@ class MpvPlayer(
     }
 
     override fun handleRelease(): ListenableFuture<*> {
+        clearCachedSeek()
         if (released) return done()
         released = true
         hdrDisplayListener.observe(null)
@@ -820,6 +868,7 @@ class MpvPlayer(
         if (!loaded) return@dispatchNative
         when (property) {
             "time-pos" -> {
+                if (cachedSeek != null) return@dispatchNative
                 val nativePosition = (value * 1000).toLong().coerceAtLeast(0)
                 positionMs = conversionTimeline?.sourcePosition(nativePosition) ?: nativePosition
                 positionUpdatedAt = SystemClock.elapsedRealtime(); onNativePosition?.invoke(positionMs)
@@ -899,6 +948,16 @@ class MpvPlayer(
                 // A queued restart from an earlier seek must not complete a newer one.
                 if (loaded && !stopRequested && status != Player.STATE_ENDED &&
                     MPVLib.getPropertyBoolean("seeking") != true) {
+                    cachedSeek?.let { pending ->
+                        if (!pending.landed(MPVLib.getPropertyDouble("time-pos")) ||
+                            MPVLib.getPropertyBoolean("eof-reached") != false) {
+                            if (reopenAfterCacheMiss()) {
+                                invalidateState()
+                                return@dispatchNative
+                            }
+                        }
+                        clearCachedSeek()
+                    }
                     eofState.playbackRestarted()
                     synchronizeNativePosition()
                     readiness.playbackRestarted(); updatePlaybackReadiness()
@@ -910,6 +969,10 @@ class MpvPlayer(
                 }
             }
             MPVLib.MpvEvent.MPV_EVENT_END_FILE -> {
+                if (reopenAfterCacheMiss()) {
+                    invalidateState()
+                    return@dispatchNative
+                }
                 reconcileNativeEof()
                 if (startObserved && !stopRequested && status != Player.STATE_ENDED) {
                     // keep-open makes normal EOF observable; an early unload is a real error.
@@ -1324,6 +1387,7 @@ class MpvPlayer(
     }
 
     private fun reconcileNativeEof(observedEof: Boolean? = null): Boolean {
+        if (cachedSeek != null) return false
         if (!loaded || stopRequested || status == Player.STATE_ENDED || !isExpectedNativeSource()) return false
         val eof = MPVLib.getPropertyBoolean("eof-reached") ?: observedEof
         if (eof != true) return false

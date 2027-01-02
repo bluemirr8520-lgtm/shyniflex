@@ -1442,6 +1442,9 @@ class NativePlayerActivity : AppCompatActivity() {
                 matroskaSubripSeek = subripSeek
                 val mediaSource = if (subripSeek == null) DefaultMediaSourceFactory(data)
                     else DefaultMediaSourceFactory(data, subripSeek.extractors())
+                val bufferedSeek = if (BuildConfig.IS_PLEX && spec.conversionHeight != null &&
+                    spec.url.substringBefore('?').endsWith("/video/:/transcode/universal/start.mkv"))
+                    PlexBufferedSeek() else null
                 ExoPlayer.Builder(this).apply {
                     setVideoChangeFrameRateStrategy(C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_OFF)
                     val passthrough = attemptingExoPassthrough
@@ -1449,7 +1452,7 @@ class NativePlayerActivity : AppCompatActivity() {
                         ExoPictureRenderersFactory(this@NativePlayerActivity, passthrough, nativeSubtitleOffsetMs)
                     else ExoAudioRenderersFactory(this@NativePlayerActivity, passthrough, nativeSubtitleOffsetMs)
                     setRenderersFactory(midtones?.wrap(renderers) ?: renderers)
-                }.setMediaSourceFactory(mediaSource)
+                }.setMediaSourceFactory(bufferedSeek?.wrap(mediaSource) ?: mediaSource)
                     .setLoadControl(exoPlaybackLoadControl(fastOriginalNetwork(this@NativePlayerActivity, spec.isServerConversion)))
                     .setHandleAudioBecomingNoisy(true).build().apply {
                         initializingExo = this
@@ -1471,10 +1474,15 @@ class NativePlayerActivity : AppCompatActivity() {
                                         !refreshing && !conversionLoading && !navigationLoading &&
                                         !spoilerPreparing && spoilerRotationJob?.isActive != true
                                 },
-                                onSeekSourcePosition = {
+                                onSeekSourcePosition = { target ->
                                     if (owner != null && player === owner && !exiting)
-                                        refreshTicketAndRestart(gestures.playWhenReadyBeforeSeek ?: raw.playWhenReady)
+                                        refreshTicketAndRestart(gestures.playWhenReadyBeforeSeek ?: raw.playWhenReady, target)
                                 }).also { wrapped ->
+                                if (bufferedSeek != null) {
+                                    wrapped.enableBufferedSeeking(
+                                        arm = { local, miss -> bufferedSeek.arm(local) { handler.post { miss() } } },
+                                        cancel = bufferedSeek::cancel)
+                                }
                                 owner = wrapped
                                 if (exoPictureOwner === raw) exoPictureOwner = wrapped
                             }

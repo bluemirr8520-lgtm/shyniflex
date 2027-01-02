@@ -26,10 +26,10 @@ import java.io.IOException
 import java.util.IdentityHashMap
 
 /**
- * A server EVENT playlist starts at a fixed position in a longer source file.
- * Exo decodes the local playlist clock; controls, subtitles and saved progress see
- * the source clock. A seek is a new authorized server session, never a Range seek
- * into segments that the encoder has not produced yet.
+ * A server conversion starts at a fixed position in a longer source file.
+ * Exo decodes the local clock; controls, subtitles and saved progress see
+ * the source clock. Plex MKV may advance within its resident sample queues.
+ * All other targets use a new authorized session, never an HTTP Range seek.
  */
 @Suppress("DEPRECATION", "OVERRIDE_DEPRECATION")
 internal class ExoServerHlsPlayer(
@@ -45,6 +45,15 @@ internal class ExoServerHlsPlayer(
     private var seekReachedSourceEnd = false
     private var earlyEndError: ExoPlaybackException? = null
     private var released = false
+    private var armBufferedSeek: ((Long, () -> Unit) -> Boolean)? = null
+    private var cancelBufferedSeek: (() -> Unit)? = null
+    private var seekGeneration = 0L
+
+    /** The owner posts misses from the playback thread onto our application thread. */
+    fun enableBufferedSeeking(arm: (Long, () -> Unit) -> Boolean, cancel: () -> Unit) {
+        armBufferedSeek = arm
+        cancelBufferedSeek = cancel
+    }
 
     override fun getCurrentPosition(): Long = replacementPosition ?: clock.sourcePosition(delegate.currentPosition)
     override fun getContentPosition(): Long = currentPosition
@@ -96,16 +105,52 @@ internal class ExoServerHlsPlayer(
 
     override fun seekTo(positionMs: Long) {
         if (released || !maySeek()) return
+        val generation = ++seekGeneration
         val target = clock.clamp(positionMs.takeUnless { it == C.TIME_UNSET } ?: 0)
         if (clock.sourceDurationMs > 0 && target >= clock.sourceDurationMs) {
+            cancelBufferedSeek?.invoke()
             replacementPosition = target
             seekReachedSourceEnd = true
             earlyEndError = null
             delegate.stop()
             return
         }
+        if (tryBufferedSeek(target, generation)) return
         suspendHlsForReplacement(target)
         onSeekSourcePosition(target)
+    }
+
+    private fun tryBufferedSeek(target: Long, generation: Long): Boolean {
+        val arm = armBufferedSeek ?: return false
+        val local = target - clock.streamStartPositionMs
+        if (local < 0 || clock.sourceDurationMs - target <= 2_000 ||
+            replacementPosition != null || seekReachedSourceEnd || earlyEndError != null) return false
+        return try {
+            if (delegate.playbackState != Player.STATE_READY || delegate.playerError != null ||
+                delegate.isPlayingAd || delegate.currentMediaItemIndex != 0 || delegate.currentPeriodIndex != 0) return false
+            val timeline = delegate.currentTimeline
+            if (timeline.windowCount != 1 || timeline.periodCount != 1) return false
+            val window = timeline.getWindow(0, Timeline.Window())
+            if (window.isPlaceholder || window.positionInFirstPeriodUs != 0L) return false
+            val now = delegate.currentPosition
+            val end = delegate.bufferedPosition
+            if (now < 0 || local - now < 3_500 || end < local || end - local < 2_000 ||
+                delegate.totalBufferedDuration < local - now + 2_000 ||
+                (window.durationMs > 0 && local >= window.durationMs)) return false
+            // The progressive MKV normally has no seek map. Only the armed period
+            // can consume a seek without reopening that response at byte zero.
+            val armed = arm(local) {
+                if (!released && seekGeneration == generation && maySeek()) {
+                    suspendHlsForReplacement(target)
+                    onSeekSourcePosition(target)
+                }
+            }
+            if (!armed) return false
+            delegate.seekTo(local)
+            true
+        } catch (_: RuntimeException) {
+            false
+        }
     }
 
     override fun seekTo(mediaItemIndex: Int, positionMs: Long) {
@@ -123,6 +168,8 @@ internal class ExoServerHlsPlayer(
     /** Freeze the original clock while Activity replaces this exact HLS lease. */
     fun suspendHlsForReplacement(sourcePositionMs: Long) {
         if (released) return
+        seekGeneration++
+        cancelBufferedSeek?.invoke()
         replacementPosition = clock.clamp(sourcePositionMs)
         seekReachedSourceEnd = false
         earlyEndError = null
@@ -264,6 +311,9 @@ internal class ExoServerHlsPlayer(
     override fun release() {
         if (released) return
         released = true
+        cancelBufferedSeek?.invoke()
+        armBufferedSeek = null
+        cancelBufferedSeek = null
         listeners.values.toList().forEach(delegate::removeListener)
         listeners.clear()
         delegate.release()
