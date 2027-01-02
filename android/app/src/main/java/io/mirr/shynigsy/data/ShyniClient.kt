@@ -3933,9 +3933,24 @@ class ShyniClient(
             throw ApiException("AAC 변환의 파일이나 라이브러리 항목이 변경되었습니다.", 403)
         }
         val index = response.exactNonNegativeInt("selected_audio_stream_index")
-            ?: throw ApiException(AUDIO_INDEX_MISSING)
         val language = response.stringOrNull("selected_audio_language")
         val transcode = response.optJSONObject("transcode")
+        // A file can have codec/channel metadata without per-track rows. In
+        // that case Shyni maps its default audio (0:a:0) when no index is sent.
+        // Never guess a numeric index, discard a known choice or accept a
+        // malformed value. The exact video/AAC proof and fresh token below
+        // are required for the default just as for an indexed track.
+        if (index == null) {
+            val defaultRequested = height == 480 && current.sourceItem != null &&
+                audioStreamIndex == null && current.selectedAudioStreamIndex == null &&
+                (current.selectedAudioStreamOrdinal ?: 0) == 0 &&
+                conversionLanguage(current.selectedAudioLanguage) == null
+            val defaultConfirmed = response.isNull("selected_audio_stream_index") &&
+                transcode?.isNull("audio_stream_index") == true && conversionLanguage(language) == null &&
+                (response.isNull("selected_audio_stream_ordinal") ||
+                    response.exactNonNegativeInt("selected_audio_stream_ordinal") == 0)
+            if (!defaultRequested || !defaultConfirmed) throw ApiException(AUDIO_INDEX_MISSING)
+        }
         if ((audioStreamIndex != null && index != audioStreamIndex) ||
             (transcode != null && !transcode.isNull("audio_stream_index") &&
                 transcode.exactNonNegativeInt("audio_stream_index") != index) ||

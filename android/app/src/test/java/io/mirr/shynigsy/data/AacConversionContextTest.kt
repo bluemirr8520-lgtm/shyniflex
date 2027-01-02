@@ -109,6 +109,62 @@ class AacConversionContextTest {
         assertEquals(1, server.requestCount)
     }
 
+    private fun noTrackSource() = current().copy(
+        selectedAudioStreamIndex = null, selectedAudioLanguage = null,
+        sourceItem = MediaItem(23, 8, "회차", "episode", viewItemId = 501))
+
+    private fun defaultAudioDecision() = decision().apply {
+        put("selected_audio_stream_index", JSONObject.NULL)
+        put("selected_audio_language", JSONObject.NULL)
+        getJSONObject("selected").put("audio_channels", 6).put("resolution", "1920x1080")
+        getJSONObject("transcode").put("max_height", 480).put("audio_stream_index", JSONObject.NULL)
+        getJSONObject("playback_info").getJSONObject("audio").put("output_channels", 2)
+    }
+
+    @Test fun mobile480CanUseTheServerDefaultWhenOnlySixChannelFileMetadataExists() = runBlocking {
+        respond(defaultAudioDecision().toString()); delivery()
+        val source = noTrackSource().copy(resumeMs = 15_000)
+        val result = applyPlaybackNetworkQuality(source, PlaybackNetwork.CELLULAR,
+            convert = client::convertInitialPlayback)
+        val profile = JSONObject(request().body.readUtf8()).getJSONObject("client_profile")
+        assertEquals(2, profile.getInt("max_audio_channels"))
+        assertFalse(profile.has("audio_lang"))
+        assertTrue(result.aacConversionContext)
+        assertNull(result.selectedAudioStreamIndex)
+        assertEquals(480, result.conversionHeight)
+        assertEquals(15_000L, result.resumeMs)
+        assertNull(result.url.toHttpUrl().queryParameter("audio_stream_index"))
+        assertEquals("480", result.url.toHttpUrl().queryParameter("max_height"))
+        repeat(3) { request() }
+        val hls = request().requestUrl!!
+        assertEquals("/transcode/90/hls", hls.encodedPath)
+        assertNull(hls.queryParameter("audio_stream_index"))
+    }
+
+    @Test fun defaultAudioCannotReplaceASelectionOrUnverifiedAacOutput() = runBlocking {
+        val cases = listOf(
+            current() to defaultAudioDecision(),
+            noTrackSource().copy(selectedAudioStreamIndex = 0) to defaultAudioDecision(),
+            noTrackSource().copy(selectedAudioLanguage = "ko") to defaultAudioDecision(),
+            noTrackSource().copy(selectedAudioStreamOrdinal = 1) to defaultAudioDecision(),
+            noTrackSource() to defaultAudioDecision().put("selected_audio_stream_index", -1),
+            noTrackSource() to defaultAudioDecision().put("selected_audio_stream_index", 1.5),
+            noTrackSource() to defaultAudioDecision().apply { getJSONObject("transcode").put("audio_stream_index", 2) },
+            noTrackSource() to defaultAudioDecision().apply {
+                getJSONObject("playback_info").getJSONObject("audio").put("output_codec", "eac3")
+            },
+            noTrackSource() to defaultAudioDecision().put("playback_context_token", "old-context"),
+            noTrackSource() to defaultAudioDecision().apply { getJSONObject("selected").put("part_id", 91) },
+        )
+        for ((source, response) in cases) {
+            respond(response.toString())
+            val failure = runCatching { client.convertInitialPlayback(source, 480, 0) }.exceptionOrNull()
+            assertTrue(failure is ApiException)
+            assertEquals("/playback/decision", request().path)
+        }
+        assertEquals(cases.size, server.requestCount)
+    }
+
     @Test fun oldUhdObservationIsReadWithoutInventingAMissingTrack() {
         val older = JSONObject(current().toJson()).put("uhdDataSaverAudioIndex", 0)
         assertEquals(0, PlaybackSpec.fromJson(older.toString()).hlsDataSaverAudioIndex)

@@ -28,6 +28,7 @@ class FinalPlaybackTransportTest {
     private val deleted = CountDownLatch(1)
     private var hlsStatus = 200
     private var eac3SingleStream = false
+    private var eac3Index: Int? = 2
     private var eac3Bitrate: Int? = null
     private var eac3ReportedKbps: Int? = null
     private var eac3Video = """{"resolution":"3840x2160","video_codec":"hevc","hdr_format":"DoVi/HDR10"}"""
@@ -67,12 +68,12 @@ class FinalPlaybackTransportTest {
                         } else if (!body.has("max_video_height")) json("""{
                             "selected":{"part_id":90,"duration_ms":120000,"audio_codec":"eac3"},
                             "library_view_id":8,"view_item_id":501,"playback_context_token":"context",
-                            "decision":"direct_play","selected_audio_stream_index":2}""")
+                            "decision":"direct_play","selected_audio_stream_index":$eac3Index}""")
                         else json("""{
                             "selected":{"part_id":90,"duration_ms":120000,"audio_codec":"eac3"},
                             "library_view_id":8,"view_item_id":501,"playback_context_token":"fresh-aac-context",
-                            "decision":"video_transcode","selected_audio_stream_index":2,
-                            "transcode":{"mode":"video","max_height":480,"audio_stream_index":2},
+                            "decision":"video_transcode","selected_audio_stream_index":$eac3Index,
+                            "transcode":{"mode":"video","max_height":480,"audio_stream_index":$eac3Index},
                             "playback_info":{"playback_method":"video_transcode","is_transcoding":true,
                                 "audio":{"source_codec":"eac3","output_codec":"aac"}}}""")
                     }
@@ -169,6 +170,26 @@ class FinalPlaybackTransportTest {
         assertEquals("65000", hls.queryParameter("start_ms"))
         assertEquals("480", hls.queryParameter("max_height"))
         assertEquals("2", hls.queryParameter("audio_stream_index"))
+    }
+
+    @Test fun cellularEpisodeWithNoIndexedTracksUsesAuthorizedDefaultForHlsAndSeek() = runBlocking {
+        eac3SingleStream = true
+        eac3Index = null
+        val source = client.playback(item, 90, deferSubtitles = true, deferHlsTransport = true,
+            initialCellular480 = true)
+        val ready = applyPlaybackNetworkQuality(source, PlaybackNetwork.CELLULAR,
+            convert = client::convertInitialPlayback)
+        assertTrue(ready.isHlsConversion)
+        assertEquals(480, ready.conversionHeight)
+        assertNull(ready.selectedAudioStreamIndex)
+        val seek = client.seekHlsPlayback(PlaybackSpec.fromJson(ready.toJson()), 75_000)
+        assertEquals(75_000L, seek.streamStartPositionMs)
+        assertEquals(2, decisions.size)
+        assertEquals(2, creates().size)
+        for (hls in creates().map { it.requestUrl!! }) {
+            assertEquals("480", hls.queryParameter("max_height"))
+            assertNull(hls.queryParameter("audio_stream_index"))
+        }
     }
 
     @Test fun cellularUhdEpisodeMintsOnlyTheVideoTicketBeforePlayback() = runBlocking {
