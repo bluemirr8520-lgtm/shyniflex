@@ -107,6 +107,10 @@ private fun mobileConversionFailure(error: Exception): ApiException {
         status in 500..599 -> "서버가 지금 변환을 시작할 수 없습니다. 서버의 변환 상태를 확인해 주세요."
         status != 0 -> "서버가 변환 요청을 처리하지 못했습니다."
         error is IOException || error.cause is IOException -> "서버와 통신하지 못했습니다. 데이터 연결을 확인해 주세요."
+        error.message == AUDIO_INDEX_MISSING -> AUDIO_INDEX_MISSING
+        error.message == AUDIO_SELECTION_CHANGED -> AUDIO_SELECTION_CHANGED
+        error.message == AAC_OUTPUT_UNCONFIRMED -> AAC_OUTPUT_UNCONFIRMED
+        error.message == AAC_CONTEXT_UNAVAILABLE -> AAC_CONTEXT_UNAVAILABLE
         error.message?.contains("AAC") == true -> "선택한 음성을 AAC로 변환할 수 있는지 확인하지 못했습니다."
         else -> "서버에서 이 파일의 변환을 확인하지 못했습니다. 다른 버전이 있다면 선택해 주세요."
     }

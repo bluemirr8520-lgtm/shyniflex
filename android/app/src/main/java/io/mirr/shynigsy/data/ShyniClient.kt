@@ -303,7 +303,7 @@ class ShyniClient(
             else if (progressive || current.conversionHeight != null)
                 (url.queryParameter("mode") ?: if (current.conversionHeight != null) "video" else "audio") else null
         if (mode == "video" && isEac3Codec(current.selectedAudioCodec) &&
-            !current.usesUhdDataSaver(current.conversionHeight, audioStreamIndex)) {
+            !current.usesHlsDataSaver(current.conversionHeight, audioStreamIndex)) {
             val height = current.conversionHeight
                 ?: url.queryParameter("max_height")?.toIntOrNull()?.takeIf { it > 0 } ?: 1080
             // This exact-source signed AAC decision also authorizes the fresh
@@ -351,7 +351,7 @@ class ShyniClient(
             ?: item.durationMs
         return current.copy(sessionId = sessionId, progressToken = context, durationMs = duration,
             headers = emptyMap(), selectedAudioCodec = current.selectedAudioCodec ?: selected?.stringOrNull("audio_codec"),
-            uhdDataSaverAudioIndex = decision?.uhdDataSaverAudioIndex(),
+            hlsDataSaverAudioIndex = decision?.hlsDataSaverAudioIndex(),
             selectedAudioLanguage = current.selectedAudioLanguage ?: decision?.stringOrNull("selected_audio_language"),
             // Old AAC proof is bound to the revoked grant. playbackTransport must negotiate anew.
             aacConversionContext = false,
@@ -3240,7 +3240,7 @@ class ShyniClient(
             selectedPart > 0 && item.id > 0 &&
             decision.exactPositiveInt("library_view_id") == item.libraryId && item.viewItemId != null &&
             decision.exactPositiveInt("view_item_id") == item.viewItemId &&
-            (requestedPart == null || selectedPart == requestedPart)) decision.uhdDataSaverAudioIndex() else null
+            (requestedPart == null || selectedPart == requestedPart)) decision.hlsDataSaverAudioIndex() else null
         val transcode = cellularAudio?.let { index ->
             JSONObject().put("mode", "video").put("max_height", 480).put("audio_stream_index", index)
         } ?: decision?.optJSONObject("transcode")
@@ -3399,7 +3399,7 @@ class ShyniClient(
             subtitlesPending = deferSubtitles,
             sourceContainer = selected?.stringOrNull("container"),
             sourceVideoCodec = selected?.stringOrNull("video_codec"),
-            uhdDataSaverAudioIndex = decision?.uhdDataSaverAudioIndex(),
+            hlsDataSaverAudioIndex = decision?.hlsDataSaverAudioIndex(),
             cloudSource = initialCloud?.source, serverStreamTicket = ticket.takeIf { mode == null },
             cloudOriginalAvailable = initialCloud != null,
             cloudOriginalAsset = initialCloud?.source?.asset,
@@ -3423,13 +3423,13 @@ class ShyniClient(
             val position = current.resumeMs.coerceAtLeast(0).let {
                 if (current.durationMs > 0) it.coerceAtMost(current.durationMs) else it
             }
-            val uhd480 = pending.mode == "video" && pending.source.usesUhdDataSaver(pending.height, pending.audioIndex)
+            val requireDataSaverHls = pending.mode == "video" && pending.source.usesHlsDataSaver(pending.height, pending.audioIndex)
             val hls = startHlsPlayback(current.partId, pending.mode, pending.height, position, pending.audioIndex,
                 current.sessionId ?: throw ApiException("재생 세션 정보가 없습니다."), pending.ticket,
                 subtitleId = pending.source.embeddedTextHint?.takeIf { pending.mode == "video" &&
                     pending.height == 480 && it == pending.source.selectedSubtitleId },
                 requireAuthorization = pending.authorize)
-            if (uhd480 && hls == null) throw ApiException("이 서버에서 4K 파일의 480p HLS 변환을 시작하지 못했습니다.")
+            if (requireDataSaverHls && hls == null) throw ApiException("서버에서 480p HLS 변환을 시작하지 못했습니다.")
             current.copy(url = hls?.url ?: current.url.toHttpUrl().newBuilder()
                 .setQueryParameter("start_ms", position.toString()).build().toString(),
                 resumeMs = position, streamStartPositionMs = position,
@@ -3871,22 +3871,29 @@ class ShyniClient(
         }
     }
 
-    // File selection excludes UHD as a downscale candidate. For a file already
-    // selected by the server, its 480p HLS encoder converts audio >= 300 kb/s
-    // to AAC stereo. Only use that path for the exact high-rate E-AC-3 track.
-    private fun JSONObject.uhdDataSaverAudioIndex(): Int? {
+    // Shyni's video encoder switches to stereo AAC at >=300 kb/s for 480p
+    // output, regardless of source dimensions. Bind the observation to the
+    // exact selected track. The video grant and HLS start are still mandatory.
+    private fun JSONObject.hlsDataSaverAudioIndex(): Int? {
         val part = optJSONObject("selected") ?: return null
-        if (!isEac3Codec(part.stringOrNull("audio_codec")) ||
-            (part.exactPositiveInt("audio_bitrate_bps") ?: 0) < 300_000) return null
-        val resolution = part.stringOrNull("resolution")?.trim()?.lowercase()?.replace('×', 'x').orEmpty()
-        if (part.stringOrNull("normalized_resolution_class")?.lowercase() !in setOf("4k", "2160p", "2160") &&
-            resolution !in setOf("4k", "2160p", "2160") &&
-            (resolution.substringBefore('x').trim().toIntOrNull() ?: 0) < 3840) return null
-        return exactNonNegativeInt("selected_audio_stream_index")
+        if (!isEac3Codec(part.stringOrNull("audio_codec"))) return null
+        val index = exactNonNegativeInt("selected_audio_stream_index") ?: return null
+        val transcode = optJSONObject("transcode")
+        if (transcode != null && !transcode.isNull("audio_stream_index") &&
+            transcode.exactNonNegativeInt("audio_stream_index") != index) return null
+        val audio = optJSONObject("playback_info")?.optJSONObject("audio")
+        if (audio != null && !audio.isNull("source_codec") && !isEac3Codec(audio.stringOrNull("source_codec"))) return null
+        if (!part.isNull("audio_bitrate_bps")) {
+            return index.takeIf { (part.exactPositiveInt("audio_bitrate_bps") ?: 0) >= 300_000 }
+        }
+        // Older responses can expose only the rounded source rate. 300 kb/s
+        // may be 299,500 b/s, so only accept values strictly above the cutoff.
+        if (audio == null || !isEac3Codec(audio.stringOrNull("source_codec"))) return null
+        return index.takeIf { (audio.exactPositiveInt("source_bitrate_kbps") ?: 0) > 300 }
     }
 
-    private fun PlaybackSpec.usesUhdDataSaver(height: Int?, index: Int?): Boolean =
-        height == 480 && index != null && index == uhdDataSaverAudioIndex &&
+    private fun PlaybackSpec.usesHlsDataSaver(height: Int?, index: Int?): Boolean =
+        height == 480 && index != null && index == hlsDataSaverAudioIndex &&
             index == selectedAudioStreamIndex && isEac3Codec(selectedAudioCodec) &&
             !progressToken.isNullOrBlank() && viewItemId != null && sourceItem?.let {
                 it.playable && it.id == itemId && it.libraryId == libraryId && it.viewItemId == viewItemId
@@ -3897,6 +3904,7 @@ class ShyniClient(
         reservedSessionId: String? = null,
     ): PlaybackSpec {
         if (current.aacConversionContext && !current.progressToken.isNullOrBlank() &&
+            (current.conversionHeight == 480) == (height == 480) &&
             audioStreamIndex == current.selectedAudioStreamIndex) return current
         val viewItem = current.viewItemId?.takeIf { it > 0 }
             ?: throw ApiException("AAC 변환에 필요한 라이브러리 항목 정보가 없습니다. 영상을 다시 열어 주세요.")
@@ -3912,7 +3920,10 @@ class ShyniClient(
             put("part_id", current.partId); put("library_view_id", current.libraryId); put("view_item_id", viewItem)
             put("platform", "mobile"); put("client_app", "android"); put("device_id", deviceId)
             put("client_session_id", sessionId)
-            put("max_video_height", height); put("client_profile", aacConversionProfile(height))
+            put("max_video_height", height)
+            put("client_profile", aacConversionProfile(height).apply {
+                if (height == 480) conversionLanguage(current.selectedAudioLanguage)?.let { put("audio_lang", it) }
+            })
         }, spoiler = current.sourceItem?.isSpoiler == true).objectValue()
         currentCoroutineContext().ensureActive(); requireAuthorization()
         val selected = response.optJSONObject("selected")
@@ -3922,26 +3933,29 @@ class ShyniClient(
             throw ApiException("AAC 변환의 파일이나 라이브러리 항목이 변경되었습니다.", 403)
         }
         val index = response.exactNonNegativeInt("selected_audio_stream_index")
-            ?: throw ApiException("AAC 변환의 원본 오디오 선택을 확인할 수 없습니다.")
+            ?: throw ApiException(AUDIO_INDEX_MISSING)
         val language = response.stringOrNull("selected_audio_language")
+        val transcode = response.optJSONObject("transcode")
         if ((audioStreamIndex != null && index != audioStreamIndex) ||
+            (transcode != null && !transcode.isNull("audio_stream_index") &&
+                transcode.exactNonNegativeInt("audio_stream_index") != index) ||
             (conversionLanguage(current.selectedAudioLanguage) != null &&
                 conversionLanguage(current.selectedAudioLanguage) != conversionLanguage(language))) {
-            throw ApiException("AAC 변환에서 선택한 오디오가 변경되었습니다. 원본 오디오를 유지할 수 없습니다.")
+            throw ApiException(AUDIO_SELECTION_CHANGED)
         }
         val info = response.optJSONObject("playback_info")
         val audio = info?.optJSONObject("audio")
         // Old servers can report audio_transcode/AAC without retaining the copy restriction
         // in video tickets. Only the explicit video/AAC response proves this contract.
         if (response.stringOrNull("decision") != "video_transcode" ||
-            response.optJSONObject("transcode")?.stringOrNull("mode") != "video" ||
+            transcode?.stringOrNull("mode") != "video" ||
             info?.stringOrNull("playback_method") != "video_transcode" || info?.opt("is_transcoding") != true ||
             !isEac3Codec(selected.stringOrNull("audio_codec")) || !isEac3Codec(audio?.stringOrNull("source_codec")) ||
             !audio?.stringOrNull("output_codec").equals("aac", ignoreCase = true)) {
-            throw ApiException("서버가 이 영상의 AAC 오디오 변환을 확인하지 못했습니다. 원본 재생을 사용해 주세요.")
+            throw ApiException(AAC_OUTPUT_UNCONFIRMED)
         }
         val context = response.stringOrNull("playback_context_token")?.takeIf { it != current.progressToken }
-            ?: throw ApiException("새 AAC 변환 재생 권한을 받지 못했습니다.")
+            ?: throw ApiException(AAC_CONTEXT_UNAVAILABLE)
         return current.copy(progressToken = context, sessionId = sessionId, selectedAudioStreamIndex = index,
             selectedAudioLanguage = language ?: current.selectedAudioLanguage, aacConversionContext = true)
     }
@@ -3961,8 +3975,8 @@ class ShyniClient(
             throw ApiException("재생 파일 정보가 올바르지 않습니다.")
         }
         currentCoroutineContext().ensureActive(); requireAuthorization()
-        val uhdDataSaver = mode == "video" && current.usesUhdDataSaver(maxHeight, audioStreamIndex)
-        val source = if (!uhdDataSaver && mode == "video" && isEac3Codec(current.selectedAudioCodec)) {
+        val requireDataSaverHls = mode == "video" && current.usesHlsDataSaver(maxHeight, audioStreamIndex)
+        val source = if (!requireDataSaverHls && mode == "video" && isEac3Codec(current.selectedAudioCodec)) {
             aacVideoConversionContext(current, maxHeight ?: 1080, audioStreamIndex, requireAuthorization,
                 reservedSessionId = current.sessionId.takeIf { preserveSessionId })
         } else current
@@ -3984,7 +3998,7 @@ class ShyniClient(
             mediaGrant.exactPositiveInt("view_item_id") == source.viewItemId &&
             (!mediaGrant.has("part_id") || mediaGrant.exactPositiveInt("part_id") == source.partId) &&
             source.sourceItem?.let { it.id == source.itemId && it.libraryId == source.libraryId && it.viewItemId == source.viewItemId } == true
-        if (uhdDataSaver && (!canDeferSubtitles || mediaGrant?.stringOrNull("mode") != "video")) {
+        if (requireDataSaverHls && (!canDeferSubtitles || mediaGrant?.stringOrNull("mode") != "video")) {
             throw ApiException("480p 변환의 파일과 재생 권한을 확인하지 못했습니다.", 403)
         }
         // Initial cellular quality selection must preserve playback()'s deferred
@@ -4011,7 +4025,7 @@ class ShyniClient(
         val originalTicket = original?.let { it.stringOrNull("ticket") ?: throw ApiException("재생 티켓을 받지 못했습니다.") }
         val viewId = original?.intOrNull("library_view_id") ?: current.libraryId
         val viewItemId = original?.intOrNull("view_item_id") ?: current.viewItemId
-        if ((source.aacConversionContext || uhdDataSaver) && mode == "video" &&
+        if ((source.aacConversionContext || requireDataSaverHls) && mode == "video" &&
             (viewId != source.libraryId || viewItemId != source.viewItemId)) {
             throw ApiException("AAC 변환의 라이브러리 항목이 변경되었습니다.", 403)
         }
@@ -4046,7 +4060,7 @@ class ShyniClient(
                 subtitleId = previewId) {
                 currentCoroutineContext().ensureActive(); requireAuthorization()
             } else null
-        if (uhdDataSaver && hls == null) throw ApiException("이 서버에서 4K 파일의 480p HLS 변환을 시작하지 못했습니다.")
+        if (requireDataSaverHls && hls == null) throw ApiException("서버에서 480p HLS 변환을 시작하지 못했습니다.")
         return source.copy(
             url = hls?.url ?: streamUrl, headers = emptyMap(), libraryId = viewId, viewItemId = viewItemId,
             cloudSource = null, serverStreamTicket = originalTicket,

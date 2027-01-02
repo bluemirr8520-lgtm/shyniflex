@@ -231,7 +231,7 @@ data class PlaybackSpec(
     val sourceContainer: String? = null,
     val sourceVideoCodec: String? = null,
     /** Source audio observation only. The video ticket still authorizes every HLS start. */
-    val uhdDataSaverAudioIndex: Int? = null,
+    val hlsDataSaverAudioIndex: Int? = null,
     /** Authenticated server progress snapshot; null means the server state is unknown. */
     val multipartServerRevision: String? = null,
     val multipartServerPartId: Int? = null,
@@ -295,7 +295,7 @@ data class PlaybackSpec(
         put("selectedAudioCodec", selectedAudioCodec); put("aacConversionContext", aacConversionContext)
         put("subtitlesPending", subtitlesPending)
         put("sourceContainer", sourceContainer); put("sourceVideoCodec", sourceVideoCodec)
-        put("uhdDataSaverAudioIndex", uhdDataSaverAudioIndex)
+        put("hlsDataSaverAudioIndex", hlsDataSaverAudioIndex)
         put("multipartServerRevision", multipartServerRevision)
         put("multipartServerPartId", multipartServerPartId)
         put("multipartAutoResume", multipartAutoResume)
@@ -347,7 +347,8 @@ data class PlaybackSpec(
                 subtitlesPending = json.opt("subtitlesPending") == true,
                 sourceContainer = json.stringOrNull("sourceContainer"),
                 sourceVideoCodec = json.stringOrNull("sourceVideoCodec"),
-                uhdDataSaverAudioIndex = json.indexOrNull("uhdDataSaverAudioIndex"),
+                hlsDataSaverAudioIndex = json.indexOrNull("hlsDataSaverAudioIndex")
+                    ?: json.indexOrNull("uhdDataSaverAudioIndex"),
                 multipartServerRevision = json.stringOrNull("multipartServerRevision"),
                 multipartServerPartId = json.intOrNull("multipartServerPartId"),
                 multipartAutoResume = json.optBoolean("multipartAutoResume"),

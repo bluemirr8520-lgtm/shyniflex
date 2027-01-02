@@ -63,6 +63,59 @@ class AacConversionContextTest {
         client.unlockSpoiler("1234"); request()
     }
 
+    @Test fun mobile480RequestsStereoAndKeepsTheSelectedLanguageAndPart() = runBlocking {
+        val answer = decision().apply {
+            getJSONObject("selected").put("audio_channels", 6)
+            getJSONObject("transcode").put("max_height", 480).put("audio_stream_index", 2)
+            getJSONObject("playback_info").getJSONObject("audio").put("output_channels", 2)
+        }
+        respond(answer.toString()); delivery()
+        val result = applyPlaybackNetworkQuality(current(), PlaybackNetwork.CELLULAR,
+            convert = client::convertInitialPlayback)
+        val body = JSONObject(request().body.readUtf8())
+        val profile = body.getJSONObject("client_profile")
+        assertEquals(480, body.getInt("max_video_height"))
+        assertEquals(90, body.getInt("part_id"))
+        assertEquals(2, profile.getInt("max_audio_channels"))
+        assertEquals("ko", profile.getString("audio_lang"))
+        assertEquals(6, aacConversionProfile(720).getInt("max_audio_channels"))
+        assertEquals(6, aacConversionProfile(1080).getInt("max_audio_channels"))
+        assertTrue(result.aacConversionContext)
+        assertEquals(480, result.conversionHeight)
+        assertEquals(2, result.selectedAudioStreamIndex)
+        assertEquals("480", result.url.toHttpUrl().queryParameter("max_height"))
+    }
+
+    @Test fun changingFromHigherQualityMustRenegotiateTheMobileStereoProfile() = runBlocking {
+        val prior = current().copy(conversionHeight = 720, aacConversionContext = true)
+        respond(decision().apply { getJSONObject("transcode").put("max_height", 480) }.toString())
+        delivery()
+        val mobile = client.convertPlayback(prior, 480, 42_000)
+        val profile = JSONObject(request().body.readUtf8()).getJSONObject("client_profile")
+        assertEquals(2, profile.getInt("max_audio_channels"))
+        assertEquals("aac-context", mobile.progressToken)
+        assertEquals(42_000L, mobile.resumeMs)
+    }
+
+    @Test fun mobile480RejectsMismatchedAudioInTheConversionInstructions() = runBlocking {
+        respond(decision().apply {
+            getJSONObject("transcode").put("max_height", 480).put("audio_stream_index", 3)
+        }.toString())
+        val failure = runCatching {
+            applyPlaybackNetworkQuality(current(), PlaybackNetwork.CELLULAR, convert = client::convertInitialPlayback)
+        }.exceptionOrNull()
+        assertTrue(failure is ApiException)
+        assertEquals("모바일 데이터 480p · $AUDIO_SELECTION_CHANGED", failure!!.message)
+        assertEquals(1, server.requestCount)
+    }
+
+    @Test fun oldUhdObservationIsReadWithoutInventingAMissingTrack() {
+        val older = JSONObject(current().toJson()).put("uhdDataSaverAudioIndex", 0)
+        assertEquals(0, PlaybackSpec.fromJson(older.toString()).hlsDataSaverAudioIndex)
+        older.remove("uhdDataSaverAudioIndex")
+        assertNull(PlaybackSpec.fromJson(older.toString()).hlsDataSaverAudioIndex)
+    }
+
     @Test fun knownEac3ConversionNegotiatesExactSourceAndKeepsOriginalSelectionAndTimeline() = runBlocking {
         respond(decision().toString()); delivery()
         val original = current()
